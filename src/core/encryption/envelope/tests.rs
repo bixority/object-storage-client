@@ -1047,7 +1047,6 @@ async fn copy_never_uses_the_stores_copy() {
     // `same_object` stats the paths of two file URLs, so they live in a
     // private tempdir; the objects themselves are in memory.
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().display().to_string();
     for (scheme, error) in [
         ("file", std::io::ErrorKind::CrossesDevices),
         ("file", std::io::ErrorKind::PermissionDenied),
@@ -1062,7 +1061,10 @@ async fn copy_never_uses_the_stores_copy() {
             multipart: false,
         });
         let at = |name: &str| {
-            let url = Url::parse(&format!("{scheme}://{root}/{name}")).expect("url");
+            // `from_file_path` gives `file:///C:/...` on Windows, where a
+            // formatted `file://C:\...` would parse `C` as the host.
+            let file = Url::from_file_path(tmp.path().join(name)).expect("file URL");
+            let url = Url::parse(&file.as_str().replacen("file", scheme, 1)).expect("url");
             let path = ObjectPath::from_url_path(url.path()).expect("path");
             Resolved {
                 backend: Arc::clone(&backend),

@@ -204,6 +204,13 @@ impl<C: Codec> Worker<C> {
                     running.task.abort();
                 }
             }
+            Command::MakeFolder { side, url } => {
+                let sink = self.sink.clone();
+                tokio::spawn(async move {
+                    let result = ops::make_folder(&url).await;
+                    sink.send(Event::FolderMade { side, url, result });
+                });
+            }
             Command::Discover => self.discover(),
             Command::Login { conn } => self.log_in(&conn),
             Command::CancelLogin => {

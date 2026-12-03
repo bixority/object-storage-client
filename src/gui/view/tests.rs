@@ -109,6 +109,11 @@ fn dialogs() -> Vec<Dialog> {
             to: "pictures".to_owned(),
             error: Some("Enter a different name".to_owned()),
         },
+        Dialog::NewFolder {
+            side: Side::Left,
+            name: "a/b".to_owned(),
+            error: Some("A folder name cannot be empty".to_owned()),
+        },
         Dialog::Overwrite {
             kind: OpKind::Copy,
             existing: 2,
@@ -275,6 +280,7 @@ fn enter_takes_the_safe_answer_and_esc_cancels() {
     assert_eq!(
         answers,
         vec![
+            Answer::Proceed,
             Answer::Proceed,
             Answer::Skip,
             Answer::Cancel,
@@ -844,4 +850,36 @@ fn the_cursor_band_marks_the_cursor_row_only() {
     assert!(!bar_painted(&without, band));
     let (_, with) = settled(&moved_state());
     assert!(bar_painted(&with, band));
+}
+
+#[test]
+fn new_folder_button_needs_no_selection_but_an_idle_app() {
+    let label = "New folder  F7";
+    let mut s = state();
+    assert!(s.panels[0].selection.is_empty());
+    let (ctx, shapes) = settled(&s);
+    let (_, actions) = click(&ctx, &s, find_text(&shapes, label));
+    assert_eq!(actions, [Action::StartNewFolder]);
+
+    let mut busy = Vec::new();
+    s.dialog = Some(Dialog::NewFolder {
+        side: Side::Left,
+        name: String::new(),
+        error: None,
+    });
+    busy.push(s);
+    let mut s = state();
+    s.worker_alive = false;
+    busy.push(s);
+    let mut s = state();
+    s.closing = Closing::Draining;
+    busy.push(s);
+    let mut s = state();
+    s.job = Some(job(JobPhase::Running));
+    busy.push(s);
+    for s in busy {
+        let (ctx, shapes) = settled(&s);
+        let (_, actions) = click(&ctx, &s, find_text(&shapes, label));
+        assert!(!actions.contains(&Action::StartNewFolder));
+    }
 }

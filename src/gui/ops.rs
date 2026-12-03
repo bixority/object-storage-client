@@ -240,6 +240,24 @@ fn link_items(
     }
 }
 
+/// Creates the folder `url` (a `file://` URL) and its missing parents.
+/// Returns `false` without touching anything when it already exists.
+///
+/// # Errors
+/// Returns display text when the URL is not a local path or the I/O fails.
+pub async fn make_folder(url: &str) -> Result<bool, String> {
+    let path = link_path(url).map_err(|err| display::text(&err.to_string()))?;
+    let io = |err: std::io::Error| display::text(&err.to_string());
+    if tokio::fs::try_exists(&path).await.map_err(io)? {
+        if tokio::fs::metadata(&path).await.map_err(io)?.is_dir() {
+            return Ok(false);
+        }
+        return Err("a file with that name already exists".to_owned());
+    }
+    tokio::fs::create_dir_all(&path).await.map_err(io)?;
+    Ok(true)
+}
+
 fn is_file_dir(dir: &Location) -> bool {
     dir.as_str().starts_with("file:")
 }

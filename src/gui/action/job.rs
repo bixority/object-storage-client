@@ -167,10 +167,34 @@ pub(super) fn start_rename(state: &mut AppState) -> Vec<Command> {
     Vec::new()
 }
 
+/// Opens the new-folder dialog for the active panel.
+pub(super) fn start_new_folder(state: &mut AppState) -> Vec<Command> {
+    if !can_start(state) {
+        return Vec::new();
+    }
+    let side = state.active;
+    if off_root(state, &[side]) {
+        state.dialog = Some(Dialog::NewFolder {
+            side,
+            name: String::new(),
+            error: None,
+        });
+    }
+    Vec::new()
+}
+
 /// Text typed into the open dialog.
 pub(super) fn dialog_text(state: &mut AppState, text: String) -> Vec<Command> {
-    if let Some(Dialog::Rename { to, error, .. }) = &mut state.dialog {
-        *to = text;
+    if let Some(
+        Dialog::Rename {
+            to: field, error, ..
+        }
+        | Dialog::NewFolder {
+            name: field, error, ..
+        },
+    ) = &mut state.dialog
+    {
+        *field = text;
         *error = None;
     }
     Vec::new()
@@ -246,6 +270,122 @@ fn rename(state: &mut AppState) -> Vec<Command> {
     )
 }
 
+/// The segments of a new-folder path: `/` separates them, and `\\` too on
+/// Windows.
+fn folder_segments(name: &str) -> Vec<&str> {
+    if cfg!(windows) {
+        name.split(['/', '\\']).collect()
+    } else {
+        name.split('/').collect()
+    }
+}
+
+/// Why `name` cannot be created as a folder among `entries`, if it cannot.
+fn invalid_folder(name: &str, entries: &[Entry]) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("Enter a name");
+    }
+    let segments = folder_segments(name);
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return Some("A folder name cannot be empty");
+    }
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, "." | ".."))
+    {
+        return Some("A name cannot be . or ..");
+    }
+    let first = segments[0];
+    match entries.iter().find(|entry| entry.name() == first) {
+        Some(entry) if !entry.is_folder() => Some("A file with that name already exists"),
+        Some(_) if segments.len() == 1 => Some("A folder with that name already exists"),
+        _ => None,
+    }
+}
+
+/// `Proceed` on the new-folder dialog: validates the path, then creates the
+/// folder. A local folder is made by the worker; an object store has no
+/// folders, so the panel opens the virtual one.
+fn new_folder(state: &mut AppState) -> Vec<Command> {
+    let Some(Dialog::NewFolder { side, name, .. }) = &state.dialog else {
+        return Vec::new();
+    };
+    let (side, name) = (*side, name.clone());
+    let panel = &state.panels[side.index()];
+    if panel.stale() {
+        // The rows still belong to the previous folder: no name can be checked.
+        if let Some(Dialog::NewFolder { error, .. }) = &mut state.dialog {
+            *error = Some("Wait for the folder to load".to_owned());
+        }
+        return Vec::new();
+    }
+    let target = invalid_folder(&name, &panel.entries).map_or_else(
+        || {
+            let mut target = panel.location.clone();
+            for segment in folder_segments(&name) {
+                // Segments were checked: only a malformed bucket name fails.
+                target = target.child_dir(segment)?;
+            }
+            Some(target)
+        },
+        |problem| {
+            if let Some(Dialog::NewFolder { error, .. }) = &mut state.dialog {
+                *error = Some(problem.to_owned());
+            }
+            None
+        },
+    );
+    let Some(target) = target else {
+        return Vec::new();
+    };
+    if !state.worker_alive {
+        state.dialog = None;
+        WORKER_GONE.clone_into(&mut state.status);
+        return Vec::new();
+    }
+    state.dialog = None;
+    if target.scheme() == "file" {
+        "Creating folder…".clone_into(&mut state.status);
+        return vec![Command::MakeFolder {
+            side,
+            url: target.as_str().to_owned(),
+        }];
+    }
+    "Empty folder: it exists once something is copied into it".clone_into(&mut state.status);
+    nav::go(state, side, target)
+}
+
+/// The worker made (or found) the local folder `url`: open it.
+pub(super) fn folder_made(
+    state: &mut AppState,
+    side: Side,
+    url: &str,
+    result: Result<bool, String>,
+) -> Vec<Command> {
+    // Closing: the drain owns the status.
+    if state.closing != Closing::Open {
+        return Vec::new();
+    }
+    match result {
+        Ok(true) => match Location::parse(url) {
+            Ok(target) => {
+                "Folder created".clone_into(&mut state.status);
+                let panel = &state.panels[side.index()];
+                // The user may have moved or switched connection meanwhile.
+                if panel.connection.provider.serves(target.scheme())
+                    && target.as_str().starts_with(panel.location.as_str())
+                {
+                    return nav::go(state, side, target);
+                }
+            }
+            Err(err) => state.status = err,
+        },
+        Ok(false) => "That folder already exists".clone_into(&mut state.status),
+        Err(err) => state.status = format!("Cannot create folder: {err}"),
+    }
+    Vec::new()
+}
+
 /// Moves a `Confirming` job to `Running` and hands its plan to the worker.
 fn execute(state: &mut AppState, on_existing: OnExisting) -> Vec<Command> {
     let Some(job) = state.job.as_mut() else {
@@ -290,6 +430,7 @@ pub(super) fn answer(state: &mut AppState, answer: Answer) -> Vec<Command> {
             return Vec::new();
         }
         (Dialog::Rename { .. }, Answer::Proceed) => return rename(state),
+        (Dialog::NewFolder { .. }, Answer::Proceed) => return new_folder(state),
         (Dialog::Failures { .. }, Answer::Proceed) => {
             state.dialog = None;
             return Vec::new();

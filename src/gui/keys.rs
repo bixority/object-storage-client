@@ -49,6 +49,7 @@ pub(super) fn map_key(
         Key::F5 if plain => Some(Action::Copy),
         Key::F6 if plain => Some(Action::Move),
         Key::F2 if plain => Some(Action::StartRename),
+        Key::F7 if plain => Some(Action::StartNewFolder),
         Key::Delete if plain => Some(Action::Delete),
         Key::Backspace if plain => Some(Action::Up(side)),
         Key::Tab if plain => Some(Action::SwitchPanel),
@@ -110,6 +111,11 @@ mod tests {
         assert_eq!(key(&s, Key::F5, Modifiers::NONE), Some(Action::Copy));
         assert_eq!(key(&s, Key::F6, Modifiers::NONE), Some(Action::Move));
         assert_eq!(key(&s, Key::F2, Modifiers::NONE), Some(Action::StartRename));
+        assert_eq!(
+            key(&s, Key::F7, Modifiers::NONE),
+            Some(Action::StartNewFolder)
+        );
+        assert_eq!(key(&s, Key::F7, Modifiers::SHIFT), None);
         assert_eq!(key(&s, Key::Delete, Modifiers::NONE), Some(Action::Delete));
         assert_eq!(
             key(&s, Key::Tab, Modifiers::NONE),
@@ -141,11 +147,13 @@ mod tests {
         let mut s = state();
         assert_eq!(map_key(Key::F5, Modifiers::NONE, &s, true, PAGE), None);
         assert_eq!(map_key(Key::Tab, Modifiers::NONE, &s, true, PAGE), None);
+        assert_eq!(map_key(Key::F7, Modifiers::NONE, &s, true, PAGE), None);
         s.dialog = Some(Dialog::ConfirmDelete {
             count: 1,
             folders: 0,
         });
         assert_eq!(map_key(Key::F5, Modifiers::NONE, &s, false, PAGE), None);
+        assert_eq!(map_key(Key::F7, Modifiers::NONE, &s, false, PAGE), None);
         assert_eq!(map_key(Key::Enter, Modifiers::NONE, &s, false, PAGE), None);
         assert_eq!(map_key(Key::Escape, Modifiers::NONE, &s, false, PAGE), None);
     }

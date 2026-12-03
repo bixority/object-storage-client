@@ -560,3 +560,71 @@ async fn shutdown_aborts_jobs_then_reports_done() {
     // The worker has stopped: the channel is closed.
     assert!(handle.commands.send(Command::Shutdown).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn make_folder_creates_nested_and_reports_an_existing_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = dir_url(&dir.path().join("a/b/c"));
+    let (mut handle, _) = start();
+    for expected in [true, false] {
+        send(
+            &handle,
+            Command::MakeFolder {
+                side: Side::Right,
+                url: url.clone(),
+            },
+        )
+        .await;
+        let Event::FolderMade {
+            side,
+            url: made,
+            result,
+        } = next(&mut handle).await
+        else {
+            panic!("expected FolderMade");
+        };
+        assert_eq!((side, made.as_str()), (Side::Right, url.as_str()));
+        assert_eq!(result, Ok(expected));
+    }
+    assert!(dir.path().join("a/b/c").is_dir());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn make_folder_through_a_file_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("f"), b"x").expect("write");
+    let url = dir_url(&dir.path().join("f/sub"));
+    let (mut handle, _) = start();
+    send(
+        &handle,
+        Command::MakeFolder {
+            side: Side::Left,
+            url,
+        },
+    )
+    .await;
+    let Event::FolderMade { result, .. } = next(&mut handle).await else {
+        panic!("expected FolderMade");
+    };
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn make_folder_onto_a_file_is_an_error_not_an_existing_folder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("f"), b"x").expect("write");
+    let url = dir_url(&dir.path().join("f"));
+    let (mut handle, _) = start();
+    send(
+        &handle,
+        Command::MakeFolder {
+            side: Side::Left,
+            url,
+        },
+    )
+    .await;
+    let Event::FolderMade { result, .. } = next(&mut handle).await else {
+        panic!("expected FolderMade");
+    };
+    assert!(result.is_err(), "{result:?}");
+}

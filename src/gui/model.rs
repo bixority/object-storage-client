@@ -368,6 +368,13 @@ pub(crate) enum Dialog {
         to: String,
         error: Option<String>,
     },
+    /// `name` is the raw path typed: it may hold separators, to create a
+    /// nested folder in `side`'s panel.
+    NewFolder {
+        side: Side,
+        name: String,
+        error: Option<String>,
+    },
     Overwrite {
         kind: OpKind,
         existing: usize,

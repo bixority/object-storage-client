@@ -59,6 +59,8 @@ pub(super) enum Action {
     Copy,
     Move,
     StartRename,
+    /// F7: opens the new-folder dialog.
+    StartNewFolder,
     Delete,
     DialogText(String),
     DialogAnswer(Answer),
@@ -113,6 +115,12 @@ pub(super) enum Command {
         on_existing: OnExisting,
     },
     Abort(JobId),
+    /// Create the local folder `url` and its missing parents; reported by
+    /// `Event::FolderMade`.
+    MakeFolder {
+        side: Side,
+        url: String,
+    },
     /// Search for connections; reported by `Event::Connections`.
     Discover,
     /// Log in to the connection, then report `LoginCode` and `LoginDone`.
@@ -145,6 +153,13 @@ pub(super) enum Event {
     Finished {
         job: JobId,
         outcome: Outcome,
+    },
+    /// The result of `Command::MakeFolder` for `url`: `Ok(true)` when it was
+    /// created, `Ok(false)` when it already existed.
+    FolderMade {
+        side: Side,
+        url: String,
+        result: Result<bool, String>,
     },
     /// What a scan found: first the local result, then (`done`) the final one
     /// with the Azure accounts.
@@ -249,6 +264,7 @@ pub(super) fn update(state: &mut AppState, msg: Msg) -> Vec<Command> {
             Action::Copy => job::transfer(state, OpKind::Copy),
             Action::Move => job::transfer(state, OpKind::Move),
             Action::StartRename => job::start_rename(state),
+            Action::StartNewFolder => job::start_new_folder(state),
             Action::Delete => job::delete(state),
             Action::DialogText(text) => job::dialog_text(state, text),
             Action::DialogAnswer(answer) => match state.dialog {
@@ -280,6 +296,9 @@ pub(super) fn update(state: &mut AppState, msg: Msg) -> Vec<Command> {
             current,
         }) => job::progress(state, job, done, total, current),
         Msg::Event(Event::Finished { job, outcome }) => job::finished(state, job, outcome),
+        Msg::Event(Event::FolderMade { side, url, result }) => {
+            job::folder_made(state, side, &url, result)
+        }
         Msg::Event(Event::Connections { discovery, done }) => {
             conn::connections(state, discovery, done)
         }

@@ -41,7 +41,9 @@ pub(super) fn draw(ui: &egui::Ui, state: &AppState, dialog: &Dialog, actions: &m
 pub(super) const fn default_answer(dialog: &Dialog) -> Answer {
     match dialog {
         Dialog::Overwrite { kind, .. } if !matches!(kind, OpKind::Move) => Answer::Skip,
-        Dialog::Rename { .. } | Dialog::Failures { .. } => Answer::Proceed,
+        Dialog::Rename { .. } | Dialog::NewFolder { .. } | Dialog::Failures { .. } => {
+            Answer::Proceed
+        }
         // Skipping still deletes the moved sources: a move is not run on Enter.
         Dialog::Overwrite { .. }
         | Dialog::Unchecked { .. }
@@ -86,6 +88,7 @@ fn body(
         Dialog::Rename {
             from, to, error, ..
         } => rename(ui, from, to, error.as_deref(), actions),
+        Dialog::NewFolder { name, error, .. } => new_folder(ui, name, error.as_deref(), actions),
         Dialog::Overwrite {
             kind,
             existing,
@@ -211,6 +214,24 @@ fn rename(
     buttons(
         ui,
         &[("Rename", Answer::Proceed), ("Cancel", Answer::Cancel)],
+    )
+}
+
+fn new_folder(
+    ui: &mut egui::Ui,
+    name: &str,
+    error: Option<&str>,
+    actions: &mut Vec<Action>,
+) -> Option<Answer> {
+    ui.heading("New folder");
+    ui.label("Name of the folder; use / for nested folders:");
+    dialog_field(ui, name, actions);
+    if let Some(error) = error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    buttons(
+        ui,
+        &[("Create", Answer::Proceed), ("Cancel", Answer::Cancel)],
     )
 }
 

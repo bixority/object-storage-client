@@ -17,6 +17,7 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &AppState, actions: &mut Vec<Action
             ("Copy  F5", idle && selected > 0, Action::Copy),
             ("Move  F6", idle && selected > 0, Action::Move),
             ("Rename  F2", idle && selected == 1, Action::StartRename),
+            ("New folder  F7", idle, Action::StartNewFolder),
             ("Delete  Del", idle && selected > 0, Action::Delete),
             (
                 "Refresh  Ctrl+R",

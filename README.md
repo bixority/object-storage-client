@@ -41,7 +41,7 @@ environment variables or, for `s3://`, from a named AWS profile; see
 `osc-gui` is a two-panel desktop browser for the same stores as `osc`. Each
 panel shows one folder on its own connection, and you copy, move, rename and
 delete objects and whole folders within a panel or between the two, also across
-accounts and providers. It finds the connections already set up on the machine
+accounts and providers, and create new folders. It finds the connections already set up on the machine
 and takes the same encryption options as `osc`.
 
 ![osc-gui with two panels side by side, each with a connection selector, an address bar and a file list](docs/images/osc-gui.png)

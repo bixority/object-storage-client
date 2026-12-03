@@ -3365,7 +3365,7 @@ dependencies = [
 
 [[package]]
 name = "object-storage-client"
-version = "0.4.17"
+version = "0.4.18"
 dependencies = [
  "alloc-counter",
  "async-trait",

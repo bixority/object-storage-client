@@ -2,7 +2,7 @@
 
 `osc-gui` is a two-panel browser for every store the crate supports. Each panel
 shows one folder. You copy, move, rename and delete objects and whole folders
-within a panel or between the two. It is built on egui, and it does all its
+within a panel or between the two, and create new folders. It is built on egui, and it does all its
 storage work through the same client as `osc`: listing, copy, move, delete,
 encryption and credentials behave exactly as they do there.
 
@@ -119,6 +119,7 @@ the row shows the command to run in a terminal
 | F5                                | Copy the selection to the other panel's folder |
 | F6                                | Move the selection to the other panel's folder |
 | F2                                | Rename the selected entry                      |
+| F7                                | Create a new folder in the active panel        |
 | Del                               | Delete the selection                           |
 | Backspace                         | Up one level                                   |
 | Tab                               | Switch panel                                   |
@@ -161,6 +162,12 @@ lose data, and Esc cancels.
 - **Existing destinations are checked first**, for up to 1,000 items: one
   question per job offers to overwrite all, skip existing or cancel. A larger
   job is not checked; you are warned that existing objects will be overwritten.
+- **New folder (F7) takes a name or a nested path.** Separate levels with `/`
+  (also `\` on Windows) to create `a/b/c` in one go; the panel then opens the
+  deepest folder. On a local disk the folders are created at once. A bucket
+  store has no folders, so nothing is written: the panel opens the empty
+  folder, and it exists once something is copied or moved into it. Left empty,
+  it is gone after a refresh.
 - **Moves and deletes ask first.**
 - **Copying or moving a folder into itself is refused.** So is copying or
   moving onto the folder the selection already is in.

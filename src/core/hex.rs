@@ -11,26 +11,29 @@ pub fn encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes hex (either case). Returns `None` on odd length or a non-hex digit.
+/// Decodes hex (either case) into `out`, which must be exactly half as long as
+/// `text`. Returns `false` for any other length or a non-hex digit; `out` then
+/// holds a partial result, which the caller wipes if it is secret.
 #[cfg(any(feature = "encryption", test))]
-pub fn decode(text: &str) -> Option<Vec<u8>> {
+pub fn decode_into(text: &str, out: &mut [u8]) -> bool {
     let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return None;
+    if bytes.len() != out.len() * 2 {
+        return false;
     }
-    // Preallocated so it never reallocates (callers may wrap the result in `Zeroizing`).
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        if let (Some(hi), Some(lo)) = (nibble(pair[0]), nibble(pair[1])) {
-            out.push((hi << 4) | lo);
-        } else {
-            // The partial output may be key material: wipe before dropping.
-            #[cfg(feature = "encryption")]
-            zeroize::Zeroize::zeroize(&mut out);
-            return None;
-        }
+    for (byte, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        let (Some(hi), Some(lo)) = (nibble(pair[0]), nibble(pair[1])) else {
+            return false;
+        };
+        *byte = (hi << 4) | lo;
     }
-    Some(out)
+    true
+}
+
+/// Decodes hex (either case). Returns `None` on odd length or a non-hex digit.
+#[cfg(test)]
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = vec![0; text.len() / 2];
+    decode_into(text, &mut out).then_some(out)
 }
 
 #[cfg(any(feature = "encryption", test))]
@@ -54,5 +57,16 @@ mod tests {
         assert_eq!(decode("abc"), None);
         assert_eq!(decode("zz"), None);
         assert_eq!(decode(""), Some(vec![]));
+    }
+
+    #[test]
+    fn decode_into_needs_the_exact_length_and_hex_digits() {
+        let mut out = [0u8; 2];
+        assert!(decode_into("ab01", &mut out));
+        assert_eq!(out, [0xab, 0x01]);
+        assert!(!decode_into("ab0", &mut out));
+        assert!(!decode_into("ab0102", &mut out));
+        assert!(!decode_into("abzz", &mut out));
+        assert!(decode_into("", &mut []));
     }
 }

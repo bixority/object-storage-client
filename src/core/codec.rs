@@ -131,9 +131,9 @@ impl Location {
 }
 
 /// The first bytes of every envelope message: version 2 and suite `0x0478`.
-/// Only the build without the `encryption` feature compares them itself.
-#[cfg(any(test, not(feature = "encryption")))]
-const OSC_PREFIX: [u8; 3] = [0x02, 0x04, 0x78];
+/// The header parser and the suite derive from it, so it is the one place the
+/// bytes are written.
+pub(crate) const OSC_PREFIX: [u8; 3] = [0x02, 0x04, 0x78];
 
 /// Transforms object bytes on their way to and from a store. Sealed: only this
 /// crate provides implementations, and the seam methods are private to it.

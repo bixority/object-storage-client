@@ -8,8 +8,10 @@ use aws_lc_rs::rand;
 
 use super::header::{FormatError, short_debug, short_debug_tail};
 use super::keys::{DataKey, KeyError};
+use crate::codec::OSC_PREFIX;
 
-const SUITE_ID: [u8; 2] = 0x0478_u16.to_be_bytes();
+/// The suite ID, the last two bytes of [`OSC_PREFIX`].
+const SUITE_ID: [u8; 2] = [OSC_PREFIX[1], OSC_PREFIX[2]];
 
 /// Errors raised while decrypting a message.
 #[derive(thiserror::Error)]

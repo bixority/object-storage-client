@@ -71,39 +71,138 @@ fn frame_aad(
     (aad, used)
 }
 
-/// Appends one sealed frame to `out`.
-fn seal_frame(
-    keys: &MessageKeys,
-    message_id: &[u8; 32],
-    seq: u32,
-    is_final: bool,
-    plain: &[u8],
-    out: &mut BytesMut,
-) {
-    let len32 = u32::try_from(plain.len()).expect("frame content fits in u32");
-    let prefix = if is_final { FINAL_PREFIX } else { 4 + IV_LEN };
-    out.reserve(prefix + plain.len() + TAG_LEN);
-    if is_final {
-        out.extend_from_slice(&FINAL_MARKER.to_be_bytes());
+/// Per-message frame state shared by [`Encryptor`] and [`Decryptor`]: the
+/// derived key, the message ID, the frame length and the next sequence number.
+struct FrameCipher {
+    keys: MessageKeys,
+    message_id: [u8; 32],
+    frame_length: usize,
+    next_seq: u32,
+}
+
+impl FrameCipher {
+    const fn new(keys: MessageKeys, message_id: [u8; 32], frame_length: usize) -> Self {
+        Self {
+            keys,
+            message_id,
+            frame_length,
+            next_seq: 1,
+        }
     }
-    out.extend_from_slice(&seq.to_be_bytes());
-    let iv = frame_iv(seq);
-    out.extend_from_slice(&iv);
-    if is_final {
-        out.extend_from_slice(&len32.to_be_bytes());
+
+    fn take_seq(&mut self) -> u32 {
+        let seq = self.next_seq;
+        self.next_seq = seq
+            .checked_add(1)
+            .filter(|s| *s != FINAL_MARKER)
+            .expect("message exceeds the maximum number of frames");
+        seq
     }
-    let start = out.len();
-    out.extend_from_slice(plain);
-    let (aad, aad_len) = frame_aad(message_id, is_final, seq, u64::from(len32));
-    let tag = keys
-        .derived
-        .seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(iv),
-            Aad::from(&aad[..aad_len]),
-            &mut out[start..],
-        )
-        .expect("AES-GCM seal of a bounded frame");
-    out.extend_from_slice(tag.as_ref());
+
+    /// Appends one sealed frame to `out`. A regular frame takes the next
+    /// sequence number; the final frame uses the current one and leaves it, as
+    /// nothing follows it.
+    fn seal(&mut self, is_final: bool, plain: &[u8], out: &mut BytesMut) {
+        let seq = if is_final {
+            self.next_seq
+        } else {
+            self.take_seq()
+        };
+        let len32 = u32::try_from(plain.len()).expect("frame content fits in u32");
+        let prefix = if is_final { FINAL_PREFIX } else { 4 + IV_LEN };
+        out.reserve(prefix + plain.len() + TAG_LEN);
+        if is_final {
+            out.extend_from_slice(&FINAL_MARKER.to_be_bytes());
+        }
+        out.extend_from_slice(&seq.to_be_bytes());
+        let iv = frame_iv(seq);
+        out.extend_from_slice(&iv);
+        if is_final {
+            out.extend_from_slice(&len32.to_be_bytes());
+        }
+        let start = out.len();
+        out.extend_from_slice(plain);
+        let (aad, aad_len) = frame_aad(&self.message_id, is_final, seq, u64::from(len32));
+        let tag = self
+            .keys
+            .derived
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(iv),
+                Aad::from(&aad[..aad_len]),
+                &mut out[start..],
+            )
+            .expect("AES-GCM seal of a bounded frame");
+        out.extend_from_slice(tag.as_ref());
+    }
+
+    /// Validates the frame at the start of `buf` (sequence, final marker and
+    /// length, IV, tag) and opens it in place; its plaintext is then
+    /// `buf[prefix..prefix + content_len]`. `None` when `buf` holds less than a
+    /// whole frame. The sequence number advances after a verified regular
+    /// frame. The one copy of these checks, for the streaming and the
+    /// whole-object paths alike.
+    fn open(&mut self, buf: &mut [u8]) -> Result<Option<Opened>, DecryptError> {
+        let Some(first) = buf.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)) else {
+            return Ok(None);
+        };
+        let frame_length = self.frame_length;
+        let is_final = first == FINAL_MARKER;
+
+        let (seq, prefix, content_len) = if is_final {
+            if buf.len() < FINAL_PREFIX {
+                return Ok(None);
+            }
+            let seq = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            let len = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+            (seq, FINAL_PREFIX, to_usize(len))
+        } else {
+            (first, 4 + IV_LEN, frame_length)
+        };
+        if seq != self.next_seq {
+            return Err(DecryptError::BadSequence {
+                expected: self.next_seq,
+                got: seq,
+            });
+        }
+        if is_final && content_len > frame_length {
+            return Err(DecryptError::FinalFrameTooLong);
+        }
+        let total = prefix
+            .checked_add(content_len)
+            .and_then(|n| n.checked_add(TAG_LEN))
+            .ok_or_else(|| {
+                FormatError::FrameLengthOutOfRange(u32::try_from(frame_length).unwrap_or(u32::MAX))
+            })?;
+        if buf.len() < total {
+            return Ok(None);
+        }
+
+        let iv_at = if is_final { 8 } else { 4 };
+        let mut iv = [0u8; IV_LEN];
+        iv.copy_from_slice(&buf[iv_at..iv_at + IV_LEN]);
+        if iv != frame_iv(seq) {
+            return Err(DecryptError::BadIv { seq });
+        }
+        let (aad, aad_len) = frame_aad(&self.message_id, is_final, seq, content_len as u64);
+        self.keys
+            .derived
+            .open_in_place(
+                Nonce::assume_unique_for_key(iv),
+                Aad::from(&aad[..aad_len]),
+                &mut buf[prefix..total],
+            )
+            .map_err(|_| DecryptError::FrameAuth { seq })?;
+        if !is_final {
+            // A regular frame's seq is never FINAL_MARKER (u32::MAX).
+            self.next_seq = seq + 1;
+        }
+        Ok(Some(Opened {
+            prefix,
+            content_len,
+            total,
+            is_final,
+        }))
+    }
 }
 
 fn to_usize(v: u32) -> usize {
@@ -113,10 +212,7 @@ fn to_usize(v: u32) -> usize {
 /// Streaming encryptor for one message. Not `Clone`: it owns the per-message
 /// key and the frame counter, which must never be reused.
 pub struct Encryptor {
-    keys: MessageKeys,
-    message_id: [u8; 32],
-    frame_length: usize,
-    next_seq: u32,
+    frames: FrameCipher,
     pending: Vec<u8>,
 }
 
@@ -188,10 +284,7 @@ impl Encryptor {
         Ok((
             Bytes::from(bytes),
             Self {
-                keys,
-                message_id,
-                frame_length,
-                next_seq: 1,
+                frames: FrameCipher::new(keys, message_id, frame_length),
                 // Allocated on the first partial frame, see `update`.
                 pending: Vec::new(),
             },
@@ -203,22 +296,14 @@ impl Encryptor {
     /// all. It does not bound a single `update`, which also emits what earlier
     /// calls left buffered.
     pub(crate) const fn sealed_len_bound(&self, plain: usize) -> usize {
-        plain + (plain / self.frame_length + 2) * REGULAR_OVERHEAD
+        plain + (plain / self.frames.frame_length + 2) * REGULAR_OVERHEAD
     }
 
     /// Exact number of bytes the next `update` of `plain` bytes emits: every
     /// frame it completes, and nothing for a partial one.
     pub(crate) const fn emitted_len(&self, plain: usize) -> usize {
-        (self.pending.len() + plain) / self.frame_length * (self.frame_length + REGULAR_OVERHEAD)
-    }
-
-    fn take_seq(&mut self) -> u32 {
-        let seq = self.next_seq;
-        self.next_seq = seq
-            .checked_add(1)
-            .filter(|s| *s != FINAL_MARKER)
-            .expect("message exceeds the maximum number of frames");
-        seq
+        (self.pending.len() + plain) / self.frames.frame_length
+            * (self.frames.frame_length + REGULAR_OVERHEAD)
     }
 
     /// Appends plaintext. Every full regular frame is emitted to `out`
@@ -227,7 +312,7 @@ impl Encryptor {
     /// # Panics
     /// If the message would exceed 2^32 - 2 frames.
     pub fn update(&mut self, mut data: &[u8], out: &mut BytesMut) {
-        let f = self.frame_length;
+        let f = self.frames.frame_length;
         if !self.pending.is_empty() {
             let take = (f - self.pending.len()).min(data.len());
             self.pending.extend_from_slice(&data[..take]);
@@ -235,13 +320,11 @@ impl Encryptor {
             if self.pending.len() < f {
                 return;
             }
-            let seq = self.take_seq();
-            seal_frame(&self.keys, &self.message_id, seq, false, &self.pending, out);
+            self.frames.seal(false, &self.pending, out);
             self.pending.clear();
         }
         while data.len() >= f {
-            let seq = self.take_seq();
-            seal_frame(&self.keys, &self.message_id, seq, false, &data[..f], out);
+            self.frames.seal(false, &data[..f], out);
             data = &data[f..];
         }
         if self.pending.capacity() == 0 && !data.is_empty() {
@@ -259,31 +342,16 @@ impl Encryptor {
     /// If the message would exceed 2^32 - 2 frames.
     pub fn seal_whole(mut self, data: &[u8], out: &mut BytesMut) {
         debug_assert!(self.pending.is_empty(), "seal_whole after update");
-        let mut frames = data.chunks_exact(self.frame_length);
+        let mut frames = data.chunks_exact(self.frames.frame_length);
         for f in &mut frames {
-            let seq = self.take_seq();
-            seal_frame(&self.keys, &self.message_id, seq, false, f, out);
+            self.frames.seal(false, f, out);
         }
-        seal_frame(
-            &self.keys,
-            &self.message_id,
-            self.next_seq,
-            true,
-            frames.remainder(),
-            out,
-        );
+        self.frames.seal(true, frames.remainder(), out);
     }
 
     /// Emits the final frame, which may be empty.
-    pub fn finish(self, out: &mut BytesMut) {
-        seal_frame(
-            &self.keys,
-            &self.message_id,
-            self.next_seq,
-            true,
-            &self.pending,
-            out,
-        );
+    pub fn finish(mut self, out: &mut BytesMut) {
+        self.frames.seal(true, &self.pending, out);
     }
 }
 
@@ -302,14 +370,13 @@ pub(super) fn encrypt_full_final(
 ) -> (Bytes, Vec<u8>) {
     let f = to_usize(frame_length);
     assert!(!data.is_empty() && data.len().is_multiple_of(f));
-    let (header, _) = Encryptor::with_limits(dek, message_id, context, edks, frame_length, limits)
-        .expect("valid message parameters");
-    let keys = derive(dek, &message_id);
+    let (header, mut enc) =
+        Encryptor::with_limits(dek, message_id, context, edks, frame_length, limits)
+            .expect("valid message parameters");
     let mut out = BytesMut::from(&header[..]);
     let n = data.len() / f;
     for (i, chunk) in data.chunks(f).enumerate() {
-        let seq = u32::try_from(i + 1).expect("seq");
-        seal_frame(&keys, &message_id, seq, i + 1 == n, chunk, &mut out);
+        enc.frames.seal(i + 1 == n, chunk, &mut out);
     }
     (header, out.to_vec())
 }
@@ -325,11 +392,18 @@ pub enum Progress {
     NeedKey,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    Header,
-    AwaitKey,
-    Frames,
+    /// `min_len` is the buffer length below which re-parsing the incomplete
+    /// header cannot progress (avoids quadratic work on tiny chunks).
+    Header {
+        min_len: usize,
+    },
+    /// `header_len` is the length of the header (tag included) at the front of
+    /// `buf`. The header stays in `buf` so it can be verified in place.
+    AwaitKey {
+        header_len: usize,
+    },
+    Frames(FrameCipher),
     Done,
     /// An earlier call returned an error; everything now fails.
     Failed,
@@ -356,14 +430,6 @@ pub struct Decryptor {
     required: CallerContext,
     buf: BytesMut,
     header: Option<Header>,
-    /// Length of the header (tag included) at the front of `buf` while the
-    /// key is awaited. The header stays in `buf` so it can be verified in place.
-    header_len: usize,
-    keys: Option<MessageKeys>,
-    next_seq: u32,
-    /// Buffer length below which re-parsing the incomplete header cannot
-    /// progress (avoids quadratic work on tiny chunks).
-    header_min_len: usize,
     /// Whole-object mode: each frame is verified as it arrives, but the
     /// plaintext stays in `buf` until [`Self::finish_whole`].
     whole: Option<Cursor>,
@@ -380,16 +446,12 @@ impl Decryptor {
     #[must_use]
     pub fn new(limits: DecodeLimits, expected_key: Option<String>) -> Self {
         Self {
-            state: State::Header,
+            state: State::Header { min_len: 0 },
             limits,
             expected_key,
             required: CallerContext::new(),
             buf: BytesMut::new(),
             header: None,
-            header_len: 0,
-            keys: None,
-            next_seq: 1,
-            header_min_len: 0,
             whole: None,
             ready: VecDeque::new(),
             #[cfg(test)]
@@ -452,14 +514,16 @@ impl Decryptor {
         r
     }
 
-    /// Ok only in the state that waits for a key.
-    const fn expect_await_key(&self) -> Result<(), DecryptError> {
+    /// The header length in the state that waits for a key, else an error.
+    const fn expect_await_key(&self) -> Result<usize, DecryptError> {
         match self.state {
-            State::AwaitKey => Ok(()),
+            State::AwaitKey { header_len } => Ok(header_len),
             State::Failed => Err(DecryptError::Failed),
-            State::Header | State::Frames | State::Done => Err(DecryptError::InvalidState(
-                "a data key is only accepted once the header is parsed and before frames",
-            )),
+            State::Header { .. } | State::Frames(_) | State::Done => {
+                Err(DecryptError::InvalidState(
+                    "a data key is only accepted once the header is parsed and before frames",
+                ))
+            }
         }
     }
 
@@ -472,26 +536,26 @@ impl Decryptor {
     /// [`DecryptError::CommitmentMismatch`], [`DecryptError::HeaderAuth`],
     /// any frame error from the buffered input, or [`DecryptError::InvalidState`]
     /// when no key is awaited. The decryptor is failed afterwards.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn set_data_key(&mut self, dek: &DataKey) -> Result<Progress, DecryptError> {
         let r = self.set_data_key_inner(dek);
         self.poison(r)
     }
 
     fn set_data_key_inner(&mut self, dek: &DataKey) -> Result<Progress, DecryptError> {
-        self.expect_await_key()?;
+        let header_len = self.expect_await_key()?;
         let header = self.header.as_ref().ok_or(DecryptError::InvalidState(
             "header missing while awaiting key",
         ))?;
         let keys = derive(dek, &header.message_id);
         let authenticated = self
             .buf
-            .get(..self.header_len - TAG_LEN)
+            .get(..header_len - TAG_LEN)
             .ok_or(DecryptError::InvalidState("header missing from buffer"))?;
         verify_header(&keys, authenticated, &header.auth_tag)?;
-        self.buf.advance(self.header_len);
-        self.header_len = 0;
-        self.keys = Some(keys);
-        self.state = State::Frames;
+        let frames = FrameCipher::new(keys, header.message_id, to_usize(header.frame_length));
+        self.buf.advance(header_len);
+        self.state = State::Frames(frames);
         self.drain_frames()
     }
 
@@ -506,18 +570,17 @@ impl Decryptor {
         &mut self,
         provider: &dyn KeyProvider,
     ) -> Result<Progress, DecryptError> {
-        let checked = self.expect_await_key();
-        self.poison(checked)?;
-        let Some(header) = self.header.as_ref() else {
-            return self.poison(Err(DecryptError::InvalidState(
-                "header missing while awaiting key",
-            )));
-        };
-        let dek = match provider.unwrap(&header.edks, &header.context).await {
-            Ok(dek) => dek,
-            Err(e) => return self.poison(Err(e.into())),
-        };
-        self.set_data_key(&dek)
+        let r = self.unwrap_inner(provider).await;
+        self.poison(r)
+    }
+
+    async fn unwrap_inner(&mut self, provider: &dyn KeyProvider) -> Result<Progress, DecryptError> {
+        self.expect_await_key()?;
+        let header = self.header.as_ref().ok_or(DecryptError::InvalidState(
+            "header missing while awaiting key",
+        ))?;
+        let dek = provider.unwrap(&header.edks, &header.context).await?;
+        self.set_data_key_inner(&dek)
     }
 
     /// Feeds ciphertext. Verified plaintext is queued for
@@ -545,13 +608,13 @@ impl Decryptor {
 
     fn feed_inner(&mut self, data: Bytes) -> Result<Progress, DecryptError> {
         match self.state {
-            State::Header => {
+            State::Header { min_len } => {
                 self.append(data);
-                self.parse_header()
+                self.parse_header(min_len)
             }
-            State::AwaitKey if data.is_empty() => Ok(Progress::NeedKey),
-            State::AwaitKey => Err(DecryptError::KeyRequired),
-            State::Frames => {
+            State::AwaitKey { .. } if data.is_empty() => Ok(Progress::NeedKey),
+            State::AwaitKey { .. } => Err(DecryptError::KeyRequired),
+            State::Frames(_) => {
                 self.append(data);
                 self.drain_frames()
             }
@@ -571,25 +634,26 @@ impl Decryptor {
     pub fn finish(self) -> Result<(), DecryptError> {
         match self.state {
             State::Done => Ok(()),
-            State::Header if self.buf.len() < CLASSIFY_LEN => Err(FormatError::NotOsc.into()),
-            State::Header => Err(FormatError::Truncated.into()),
-            State::AwaitKey | State::Frames => Err(DecryptError::MissingFinalFrame),
+            State::Header { .. } if self.buf.len() < CLASSIFY_LEN => {
+                Err(FormatError::NotOsc.into())
+            }
+            State::Header { .. } => Err(FormatError::Truncated.into()),
+            State::AwaitKey { .. } | State::Frames(_) => Err(DecryptError::MissingFinalFrame),
             State::Failed => Err(DecryptError::Failed),
         }
     }
 
-    fn parse_header(&mut self) -> Result<Progress, DecryptError> {
-        if self.buf.len() < self.header_min_len {
+    fn parse_header(&mut self, min_len: usize) -> Result<Progress, DecryptError> {
+        if self.buf.len() < min_len {
             return Ok(Progress::NeedMore);
         }
         #[cfg(test)]
         {
             self.header_parses += 1;
         }
-        let (parsed, min_len) = HeaderCodec::parse_hinted(&self.buf, &self.limits)?;
-        match parsed {
-            HeaderParse::NeedMore => {
-                self.header_min_len = min_len;
+        match HeaderCodec::parse(&self.buf, &self.limits)? {
+            HeaderParse::NeedMore(min_len) => {
+                self.state = State::Header { min_len };
                 Ok(Progress::NeedMore)
             }
             HeaderParse::Done { header, header_len } => {
@@ -607,9 +671,8 @@ impl Decryptor {
                         return Err(DecryptError::ContextMismatch { key: key.clone() });
                     }
                 }
-                self.header_len = header_len;
                 self.header = Some(header);
-                self.state = State::AwaitKey;
+                self.state = State::AwaitKey { header_len };
                 Ok(Progress::NeedKey)
             }
         }
@@ -619,48 +682,24 @@ impl Decryptor {
         if let Some(cursor) = self.whole {
             return self.drain_whole(cursor);
         }
-        while self.state == State::Frames {
-            match self.next_frame()? {
-                Some(plain) => {
-                    if !plain.is_empty() {
-                        self.ready.push_back(plain);
-                    }
-                }
-                None => break,
+        while let State::Frames(frames) = &mut self.state {
+            let Some(o) = frames.open(&mut self.buf)? else {
+                break;
+            };
+            let mut frame = self.buf.split_to(o.total);
+            frame.advance(o.prefix);
+            frame.truncate(o.content_len);
+            if o.is_final {
+                self.state = State::Done;
+            }
+            if !frame.is_empty() {
+                self.ready.push_back(frame.freeze());
             }
         }
-        if self.state == State::Done && !self.buf.is_empty() {
+        if matches!(self.state, State::Done) && !self.buf.is_empty() {
             return Err(DecryptError::TrailingBytes);
         }
         Ok(Progress::NeedMore)
-    }
-
-    /// Decrypts the next complete frame in the buffer, if any.
-    fn next_frame(&mut self) -> Result<Option<Bytes>, DecryptError> {
-        let header = self.header.as_ref().ok_or(DecryptError::InvalidState(
-            "header missing while decoding frames",
-        ))?;
-        let keys = self.keys.as_ref().ok_or(DecryptError::InvalidState(
-            "data key missing while decoding frames",
-        ))?;
-        let Some(o) = open_frame(keys, header, self.next_seq, &mut self.buf)? else {
-            return Ok(None);
-        };
-        let mut frame = self.buf.split_to(o.total);
-        frame.advance(o.prefix);
-        frame.truncate(o.content_len);
-        self.commit(&o);
-        Ok(Some(frame.freeze()))
-    }
-
-    /// Records a verified frame: the next sequence number, or the end.
-    const fn commit(&mut self, o: &Opened) {
-        if o.is_final {
-            self.state = State::Done;
-        } else {
-            // A regular frame's seq is never FINAL_MARKER (u32::MAX).
-            self.next_seq = o.seq + 1;
-        }
     }
 
     /// Whole-object counterpart of the streaming loop: opens every complete
@@ -668,24 +707,19 @@ impl Decryptor {
     /// yields nothing. `buf` is never shortened, so an empty `buf` means
     /// nothing was read or written yet and [`Self::append`] may adopt a chunk.
     fn drain_whole(&mut self, mut cursor: Cursor) -> Result<Progress, DecryptError> {
-        while self.state == State::Frames {
-            let header = self.header.as_ref().ok_or(DecryptError::InvalidState(
-                "header missing while decoding frames",
-            ))?;
-            let keys = self.keys.as_ref().ok_or(DecryptError::InvalidState(
-                "data key missing while decoding frames",
-            ))?;
-            let Some(o) = open_frame(keys, header, self.next_seq, &mut self.buf[cursor.read..])?
-            else {
+        while let State::Frames(frames) = &mut self.state {
+            let Some(o) = frames.open(&mut self.buf[cursor.read..])? else {
                 break;
             };
             let content = cursor.read + o.prefix..cursor.read + o.prefix + o.content_len;
             self.buf.copy_within(content, cursor.write);
             cursor.write += o.content_len;
             cursor.read += o.total;
-            self.commit(&o);
+            if o.is_final {
+                self.state = State::Done;
+            }
         }
-        if self.state == State::Done && cursor.read != self.buf.len() {
+        if matches!(self.state, State::Done) && cursor.read != self.buf.len() {
             return Err(DecryptError::TrailingBytes);
         }
         self.whole = Some(cursor);
@@ -699,7 +733,7 @@ impl Decryptor {
     /// # Errors
     /// The errors of [`Self::finish`] for the same input.
     pub(crate) fn finish_whole(mut self) -> Result<Bytes, DecryptError> {
-        match (self.state, self.whole) {
+        match (&self.state, self.whole) {
             (State::Done, Some(cursor)) => {
                 let mut buf = std::mem::take(&mut self.buf);
                 buf.truncate(cursor.write);
@@ -721,82 +755,14 @@ struct Cursor {
     write: usize,
 }
 
-/// A frame validated and opened in place by [`open_frame`].
+/// A frame validated and opened in place by [`FrameCipher::open`].
 struct Opened {
-    seq: u32,
     /// Bytes before the content, within `total`.
     prefix: usize,
     content_len: usize,
     /// Prefix, content and tag.
     total: usize,
     is_final: bool,
-}
-
-/// Validates the frame at the start of `buf` (sequence, final marker and
-/// length, IV, tag) and opens it in place; its plaintext is then
-/// `buf[prefix..prefix + content_len]`. `None` when `buf` holds less than a
-/// whole frame. The one copy of these checks, for the streaming and the
-/// whole-object paths alike.
-fn open_frame(
-    keys: &MessageKeys,
-    header: &Header,
-    next_seq: u32,
-    buf: &mut [u8],
-) -> Result<Option<Opened>, DecryptError> {
-    let Some(first) = buf.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)) else {
-        return Ok(None);
-    };
-    let frame_length = to_usize(header.frame_length);
-    let is_final = first == FINAL_MARKER;
-
-    let (seq, prefix, content_len) = if is_final {
-        if buf.len() < FINAL_PREFIX {
-            return Ok(None);
-        }
-        let seq = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        let len = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
-        (seq, FINAL_PREFIX, to_usize(len))
-    } else {
-        (first, 4 + IV_LEN, frame_length)
-    };
-    if seq != next_seq {
-        return Err(DecryptError::BadSequence {
-            expected: next_seq,
-            got: seq,
-        });
-    }
-    if is_final && content_len > frame_length {
-        return Err(DecryptError::FinalFrameTooLong);
-    }
-    let total = prefix
-        .checked_add(content_len)
-        .and_then(|n| n.checked_add(TAG_LEN))
-        .ok_or(FormatError::FrameLengthOutOfRange(header.frame_length))?;
-    if buf.len() < total {
-        return Ok(None);
-    }
-
-    let iv_at = if is_final { 8 } else { 4 };
-    let mut iv = [0u8; IV_LEN];
-    iv.copy_from_slice(&buf[iv_at..iv_at + IV_LEN]);
-    if iv != frame_iv(seq) {
-        return Err(DecryptError::BadIv { seq });
-    }
-    let (aad, aad_len) = frame_aad(&header.message_id, is_final, seq, content_len as u64);
-    keys.derived
-        .open_in_place(
-            Nonce::assume_unique_for_key(iv),
-            Aad::from(&aad[..aad_len]),
-            &mut buf[prefix..total],
-        )
-        .map_err(|_| DecryptError::FrameAuth { seq })?;
-    Ok(Some(Opened {
-        seq,
-        prefix,
-        content_len,
-        total,
-        is_final,
-    }))
 }
 
 /// Maps stored sizes to plaintext sizes for a message with a known header.
@@ -1011,7 +977,7 @@ mod tests {
         for b in &msg[..hl] {
             let _ = d.feed(Bytes::copy_from_slice(&[*b])).expect("feed");
         }
-        assert!(d.state == State::AwaitKey);
+        assert!(matches!(d.state, State::AwaitKey { .. }));
         // One parse per header field boundary at most, not one per byte.
         assert!(
             d.header_parses < hl / 4,
@@ -1113,9 +1079,10 @@ mod tests {
         let (header, _) =
             Encryptor::new(&dek(0x42), [9; 32], ctx, vec![edk()], F).expect("encryptor");
         let mut out = BytesMut::from(&header[..]);
-        seal_frame(&keys, &[9; 32], 1, false, &data[..FU], &mut out);
-        seal_frame(&keys, &[9; 32], 2, false, &data[FU..2 * FU], &mut out);
-        seal_frame(&keys, &[9; 32], 3, true, &data[2 * FU..], &mut out);
+        let mut cipher = FrameCipher::new(keys, [9; 32], FU);
+        cipher.seal(false, &data[..FU], &mut out);
+        cipher.seal(false, &data[FU..2 * FU], &mut out);
+        cipher.seal(true, &data[2 * FU..], &mut out);
         let msg = out.to_vec();
         assert_eq!(decrypt(&msg, 0, None).expect("decrypt"), data);
         assert_eq!(decrypt(&msg, 13, None).expect("decrypt"), data);
@@ -1127,6 +1094,23 @@ mod tests {
             layout.plaintext_size(msg.len() as u64),
             Some(data.len() as u64)
         );
+    }
+
+    #[test]
+    fn the_final_frame_does_not_take_a_sequence_number() {
+        // The last sequence number a regular frame can have is 0xFFFF_FFFD, so
+        // a final frame at 0xFFFF_FFFE is valid and must not overflow the counter.
+        let seq = 0xFFFF_FFFE;
+        let mut sealer = FrameCipher::new(derive(&dek(7), &[3; 32]), [3; 32], FU);
+        sealer.next_seq = seq;
+        let mut out = BytesMut::new();
+        sealer.seal(true, b"tail", &mut out);
+        assert_eq!(sealer.next_seq, seq);
+        let mut opener = FrameCipher::new(derive(&dek(7), &[3; 32]), [3; 32], FU);
+        opener.next_seq = seq;
+        let o = opener.open(&mut out).expect("open").expect("whole frame");
+        assert!(o.is_final);
+        assert_eq!(&out[o.prefix..o.prefix + o.content_len], b"tail");
     }
 
     #[test]

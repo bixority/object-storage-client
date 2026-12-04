@@ -972,9 +972,9 @@ mod unix {
         };
         let first = Snapshot::build(doc(OLD), None);
         let same = Snapshot::build(doc(OLD), Some(&first));
-        assert!(Arc::ptr_eq(&first.keys["k"], &same.keys["k"]));
+        assert!(Arc::ptr_eq(&first.keys["k"].key, &same.keys["k"].key));
         let other = Snapshot::build(doc(NEW), Some(&first));
-        assert!(!Arc::ptr_eq(&first.keys["k"], &other.keys["k"]));
+        assert!(!Arc::ptr_eq(&first.keys["k"].key, &other.keys["k"].key));
     }
 
     #[tokio::test]

@@ -692,7 +692,7 @@ fn header_of(env: &Envelope, stored: &[u8]) -> (Header, usize) {
         HeaderParse::Done {
             header, header_len, ..
         } => (header, header_len),
-        HeaderParse::NeedMore => panic!("complete header"),
+        HeaderParse::NeedMore(_) => panic!("complete header"),
     }
 }
 

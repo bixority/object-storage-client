@@ -40,6 +40,7 @@ impl DataKey {
 
     /// Copies exactly 32 bytes into a zeroizing buffer. `None` for any other
     /// length.
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn from_slice(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != 32 {
             return None;
@@ -47,6 +48,15 @@ impl DataKey {
         let mut key = Box::new(Zeroizing::new([0u8; 32]));
         key.copy_from_slice(bytes);
         Some(Self(key))
+    }
+
+    /// An all-zero key, to be filled in place through [`Self::as_mut_bytes`].
+    pub(crate) fn zeroed() -> Self {
+        Self(Box::new(Zeroizing::new([0u8; 32])))
+    }
+
+    pub(crate) fn as_mut_bytes(&mut self) -> &mut [u8; 32] {
+        &mut self.0
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {

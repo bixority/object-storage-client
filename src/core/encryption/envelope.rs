@@ -1,6 +1,7 @@
 //! The [`Envelope`] codec: ESDK-compatible client-side encryption behind the
 //! [`Codec`] seam.
 
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use bytes::{Bytes, BytesMut};
@@ -195,8 +196,8 @@ pub(crate) async fn probe_header(
                 }));
             }
             // The object may hold more than was read: ask for the rest once.
-            Ok(HeaderParse::NeedMore) if end < max && buf.len() as u64 == end => end = max,
-            Ok(HeaderParse::NeedMore) => return Ok(Err(FormatError::Truncated)),
+            Ok(HeaderParse::NeedMore(_)) if end < max && buf.len() as u64 == end => end = max,
+            Ok(HeaderParse::NeedMore(_)) => return Ok(Err(FormatError::Truncated)),
         }
     }
 }
@@ -373,7 +374,7 @@ impl Envelope {
                 envelope: self.clone(),
                 loc,
                 slot,
-                plain: plain.fuse().boxed(),
+                plain,
             },
             EncodeState::step,
         )
@@ -420,45 +421,10 @@ impl Envelope {
             Err(Error::NotEncrypted { .. }) => return Ok(Reencrypted::NotEncrypted),
             Err(e) => return Err(e),
         };
-        if !self.names_key(&stored.header, &opts.from) {
-            return Ok(Reencrypted::Skipped);
-        }
-        // A store that reports no modification time yields the epoch; such an
-        // object cannot be shown to predate the cutoff.
-        let modified = stored.meta.last_modified;
-        if opts
-            .before
-            .is_some_and(|b| modified >= b || modified == chrono::DateTime::UNIX_EPOCH)
-        {
-            return Ok(Reencrypted::AfterCutoff);
-        }
-        // The object keeps its own binding (or none), whatever this client's
-        // `bind_object_key`; a binding client still refuses an object bound to
-        // another name, as its reads would.
-        let binding = stored.header.context.get(KEY_OBJECT).map(str::to_owned);
-        if self.cfg.bind_object_key
-            && let Some(found) = &binding
-            && found.as_str() != r.loc.path.as_ref()
-        {
-            return Err(read_err(
-                &r.loc.url,
-                DecryptError::BindingMismatch {
-                    expected: r.loc.path.to_string(),
-                    found: found.clone(),
-                },
-            ));
-        }
-        if opts.dry_run {
-            return Ok(Reencrypted::WouldRewrite);
-        }
-        // Without an e-tag or version neither the pinned body read nor the
-        // check before the commit could notice a concurrent writer.
-        if stored.meta.e_tag.is_none() && stored.meta.version.is_none() {
-            return Err(Error::Generic(format!(
-                "{} reports neither an e-tag nor a version, so a concurrent change could not be detected; not re-encrypted",
-                redacted(&r.loc.url)
-            )));
-        }
+        let binding = match self.screen(&stored, &r.loc, opts)? {
+            ControlFlow::Break(outcome) => return Ok(outcome),
+            ControlFlow::Continue(binding) => binding,
+        };
 
         // Before any write: a context that cannot be written fails here.
         let context = self.context_bound(binding.as_deref(), caller_pairs(&stored.header))?;
@@ -502,20 +468,78 @@ impl Envelope {
             Err(e) => return Err(e),
         }
 
+        self.verify_rewritten(r, &opts.from).await?;
+        Ok(Reencrypted::Rewritten)
+    }
+
+    /// The decisions that need no store call, in order: the object must name
+    /// `opts.from`, predate the cutoff, not be bound to another name, and carry
+    /// an e-tag or version unless this is a dry run. `Continue` holds the
+    /// object's own binding, which the rewrite keeps.
+    fn screen(
+        &self,
+        stored: &StoredHeader,
+        loc: &Location,
+        opts: &ReencryptOptions,
+    ) -> Result<ControlFlow<Reencrypted, Option<String>>> {
+        if !self.names_key(&stored.header, &opts.from) {
+            return Ok(ControlFlow::Break(Reencrypted::Skipped));
+        }
+        // A store that reports no modification time yields the epoch; such an
+        // object cannot be shown to predate the cutoff.
+        let modified = stored.meta.last_modified;
+        if opts
+            .before
+            .is_some_and(|b| modified >= b || modified == chrono::DateTime::UNIX_EPOCH)
+        {
+            return Ok(ControlFlow::Break(Reencrypted::AfterCutoff));
+        }
+        // The object keeps its own binding (or none), whatever this client's
+        // `bind_object_key`; a binding client still refuses an object bound to
+        // another name, as its reads would.
+        let binding = stored.header.context.get(KEY_OBJECT).map(str::to_owned);
+        if self.cfg.bind_object_key
+            && let Some(found) = &binding
+            && found.as_str() != loc.path.as_ref()
+        {
+            return Err(read_err(
+                &loc.url,
+                DecryptError::BindingMismatch {
+                    expected: loc.path.to_string(),
+                    found: found.clone(),
+                },
+            ));
+        }
+        if opts.dry_run {
+            return Ok(ControlFlow::Break(Reencrypted::WouldRewrite));
+        }
+        // Without an e-tag or version neither the pinned body read nor the
+        // check before the commit could notice a concurrent writer.
+        if stored.meta.e_tag.is_none() && stored.meta.version.is_none() {
+            return Err(Error::Generic(format!(
+                "{} reports neither an e-tag nor a version, so a concurrent change could not be detected; not re-encrypted",
+                redacted(&loc.url)
+            )));
+        }
+        Ok(ControlFlow::Continue(binding))
+    }
+
+    /// Reads the rewritten object back: its header must name a key of the
+    /// keyring and not `from`.
+    async fn verify_rewritten(&self, r: &Resolved, from: &str) -> Result<()> {
         let fresh = self.read_header(r.backend.as_ref(), &r.loc).await?;
         let usable = self
             .cfg
             .key_provider
             .unwrap(&fresh.header.edks, &fresh.header.context)
             .await;
-        if self.names_key(&fresh.header, &opts.from) || usable.is_err() {
+        if self.names_key(&fresh.header, from) || usable.is_err() {
             return Err(Error::Generic(format!(
-                "re-encrypted object {} failed verification: it must name a key of the keyring and not {:?}",
-                redacted(&r.loc.url),
-                opts.from
+                "re-encrypted object {} failed verification: it must name a key of the keyring and not {from:?}",
+                redacted(&r.loc.url)
             )));
         }
-        Ok(Reencrypted::Rewritten)
+        Ok(())
     }
 
     /// The context of a message written to `loc`. Fails on reserved caller
@@ -601,7 +625,7 @@ enum EncodeState {
     },
     /// Like `Start`, but the caller context comes from `slot`, which the
     /// decrypting `plain` fills before it yields anything. The first item of
-    /// `plain` is read before the header is written. `plain` must be fused.
+    /// `plain` is read before the header is written.
     Deferred {
         envelope: Envelope,
         loc: Location,
@@ -617,6 +641,24 @@ enum EncodeState {
 }
 
 impl EncodeState {
+    /// Begins the message with `context` and moves to `Run`, with `cur` as the
+    /// first plaintext chunk. A failed context or begin ends the stream.
+    async fn started(
+        envelope: &Envelope,
+        context: Result<EncryptionContext>,
+        plain: ByteStream,
+        cur: Bytes,
+    ) -> (Result<Bytes>, Self) {
+        let begun = match context {
+            Ok(context) => envelope.begin(context).await,
+            Err(e) => Err(e),
+        };
+        match begun {
+            Ok((header, enc)) => (Ok(header), Self::Run { enc, plain, cur }),
+            Err(e) => (Err(e), Self::Done),
+        }
+    }
+
     async fn step(self) -> Option<(Result<Bytes>, Self)> {
         match self {
             Self::Deferred {
@@ -628,7 +670,12 @@ impl EncodeState {
                 let first = match plain.next().await {
                     Some(Err(e)) => return Some((Err(e), Self::Done)),
                     Some(Ok(chunk)) => chunk,
-                    None => Bytes::new(),
+                    None => {
+                        // `Run` polls `plain` again, and a stream that ended
+                        // must not be polled: give it an empty one.
+                        plain = stream::empty().boxed();
+                        Bytes::new()
+                    }
                 };
                 // An empty plaintext ends the stream only after its header
                 // verified, so an empty slot here is a bug, not an input.
@@ -641,37 +688,13 @@ impl EncodeState {
                 let context = caller
                     .ok_or_else(|| Error::Generic("source header was not verified".to_owned()))
                     .and_then(|ctx| envelope.context(&loc, ctx));
-                let begun = match context {
-                    Ok(context) => envelope.begin(context).await,
-                    Err(e) => Err(e),
-                };
-                Some(match begun {
-                    Ok((header, enc)) => (
-                        Ok(header),
-                        Self::Run {
-                            enc,
-                            plain,
-                            cur: first,
-                        },
-                    ),
-                    Err(e) => (Err(e), Self::Done),
-                })
+                Some(Self::started(&envelope, context, plain, first).await)
             }
             Self::Start {
                 envelope,
                 context,
                 plain,
-            } => Some(match envelope.begin(context).await {
-                Ok((header, enc)) => (
-                    Ok(header),
-                    Self::Run {
-                        enc,
-                        plain,
-                        cur: Bytes::new(),
-                    },
-                ),
-                Err(e) => (Err(e), Self::Done),
-            }),
+            } => Some(Self::started(&envelope, Ok(context), plain, Bytes::new()).await),
             Self::Run {
                 mut enc,
                 mut plain,

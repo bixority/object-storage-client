@@ -82,11 +82,15 @@ pub struct Keyring {
 /// An immutable view of the keys; replaced as a whole on reload.
 struct Snapshot {
     active: String,
-    keys: BTreeMap<String, Arc<RawAesKey>>,
-    /// Full check tag of each key, to recognize an unchanged key on reload.
-    tags: BTreeMap<String, [u8; 32]>,
-    /// Newest first, ties by ID.
-    info: Vec<KeyInfo>,
+    keys: BTreeMap<String, Held>,
+}
+
+/// One key of a [`Snapshot`].
+struct Held {
+    key: Arc<RawAesKey>,
+    /// Full check tag, to recognize an unchanged key on reload.
+    tag: [u8; 32],
+    created: NaiveDate,
 }
 
 struct Source {
@@ -173,7 +177,7 @@ impl std::fmt::Debug for Keyring {
         let snap = self.current();
         f.debug_struct("Keyring")
             .field("active", &snap.active)
-            .field("keys", &snap.keys.keys().collect::<Vec<_>>())
+            .field("keys", &snap.keys.keys())
             .field("path", &self.source.as_ref().map(|s| &s.path))
             .finish_non_exhaustive()
     }
@@ -201,8 +205,8 @@ impl Keyring {
         // reloads at another file. Not canonicalized: that would pin the
         // target of a Kubernetes `..data` symlink and miss Secret updates.
         let path = std::path::absolute(&given).map_err(KeyError::io(&given))?;
-        let (raw, identity) = read_file(&path)?;
-        let snapshot = Snapshot::build(parse_bytes(&raw)?, None);
+        let (doc, identity) = load(&path)?;
+        let snapshot = Snapshot::build(doc, None);
         Ok(Self {
             snapshot: RwLock::new(Arc::new(snapshot)),
             source: Some(Source {
@@ -270,10 +274,20 @@ impl Keyring {
     pub(crate) fn status_on(&self, today: NaiveDate) -> KeyringStatus {
         let snap = self.current();
         let age = snap
-            .info
-            .iter()
-            .find(|k| k.id == snap.active)
+            .keys
+            .get(&snap.active)
             .map_or(0, |k| (today - k.created).num_days());
+        // Newest first, ties by ID. IDs are unique, so an unstable sort is
+        // deterministic and needs no scratch space.
+        let mut keys: Vec<KeyInfo> = snap
+            .keys
+            .iter()
+            .map(|(id, k)| KeyInfo {
+                id: id.clone(),
+                created: k.created,
+            })
+            .collect();
+        keys.sort_unstable_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
         let last_reload_error = self.source.as_ref().and_then(|s| {
             s.state
                 .lock()
@@ -283,7 +297,7 @@ impl Keyring {
         });
         KeyringStatus {
             active: snap.active.clone(),
-            keys: snap.info.clone(),
+            keys,
             active_age_days: age,
             last_reload_error,
         }
@@ -300,7 +314,7 @@ impl Keyring {
     #[must_use]
     pub fn wraps(&self) -> u64 {
         let snap = self.current();
-        snap.keys.get(&snap.active).map_or(0, |k| k.wraps())
+        snap.keys.get(&snap.active).map_or(0, |k| k.key.wraps())
     }
 
     fn current(&self) -> Arc<Snapshot> {
@@ -340,6 +354,13 @@ impl Keyring {
             st.identity
         };
 
+        src.record(self.reload(src, known));
+    }
+
+    /// Swaps in the file's keyring when the file differs from the one read
+    /// before (`known`). Returns the identity of the file it loaded, or `None`
+    /// when the file is unchanged.
+    fn reload(&self, src: &Source, known: Identity) -> Result<Option<Identity>, KeyError> {
         #[cfg(test)]
         {
             let hook = src
@@ -351,42 +372,34 @@ impl Keyring {
                 hook();
             }
         }
-        let meta = match std::fs::metadata(&src.path) {
-            Ok(meta) => meta,
-            Err(e) => {
-                Self::record(src, None, Some(KeyError::io(&src.path)(e).to_string()));
-                return;
-            }
-        };
+        let meta = std::fs::metadata(&src.path).map_err(KeyError::io(&src.path))?;
         if Identity::of(&meta) == known {
-            Self::record(src, None, None);
-            return;
+            return Ok(None);
         }
-        let loaded = read_file(&src.path).and_then(|(raw, identity)| {
-            let doc = parse_bytes(&raw)?;
-            Ok((doc, identity))
-        });
-        match loaded {
-            Ok((doc, identity)) => {
-                let fresh = Arc::new(Snapshot::build(doc, Some(&self.current())));
-                *self
-                    .snapshot
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner) = fresh;
-                Self::record(src, Some(identity), None);
-            }
-            Err(e) => Self::record(src, None, Some(e.to_string())),
-        }
+        let (doc, identity) = load(&src.path)?;
+        let fresh = Arc::new(Snapshot::build(doc, Some(&self.current())));
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = fresh;
+        Ok(Some(identity))
     }
+}
 
+impl Source {
     /// Stores the outcome of a reload: a new file identity (if one was
     /// loaded) and the error, if any.
-    fn record(src: &Source, identity: Option<Identity>, error: Option<String>) {
-        let mut st = src.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(identity) = identity {
-            st.identity = identity;
+    fn record(&self, outcome: Result<Option<Identity>, KeyError>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match outcome {
+            Ok(identity) => {
+                if let Some(identity) = identity {
+                    st.identity = identity;
+                }
+                st.last_error = None;
+            }
+            Err(e) => st.last_error = Some(e.to_string()),
         }
-        st.last_error = error;
     }
 }
 
@@ -422,8 +435,7 @@ impl KeyProvider for Keyring {
         self.check(Check::Due);
         let snap = self.current();
         let key = snap
-            .keys
-            .get(&snap.active)
+            .key(&snap.active)
             .ok_or_else(|| KeyError::ActiveKeyMissing {
                 id: snap.active.clone(),
             })?;
@@ -438,7 +450,7 @@ impl KeyProvider for Keyring {
         self.check(Check::Due);
         let snap = self.current();
         let aad = ctx.serialize()?;
-        let unknown = match unwrap_edks(NAMESPACE, &snap.keys, edks, &aad) {
+        let unknown = match unwrap_edks(NAMESPACE, |n| snap.key(n), edks, &aad) {
             Err(e @ KeyError::UnknownKey { .. }) if self.source.is_some() => e,
             result => return result,
         };
@@ -448,7 +460,7 @@ impl KeyProvider for Keyring {
         if Arc::ptr_eq(&snap, &fresh) {
             return Err(unknown);
         }
-        unwrap_edks(NAMESPACE, &fresh.keys, edks, &aad)
+        unwrap_edks(NAMESPACE, |n| fresh.key(n), edks, &aad)
     }
 }
 
@@ -456,32 +468,35 @@ impl Snapshot {
     /// Keys that `previous` holds with the same ID and material keep their
     /// `RawAesKey` (and so their wrap counter).
     fn build(doc: Document, previous: Option<&Self>) -> Self {
-        let mut keys = BTreeMap::new();
-        let mut tags = BTreeMap::new();
-        let mut info = Vec::with_capacity(doc.keys.len());
-        for entry in doc.keys {
-            let tag = check_tag(&entry.material);
-            let reused = previous.and_then(|p| {
-                (p.tags.get(&entry.id) == Some(&tag))
-                    .then(|| p.keys.get(&entry.id).map(Arc::clone))
-                    .flatten()
-            });
-            let key = reused
-                .unwrap_or_else(|| Arc::new(RawAesKey::new(entry.id.clone(), &entry.material)));
-            info.push(KeyInfo {
-                id: entry.id.clone(),
-                created: entry.created,
-            });
-            keys.insert(entry.id.clone(), key);
-            tags.insert(entry.id, tag);
-        }
-        info.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
+        let keys = doc
+            .keys
+            .into_iter()
+            .map(|entry| {
+                let tag = check_tag(&entry.material);
+                let key = previous
+                    .and_then(|p| p.keys.get(&entry.id))
+                    .filter(|held| held.tag == tag)
+                    .map_or_else(
+                        || Arc::new(RawAesKey::new(entry.id.clone(), &entry.material)),
+                        |held| Arc::clone(&held.key),
+                    );
+                let held = Held {
+                    key,
+                    tag,
+                    created: entry.created,
+                };
+                (entry.id, held)
+            })
+            .collect();
         Self {
             active: doc.active,
             keys,
-            tags,
-            info,
         }
+    }
+
+    /// The wrapping key with this ID.
+    fn key(&self, id: &str) -> Option<&RawAesKey> {
+        self.keys.get(id).map(|held| &*held.key)
     }
 }
 
@@ -614,14 +629,16 @@ fn parse_key(n: usize, rest: &str) -> Result<Entry, KeyError> {
     if material.len() != 64 || check.len() != 16 {
         return Err(malformed(n, "material or check has the wrong length"));
     }
-    let decoded = Zeroizing::new(
-        crate::hex::decode(material).ok_or_else(|| malformed(n, "material is not hex"))?,
-    );
+    // Decoded straight into the zeroizing box, so no other copy of the key
+    // exists (the lengths were checked above).
     let mut bytes = Box::new(Zeroizing::new([0u8; 32]));
-    bytes.copy_from_slice(&decoded);
-    let stated: [u8; 8] = crate::hex::decode(check)
-        .and_then(|v| <[u8; 8]>::try_from(v).ok())
-        .ok_or_else(|| malformed(n, "check is not hex"))?;
+    if !crate::hex::decode_into(material, &mut bytes[..]) {
+        return Err(malformed(n, "material is not hex"));
+    }
+    let mut stated = [0u8; 8];
+    if !crate::hex::decode_into(check, &mut stated) {
+        return Err(malformed(n, "check is not hex"));
+    }
 
     let actual = check_value(&bytes);
     if verify_slices_are_equal(&actual, &stated).is_err() {
@@ -807,6 +824,13 @@ fn open_read(path: &Path) -> std::io::Result<File> {
 #[cfg(not(unix))]
 fn open_read(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).open(path)
+}
+
+/// Reads and parses the keyring file. The raw text, which holds key material,
+/// is wiped before this returns.
+fn load(path: &Path) -> Result<(Document, Identity), KeyError> {
+    let (raw, identity) = read_file(path)?;
+    Ok((parse_bytes(&raw)?, identity))
 }
 
 /// Opens the keyring file, checks the open handle (regular file, owner, mode,

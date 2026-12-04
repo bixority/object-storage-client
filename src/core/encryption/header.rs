@@ -1,9 +1,11 @@
 //! ESDK message format v2 header (suite `0x0478`, framed) with decode limits.
 
 use super::context::{EncryptionContext, FORMAT_V1, KEY_FORMAT, put_len};
+use crate::codec::OSC_PREFIX;
 
-const VERSION_2: u8 = 0x02;
-const SUITE_0478: u16 = 0x0478;
+/// Version 2 with the signed suite `0x0578`, which this crate does not
+/// support.
+const SIGNED_PREFIX: [u8; 3] = [OSC_PREFIX[0], 0x05, OSC_PREFIX[2]];
 const CONTENT_FRAMED: u8 = 0x02;
 /// `content_type | frame_length | suite_data | auth_tag`
 const TAIL_LEN: usize = 1 + 4 + 32 + 16;
@@ -169,8 +171,12 @@ pub struct Header {
 /// Result of [`HeaderCodec::parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeaderParse {
-    /// The buffer is a valid prefix; supply more bytes.
-    NeedMore,
+    /// The buffer is a valid prefix; supply more bytes. The payload is the
+    /// smallest buffer length at which parsing can make further progress.
+    /// Parsing is sequential and depends only on the bytes before the point it
+    /// stopped, so a caller may skip re-parsing until the buffer reaches that
+    /// length and still fail at the same moment.
+    NeedMore(usize),
     /// A complete header.
     Done {
         /// The header.
@@ -220,13 +226,11 @@ impl<'a> Cursor<'a> {
     }
 
     fn u16(&mut self) -> Result<u16, Stop> {
-        let b = self.take(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
+        self.array().map(u16::from_be_bytes)
     }
 
     fn u32(&mut self) -> Result<u32, Stop> {
-        let b = self.take(4)?;
-        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        self.array().map(u32::from_be_bytes)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], Stop> {
@@ -252,21 +256,9 @@ impl HeaderCodec {
     /// A [`FormatError`] as soon as the bytes seen so far are invalid or
     /// exceed a limit.
     pub fn parse(buf: &[u8], limits: &DecodeLimits) -> Result<HeaderParse, FormatError> {
-        Self::parse_hinted(buf, limits).map(|(parse, _)| parse)
-    }
-
-    /// Like [`Self::parse`], also returning the smallest buffer length at
-    /// which parsing can make further progress when the result is `NeedMore`
-    /// (`0` otherwise). Parsing is sequential and depends only on the bytes
-    /// before the point it stopped, so a caller may skip re-parsing until the
-    /// buffer reaches that length and still fail at the same moment.
-    pub(crate) fn parse_hinted(
-        buf: &[u8],
-        limits: &DecodeLimits,
-    ) -> Result<(HeaderParse, usize), FormatError> {
         match Self::parse_inner(buf, limits) {
-            Ok(done) => Ok((done, 0)),
-            Err(Stop::More(need)) => Ok((HeaderParse::NeedMore, need)),
+            Ok(done) => Ok(done),
+            Err(Stop::More(need)) => Ok(HeaderParse::NeedMore(need)),
             Err(Stop::Fail(e)) => Err(e),
         }
     }
@@ -284,10 +276,10 @@ impl HeaderCodec {
         };
         // Classify on the whole prefix so a plain object that merely starts
         // with 0x01 or 0x02 is not mistaken for a damaged envelope.
-        match (buf[0], buf[1], buf[2]) {
-            (VERSION_2, 0x04, 0x78) => {}
-            (VERSION_2, 0x05, 0x78) => return Err(FormatError::UnsupportedSuite(0x0578).into()),
-            (0x01, 0x80, _) => return Err(FormatError::UnsupportedVersion.into()),
+        match [buf[0], buf[1], buf[2]] {
+            OSC_PREFIX => {}
+            SIGNED_PREFIX => return Err(FormatError::UnsupportedSuite(0x0578).into()),
+            [0x01, 0x80, _] => return Err(FormatError::UnsupportedVersion.into()),
             _ => return Err(FormatError::NotOsc.into()),
         }
         c.take(3)?;
@@ -370,8 +362,7 @@ impl HeaderCodec {
                 .sum::<usize>()
             + 16;
         let mut out = Vec::with_capacity(size);
-        out.push(VERSION_2);
-        out.extend_from_slice(&SUITE_0478.to_be_bytes());
+        out.extend_from_slice(&OSC_PREFIX);
         out.extend_from_slice(&h.message_id);
         put_len(&mut out, ctx_len)?;
         h.context.serialize_into(&mut out)?;
@@ -558,11 +549,14 @@ mod tests {
     fn every_strict_prefix_needs_more() {
         let bytes = ser(&sample());
         for n in 0..bytes.len() {
-            assert_eq!(
-                HeaderCodec::parse(&bytes[..n], &DecodeLimits::default()),
-                Ok(HeaderParse::NeedMore),
-                "prefix {n}"
-            );
+            // The hint is a buffer length that gets past the stopping point:
+            // beyond the prefix, and never beyond the whole header.
+            match HeaderCodec::parse(&bytes[..n], &DecodeLimits::default()) {
+                Ok(HeaderParse::NeedMore(hint)) => {
+                    assert!(hint > n && hint <= bytes.len(), "prefix {n}: hint {hint}");
+                }
+                other => panic!("prefix {n}: {other:?}"),
+            }
         }
     }
 
@@ -582,7 +576,7 @@ mod tests {
             let limits = DecodeLimits::default();
             assert_eq!(
                 HeaderCodec::parse(&[bad], &limits),
-                Ok(HeaderParse::NeedMore)
+                Ok(HeaderParse::NeedMore(CLASSIFY_LEN))
             );
             assert!(HeaderCodec::parse(&[bad, 4, 0x78], &limits).is_err());
         }
@@ -678,8 +672,7 @@ mod tests {
         assert!(HeaderCodec::parse(&b, &exact).is_ok());
 
         // A huge declared aad_len fails without waiting for its bytes.
-        let mut head = vec![VERSION_2];
-        head.extend_from_slice(&SUITE_0478.to_be_bytes());
+        let mut head = OSC_PREFIX.to_vec();
         head.extend_from_slice(&[0; 32]);
         head.extend_from_slice(&u16::MAX.to_be_bytes());
         assert_eq!(parse_err(&head), FormatError::HeaderTooLong);
@@ -705,8 +698,7 @@ mod tests {
 
     #[test]
     fn overrunning_and_unsorted_context_are_malformed() {
-        let mut b = vec![VERSION_2];
-        b.extend_from_slice(&SUITE_0478.to_be_bytes());
+        let mut b = OSC_PREFIX.to_vec();
         b.extend_from_slice(&[0; 32]);
         // aad_len 5: count 1, key length 5 but only one byte left
         b.extend_from_slice(&5u16.to_be_bytes());
@@ -812,7 +804,7 @@ mod tests {
             assert!(matches!(only, Ok(HeaderParse::Done { .. })), "{file}");
             assert_eq!(
                 HeaderCodec::parse(&bytes[..header_len - 1], &DecodeLimits::default()),
-                Ok(HeaderParse::NeedMore),
+                Ok(HeaderParse::NeedMore(header_len)),
                 "{file}"
             );
         }

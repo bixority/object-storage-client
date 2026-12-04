@@ -4,13 +4,10 @@
 //! `provider_info = key_name | tag_len_bits u32 (128) | iv_len u32 (12) | iv`,
 //! `ciphertext = enc(DEK)[32] | tag[16]`, AAD = serialized encryption context.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::rand;
-use zeroize::Zeroizing;
 
 use super::{DataKey, KeyError};
 use crate::encryption::header::EncryptedDataKey;
@@ -113,14 +110,20 @@ impl RawAesKey {
         let mut iv = [0u8; IV_LEN];
         iv.copy_from_slice(&rest[8..]);
 
-        // Decrypted in place inside a zeroizing buffer; the key is then copied
-        // straight into its own zeroizing storage.
-        let mut buf = Zeroizing::new(edk.ciphertext.clone());
-        let plain = self
-            .key
-            .open_in_place(Nonce::assume_unique_for_key(iv), Aad::from(aad), &mut buf)
+        // Decrypted straight into the key's own zeroizing storage. On failure
+        // it may hold garbage and is wiped when dropped.
+        let (ciphertext, tag) = edk.ciphertext.split_at(32);
+        let mut dek = DataKey::zeroed();
+        self.key
+            .open_separate_gather(
+                Nonce::assume_unique_for_key(iv),
+                Aad::from(aad),
+                ciphertext,
+                tag,
+                dek.as_mut_bytes(),
+            )
             .map_err(|_| fail())?;
-        DataKey::from_slice(plain).ok_or_else(fail)
+        Ok(dek)
     }
 }
 
@@ -144,37 +147,47 @@ pub(crate) fn key_name_in<'a>(edk: &'a EncryptedDataKey, namespace: &str) -> Opt
 /// [`KeyError::UnknownKey`] when no such EDK exists (listing the key names of
 /// the EDKs in `namespace` and the provider IDs of the others), otherwise the
 /// last [`KeyError::UnwrapFailed`].
-pub(crate) fn unwrap_edks(
+pub(crate) fn unwrap_edks<'k>(
     namespace: &str,
-    keys: &BTreeMap<String, Arc<RawAesKey>>,
+    keys: impl Fn(&str) -> Option<&'k RawAesKey>,
     edks: &[EncryptedDataKey],
     aad: &[u8],
 ) -> Result<DataKey, KeyError> {
-    let mut seen = Vec::new();
-    let mut foreign = Vec::new();
     let mut last = None;
     for edk in edks {
-        if edk.provider_id != namespace {
-            if !foreign.contains(&edk.provider_id) {
-                foreign.push(edk.provider_id.clone());
-            }
-            continue;
-        }
-        let Some(name) = edk_key_name(edk) else {
+        let Some(name) = key_name_in(edk, namespace) else {
             continue;
         };
-        seen.push(name.to_owned());
-        if let Some(key) = keys.get(name) {
+        if let Some(key) = keys(name) {
             match key.unwrap(edk, aad) {
                 Ok(dek) => return Ok(dek),
                 Err(e) => last = Some(e),
             }
         }
     }
-    Err(last.unwrap_or(KeyError::UnknownKey {
+    Err(last.unwrap_or_else(|| unknown_key(namespace, edks)))
+}
+
+/// The error for EDKs that name no key in `keys`, built only on failure: the
+/// key names of the EDKs in `namespace` in order, and the provider IDs of the
+/// others without repeats.
+#[cold]
+fn unknown_key(namespace: &str, edks: &[EncryptedDataKey]) -> KeyError {
+    let mut seen = Vec::new();
+    let mut foreign = Vec::new();
+    for edk in edks {
+        if edk.provider_id != namespace {
+            if !foreign.contains(&edk.provider_id) {
+                foreign.push(edk.provider_id.clone());
+            }
+        } else if let Some(name) = edk_key_name(edk) {
+            seen.push(name.to_owned());
+        }
+    }
+    KeyError::UnknownKey {
         key_ids: seen,
         foreign_provider_ids: foreign,
-    }))
+    }
 }
 
 #[cfg(test)]
@@ -183,6 +196,7 @@ mod tests {
     use crate::encryption::context::EncryptionContext;
     use crate::encryption::keys::KeyProvider;
     use crate::encryption::keys::Keyring;
+    use std::collections::BTreeMap;
 
     const KEK: [u8; 32] = [0x5a; 32];
 
@@ -265,12 +279,12 @@ mod tests {
     fn edks_without_a_readable_key_name_are_skipped_not_matched() {
         let k = key();
         let good = k.wrap("osc-file", &dek(), b"c").expect("wrap");
-        let keys = BTreeMap::from([("kek-a".to_owned(), Arc::new(key()))]);
+        let keys = BTreeMap::from([("kek-a".to_owned(), key())]);
         let mut short = good.clone();
         short.provider_info.truncate(INFO_SUFFIX - 1);
         let mut not_utf8 = good.clone();
         not_utf8.provider_info[0] = 0xff;
-        let err = unwrap_edks("osc-file", &keys, &[short, not_utf8], b"c")
+        let err = unwrap_edks("osc-file", |n| keys.get(n), &[short, not_utf8], b"c")
             .err()
             .expect("no usable edk");
         assert!(
@@ -281,7 +295,7 @@ mod tests {
         // A usable EDK after the unreadable ones still opens.
         let mut bad = good.clone();
         bad.provider_info.truncate(INFO_SUFFIX - 1);
-        let dek = unwrap_edks("osc-file", &keys, &[bad, good], b"c").expect("opens");
+        let dek = unwrap_edks("osc-file", |n| keys.get(n), &[bad, good], b"c").expect("opens");
         assert_eq!(dek.as_bytes(), &[7; 32]);
     }
 
@@ -344,10 +358,8 @@ mod tests {
             .expect("wrap")
     }
 
-    fn keys_a() -> BTreeMap<String, Arc<RawAesKey>> {
-        let mut keys = BTreeMap::new();
-        keys.insert("kek-a".to_owned(), Arc::new(key()));
-        keys
+    fn keys_a() -> BTreeMap<String, RawAesKey> {
+        BTreeMap::from([("kek-a".to_owned(), key())])
     }
 
     #[test]
@@ -355,16 +367,26 @@ mod tests {
         let keys = keys_a();
         let bad = edk_with("kek-a", 0x11, b"ctx"); // same name, wrong material
         let good = edk_with("kek-a", 0x5a, b"ctx");
-        let got = unwrap_edks("osc-file", &keys, &[bad.clone(), good.clone()], b"ctx")
-            .expect("second EDK opens");
+        let got = unwrap_edks(
+            "osc-file",
+            |n| keys.get(n),
+            &[bad.clone(), good.clone()],
+            b"ctx",
+        )
+        .expect("second EDK opens");
         assert_eq!(got.as_bytes(), &[7; 32]);
         // The same list in the other order, and with unknown / foreign EDKs
         // in front.
         let unknown = edk_with("kek-z", 0x22, b"ctx");
         let mut foreign = good.clone();
         foreign.provider_id = "aws-kms".into();
-        let got = unwrap_edks("osc-file", &keys, &[foreign, unknown, bad, good], b"ctx")
-            .expect("fallthrough");
+        let got = unwrap_edks(
+            "osc-file",
+            |n| keys.get(n),
+            &[foreign, unknown, bad, good],
+            b"ctx",
+        )
+        .expect("fallthrough");
         assert_eq!(got.as_bytes(), &[7; 32]);
     }
 
@@ -375,7 +397,7 @@ mod tests {
         let unknown = edk_with("kek-z", 0x22, b"ctx");
         for edks in [[unknown.clone(), bad.clone()], [bad, unknown]] {
             assert!(matches!(
-                unwrap_edks("osc-file", &keys, &edks, b"ctx"),
+                unwrap_edks("osc-file", |n| keys.get(n), &edks, b"ctx"),
                 Err(KeyError::UnwrapFailed { key_id }) if key_id == "kek-a"
             ));
         }

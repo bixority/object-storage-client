@@ -50,6 +50,10 @@ markers = [
     "large: 4 GiB round trips; local only",
 ]
 
+[tool.ruff]
+# The examples in the docs keep their hand-aligned comments.
+extend-exclude = ["*.md"]
+
 [tool.ruff.lint.per-file-ignores]
 # These tests stall the event loop with time.sleep on purpose.
 "tests/python/test_plain_client.py" = ["ASYNC251"]

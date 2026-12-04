@@ -30,9 +30,13 @@ async def collect(stream) -> bytes:
 
 def test_construction_routes(plain, keyring):
     assert isinstance(plain.with_encryption(keyring), EncryptedObjectStorageClient)
-    direct = EncryptedObjectStorageClient(keyring, bind_object_key=False, frame_length=4096)
+    direct = EncryptedObjectStorageClient(
+        keyring, bind_object_key=False, frame_length=4096
+    )
     assert isinstance(direct.without_encryption(), ObjectStorageClient)
-    assert isinstance(plain.with_encryption(keyring).without_encryption(), ObjectStorageClient)
+    assert isinstance(
+        plain.with_encryption(keyring).without_encryption(), ObjectStorageClient
+    )
 
 
 async def test_encrypted_constructor_accepts_profile(keyring, store):
@@ -132,9 +136,7 @@ def test_repr_shows_path_and_active_id_only(keyring, keyring_path):
     assert "material" not in r and "check" not in r
 
 
-def test_repr_shows_the_absolute_path_of_a_relative_one(
-    keyring_path, monkeypatch
-):
+def test_repr_shows_the_absolute_path_of_a_relative_one(keyring_path, monkeypatch):
     monkeypatch.chdir(keyring_path.parent)
     ring = Keyring.from_file(keyring_path.name)
     assert repr(str(keyring_path))[1:-1] in repr(ring)
@@ -231,7 +233,9 @@ async def test_reserved_context_key_raises_before_io(secure, plain, store):
         with pytest.raises(ValueError, match="reserved context key"):
             await secure.put_object(f"{store}/r.bin", b"x", context={bad: "v"})
         with pytest.raises(ValueError, match="reserved context key"):
-            await secure.put_object_stream(f"{store}/r.bin", chunks(b"x"), context={bad: "v"})
+            await secure.put_object_stream(
+                f"{store}/r.bin", chunks(b"x"), context={bad: "v"}
+            )
     assert not await plain.object_exists(f"{store}/r.bin")
 
 
@@ -347,7 +351,9 @@ async def test_empty_and_zero_chunk_objects(secure, plain, store):
 # Review focus 2: unusual object keys.
 
 
-@pytest.mark.parametrize("name", ["with space.bin", "100%.bin", "pct%20enc.bin", "ключ-鍵.bin"])
+@pytest.mark.parametrize(
+    "name", ["with space.bin", "100%.bin", "pct%20enc.bin", "ключ-鍵.bin"]
+)
 async def test_unusual_keys(secure, store, name):
     url = f"{store}/{quote(name)}"
     await secure.put_object(url, b"payload")
@@ -398,7 +404,9 @@ async def test_bind_object_key_false_allows_rename(plain, keyring, store):
     assert await secure.get_object(f"{store}/two") == b"data"
 
 
-async def test_reserved_prefix_is_case_insensitive_in_context_only_for_callers(secure, store):
+async def test_reserved_prefix_is_case_insensitive_in_context_only_for_callers(
+    secure, store
+):
     # Library entries keep their exact lowercase names; only caller keys are checked.
     url = f"{store}/ci.bin"
     await secure.put_object(url, b"x", context={"tenant": "acme", "oscar": "ok"})
@@ -422,7 +430,9 @@ def test_wraps_counts_wraps_of_this_keyring(keyring, keyring_path, store):
         keyring.wraps = 5
 
 
-async def test_reload_after_atomic_replace(plain, keyring_path, two_keyring_path, store):
+async def test_reload_after_atomic_replace(
+    plain, keyring_path, two_keyring_path, store
+):
     a = Keyring.from_file(keyring_path)
     client_a = plain.with_encryption(a)
     client_b = plain.with_encryption(Keyring.from_file(two_keyring_path))
@@ -457,7 +467,9 @@ async def test_reencrypt(plain, keyring_path, two_keyring_path, store, tmp_path)
     assert await secure.reencrypt(url, first) == "rewritten"
     assert path.read_bytes() != before
     assert await secure.get_object(url) == b"rotate me"
-    assert (await secure.inspect_encryption(url))["key_names"] == [new.status()["active"]]
+    assert (await secure.inspect_encryption(url))["key_names"] == [
+        new.status()["active"]
+    ]
     assert await secure.reencrypt(url, first) == "skipped"
 
 
@@ -466,7 +478,9 @@ async def test_reencrypt_refuses_a_key_the_keyring_does_not_hold(
 ):
     first = Keyring.from_file(keyring_path).status()["active"]
     secure = plain.with_encryption(Keyring.from_file(two_keyring_path))
-    await plain.with_encryption(Keyring.from_file(keyring_path)).put_object(f"{store}/u", b"x")
+    await plain.with_encryption(Keyring.from_file(keyring_path)).put_object(
+        f"{store}/u", b"x"
+    )
     # Refused before the object is read, so even a missing object does not matter.
     for url in (f"{store}/u", f"{store}/missing"):
         with pytest.raises(EncryptionError):
@@ -477,7 +491,9 @@ async def test_reencrypt_refuses_a_key_the_keyring_does_not_hold(
 async def test_reencrypt_cutoff_and_plain(plain, keyring_path, two_keyring_path, store):
     first = Keyring.from_file(keyring_path).status()["active"]
     secure = plain.with_encryption(Keyring.from_file(two_keyring_path))
-    await plain.with_encryption(Keyring.from_file(keyring_path)).put_object(f"{store}/c", b"x")
+    await plain.with_encryption(Keyring.from_file(keyring_path)).put_object(
+        f"{store}/c", b"x"
+    )
     past = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC)
     assert await secure.reencrypt(f"{store}/c", first, before=past) == "after-cutoff"
     await plain.put_object(f"{store}/p", b"plain")
@@ -489,12 +505,15 @@ async def test_reencrypt_before_accepts_any_aware_offset(
 ):
     first = Keyring.from_file(keyring_path).status()["active"]
     secure = plain.with_encryption(Keyring.from_file(two_keyring_path))
-    await plain.with_encryption(Keyring.from_file(keyring_path)).put_object(f"{store}/c", b"x")
+    await plain.with_encryption(Keyring.from_file(keyring_path)).put_object(
+        f"{store}/c", b"x"
+    )
     # A sub-minute offset used to be rejected as "not timezone-aware".
     odd = datetime.timezone(datetime.timedelta(hours=5, seconds=30))
     before = datetime.datetime(2020, 1, 1, tzinfo=odd)
     assert (
-        await secure.reencrypt(f"{store}/c", first, before=before, dry_run=True) == "after-cutoff"
+        await secure.reencrypt(f"{store}/c", first, before=before, dry_run=True)
+        == "after-cutoff"
     )
     with pytest.raises(TypeError):
         await secure.reencrypt(f"{store}/c", first, before="2020-01-01", dry_run=True)
@@ -506,7 +525,9 @@ async def test_reencrypt_argument_errors(plain, two_keyring_path, store):
     with pytest.raises(ValueError):
         await secure.reencrypt(f"{store}/x", keyring.status()["active"])
     with pytest.raises(ValueError):
-        await secure.reencrypt(f"{store}/x", "other", before=datetime.datetime(2000, 1, 1))
+        await secure.reencrypt(
+            f"{store}/x", "other", before=datetime.datetime(2000, 1, 1)
+        )
 
 
 async def test_required_context_detects_a_swapped_object(plain, keyring, tmp_path):
@@ -523,7 +544,10 @@ async def test_required_context_detects_a_swapped_object(plain, keyring, tmp_pat
 
     # Matching, subset (here: nothing required) and an unchecked read succeed.
     assert await secure.get_object(eu, context={"region": "eu"}) == b"eu data"
-    assert await collect(await secure.get_object_stream(eu, context={"region": "eu"})) == b"eu data"
+    assert (
+        await collect(await secure.get_object_stream(eu, context={"region": "eu"}))
+        == b"eu data"
+    )
     assert await secure.get_object(eu) == b"eu data"
 
     # Swap: the us bytes now sit where the eu object was.

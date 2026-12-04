@@ -26,7 +26,14 @@ async def test_metadata_keys(plain, tmp_url):
     url = f"{tmp_url}/m.bin"
     await plain.put_object(url, b"12345")
     meta = await plain.get_object_metadata(url)
-    for key in ("location", "last_modified", "size_bytes", "content_type", "e_tag", "version"):
+    for key in (
+        "location",
+        "last_modified",
+        "size_bytes",
+        "content_type",
+        "e_tag",
+        "version",
+    ):
         assert key in meta
     assert meta["size_bytes"] == 5
     assert meta["location"].endswith("m.bin")
@@ -80,7 +87,9 @@ _ARGUMENT_ERRORS = {
     "invalid-url": lambda c, u: c.get_object("http://[::1/x"),
     "no-urls": lambda c, u: c.get_pre_signed_urls([]),
     "mixed-origins": lambda c, u: c.get_pre_signed_urls([f"{u}/a", "s3://b/k"]),
-    "negative-expiry": lambda c, u: c.get_pre_signed_url("s3://b/k", expires_in_secs=-1),
+    "negative-expiry": lambda c, u: c.get_pre_signed_url(
+        "s3://b/k", expires_in_secs=-1
+    ),
     "huge-expiry": lambda c, u: c.get_pre_signed_url("s3://b/k", expires_in_secs=2**64),
     "negative-content-length": lambda c, u: c.get_pre_signed_url(
         "s3://b/k", content_length=-1
@@ -136,7 +145,9 @@ def test_forbidden_is_permission_error(run_isolated, status):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        proc = run_isolated(_FORBIDDEN_SCRIPT, str(server.server_address[1]), timeout=60)
+        proc = run_isolated(
+            _FORBIDDEN_SCRIPT, str(server.server_address[1]), timeout=60
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -301,9 +312,7 @@ async def test_concurrent_read_rejected(plain, tmp_url):
     # reader that then continues loses nothing.
     data, stream = await _big_stream(plain, tmp_url)
     first = await stream.next()
-    r1, r2 = await asyncio.gather(
-        stream.next(), stream.next(), return_exceptions=True
-    )
+    r1, r2 = await asyncio.gather(stream.next(), stream.next(), return_exceptions=True)
     errors = [r for r in (r1, r2) if isinstance(r, BaseException)]
     chunks = [r for r in (r1, r2) if isinstance(r, bytes)]
     assert len(errors) == 1
@@ -361,9 +370,7 @@ async def test_timeout_retry_with_loop_stall_loses_nothing(method):
     assert got == data
 
 
-async def test_cancel_after_fill_resolved_before_resume_loses_nothing(
-    plain, tmp_url
-):
+async def test_cancel_after_fill_resolved_before_resume_loses_nothing(plain, tmp_url):
     # (b) the fill finished while the loop was blocked; the task is cancelled
     # before it resumes.
     data, stream = await _big_stream(plain, tmp_url)
@@ -375,9 +382,7 @@ async def test_cancel_after_fill_resolved_before_resume_loses_nothing(
     assert await _drain(stream) == data
 
 
-async def test_reawaiting_timed_out_read_is_refused_and_loses_nothing(
-    plain, tmp_url
-):
+async def test_reawaiting_timed_out_read_is_refused_and_loses_nothing(plain, tmp_url):
     # (c) a read is a plain coroutine: re-awaiting it after a timeout raises
     # Python's own error, and a fresh read loses nothing.
     data, stream = await _big_stream(plain, tmp_url)
@@ -431,9 +436,7 @@ async def test_task_shield_idiom_with_retries_reassembles(plain, tmp_url):
     assert got == data
 
 
-async def test_prefetch_with_cpu_work_has_no_spurious_concurrency_error(
-    plain, tmp_url
-):
+async def test_prefetch_with_cpu_work_has_no_spurious_concurrency_error(plain, tmp_url):
     # (e)
     data, stream = await _big_stream(plain, tmp_url)
     got = b""
@@ -649,9 +652,7 @@ async def _until(predicate, what):
 
 def _live(*names):
     gc.collect()
-    return {
-        n: sum(1 for o in gc.get_objects() if type(o).__name__ == n) for n in names
-    }
+    return {n: sum(1 for o in gc.get_objects() if type(o).__name__ == n) for n in names}
 
 
 async def test_many_sequential_reads_do_not_leak(plain, tmp_url):

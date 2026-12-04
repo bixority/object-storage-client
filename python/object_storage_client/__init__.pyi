@@ -22,6 +22,7 @@ from ._types import ObjectMetadata as ObjectMetadata
 
 class EncryptionError(RuntimeError): ...
 class DecryptionError(EncryptionError): ...
+
 class UnknownKeyError(EncryptionError):
     """No key for the object is available. Derived from unauthenticated header
     data, so it may also indicate tampering."""

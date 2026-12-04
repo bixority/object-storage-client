@@ -48,7 +48,15 @@ print(json.dumps([proc.returncode, wall, ru.ru_utime + ru.ru_stime,
 def run_once(argv, stdout_path=None):
     """Runs argv; returns (wall s, cpu s, max rss MB)."""
     done = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", WRAPPER, json.dumps(argv), stdout_path or os.devnull],
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            WRAPPER,
+            json.dumps(argv),
+            stdout_path or os.devnull,
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -91,8 +99,12 @@ def main():
     ap.add_argument("--size-mib", type=int, default=512)
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--out", default="perf-smoke.json")
-    ap.add_argument("--baseline", help="earlier --out file; throughput is compared to it")
-    ap.add_argument("--dir", help="scratch directory on a real disk (default: a temp dir in cwd)")
+    ap.add_argument(
+        "--baseline", help="earlier --out file; throughput is compared to it"
+    )
+    ap.add_argument(
+        "--dir", help="scratch directory on a real disk (default: a temp dir in cwd)"
+    )
     args = ap.parse_args()
 
     osc = str(Path(args.osc).resolve())
@@ -144,22 +156,34 @@ def measure(osc, work, args):
         dst = out / f"{kind}.bin"
         results.append(
             scenario(
-                f"{kind} put", "put", kind, size,
-                [osc, *extra, "put", str(src), u(obj)], args.runs,
+                f"{kind} put",
+                "put",
+                kind,
+                size,
+                [osc, *extra, "put", str(src), u(obj)],
+                args.runs,
                 setup=lambda obj=obj: rm(store / obj),
             )
         )
         results.append(
             scenario(
-                f"{kind} get", "get", kind, size,
-                [osc, *extra, "get", u(obj), str(dst)], args.runs,
+                f"{kind} get",
+                "get",
+                kind,
+                size,
+                [osc, *extra, "get", u(obj), str(dst)],
+                args.runs,
                 setup=lambda dst=dst: rm(dst),
             )
         )
         results.append(
             scenario(
-                f"{kind} get-stream to /dev/null", "get-stream", kind, size,
-                [osc, *extra, "get-stream", u(obj)], args.runs,
+                f"{kind} get-stream to /dev/null",
+                "get-stream",
+                kind,
+                size,
+                [osc, *extra, "get-stream", u(obj)],
+                args.runs,
                 stdout_path="/dev/null",
             )
         )
@@ -193,7 +217,9 @@ def report(results, args):
         old = {r["scenario"]: r for r in json.loads(Path(args.baseline).read_text())}
         for r in results:
             was = old.get(r["scenario"])
-            if was and r["throughput_mb_s"] < was["throughput_mb_s"] * (1 - THROUGHPUT_REGRESSION_WARN):
+            if was and r["throughput_mb_s"] < was["throughput_mb_s"] * (
+                1 - THROUGHPUT_REGRESSION_WARN
+            ):
                 warned = True
                 print(
                     f"::warning::{r['scenario']}: {r['throughput_mb_s']} MB/s is more than "

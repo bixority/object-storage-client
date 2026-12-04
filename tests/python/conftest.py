@@ -135,9 +135,7 @@ def garage_env():
         .with_env("GARAGE_DEFAULT_BUCKET", "default")
         .waiting_for(_log_line("Creating default bucket"))
         .with_kwargs(labels={_LABEL: "py-it-garage"})
-        .with_copy_into_container(
-            _ROOT / ".docker" / "garage.toml", "/etc/garage.toml"
-        )
+        .with_copy_into_container(_ROOT / ".docker" / "garage.toml", "/etc/garage.toml")
     )
     _loopback(container, 3900)
     with container, pytest.MonkeyPatch.context() as mp:
@@ -170,9 +168,7 @@ def azurite_env():
         port = container.get_exposed_port(10000)
         mp.setenv("AZURE_STORAGE_ACCOUNT_NAME", "devstoreaccount1")
         mp.setenv("AZURE_STORAGE_ACCOUNT_KEY", _AZURITE_KEY)
-        mp.setenv(
-            "AZURE_STORAGE_ENDPOINT", f"http://127.0.0.1:{port}/devstoreaccount1"
-        )
+        mp.setenv("AZURE_STORAGE_ENDPOINT", f"http://127.0.0.1:{port}/devstoreaccount1")
         mp.setenv("AZURE_ALLOW_HTTP", "true")
 
         async def probe(client):

@@ -189,7 +189,9 @@ def inspect(data, key_name=None, namespace=DEFAULT_NAMESPACE):
     edks = []
     for edk in header.encrypted_data_keys:
         if edk.key_provider.provider_id != namespace:
-            fail(f"provider_id {edk.key_provider.provider_id!r}, expected {namespace!r}")
+            fail(
+                f"provider_id {edk.key_provider.provider_id!r}, expected {namespace!r}"
+            )
         edks.append(
             {
                 "provider_id": edk.key_provider.provider_id,
@@ -323,8 +325,12 @@ def main():
     a = ap.parse_args()
     if a.cmd == "encrypt":
         ct = do_encrypt(
-            a.key_hex, a.key_name, a.namespace, a.frame_length,
-            parse_context(a.context), Path(a.inp).read_bytes(),
+            a.key_hex,
+            a.key_name,
+            a.namespace,
+            a.frame_length,
+            parse_context(a.context),
+            Path(a.inp).read_bytes(),
         )
         Path(a.out).write_bytes(ct)
     elif a.cmd == "decrypt":
@@ -338,7 +344,10 @@ def main():
     elif a.cmd == "inspect":
         json.dump(
             inspect(Path(a.file).read_bytes(), a.key_name, a.namespace),
-            sys.stdout, indent=2, sort_keys=True, ensure_ascii=False,
+            sys.stdout,
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=False,
         )
         print()
     else:

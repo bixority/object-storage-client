@@ -155,7 +155,10 @@ def test_fork_after_runtime_started(keyring_path, tmp_path, store, run_isolated)
     child = json.loads((out / "child.json").read_text())
     assert set(child) == {"put", "get", "inspect", "stream"}
     for name, outcome in child.items():
-        assert outcome.startswith("RuntimeError: ") and "forked" in outcome, (name, outcome)
+        assert outcome.startswith("RuntimeError: ") and "forked" in outcome, (
+            name,
+            outcome,
+        )
 
 
 FORK_AFTER_FAILED_CALL_SCRIPT = textwrap.dedent(
@@ -217,7 +220,9 @@ def _esdk_master_key(keyring_path, keyring):
         for line in Path(keyring_path).read_text().splitlines()
         if line.startswith(f"key={key_id} ")
     )
-    material = next(f for f in line.split() if f.startswith("material=")).split("=", 1)[1]
+    material = next(f for f in line.split() if f.startswith("material=")).split("=", 1)[
+        1
+    ]
     wrapping_key = WrappingKey(
         wrapping_algorithm=WrappingAlgorithm.AES_256_GCM_IV12_TAG16_NO_PADDING,
         wrapping_key=bytes.fromhex(material),
@@ -238,7 +243,9 @@ def _esdk_client():
 
 
 @pytest.mark.parametrize("data", PLAINTEXTS, ids=["empty", "small", "large"])
-async def test_python_esdk_decrypts_osc(keyring_path, keyring, secure, store, tmp_path, data):
+async def test_python_esdk_decrypts_osc(
+    keyring_path, keyring, secure, store, tmp_path, data
+):
     master = _esdk_master_key(keyring_path, keyring)
     await secure.put_object(f"{store}/o.bin", data, context={"tenant": "acme"})
     blob = (tmp_path / "store" / "o.bin").read_bytes()
@@ -250,7 +257,9 @@ async def test_python_esdk_decrypts_osc(keyring_path, keyring, secure, store, tm
     assert "osc:key" in context
 
 
-async def test_python_esdk_decrypts_osc_stream(keyring_path, keyring, secure, store, tmp_path):
+async def test_python_esdk_decrypts_osc_stream(
+    keyring_path, keyring, secure, store, tmp_path
+):
     master = _esdk_master_key(keyring_path, keyring)
     part = 8 * 1024 * 1024
     for name, size in (("odd", 2 * part + 12345), ("exact", 2 * part)):
@@ -294,7 +303,10 @@ async def test_osc_decrypts_python_esdk(keyring_path, keyring, store, tmp_path, 
     ctx = {"osc:fmt": "1", "osc:key": key, "tenant": "acme"}
     (tmp_path / "store" / "p.bin").write_bytes(_esdk_encrypt(master, ctx, data))
     assert await secure.get_object(f"{store}/p.bin") == data
-    assert b"".join([c async for c in await secure.get_object_stream(f"{store}/p.bin")]) == data
+    assert (
+        b"".join([c async for c in await secure.get_object_stream(f"{store}/p.bin")])
+        == data
+    )
     # binding off: osc:key not required
     unbound = EncryptedObjectStorageClient(keyring, bind_object_key=False)
     (tmp_path / "store" / "q.bin").write_bytes(

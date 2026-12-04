@@ -8,9 +8,7 @@ from object_storage_client import DecryptionError
 from test_stream_leak import _tampered
 
 
-async def test_fill_racing_take_never_yields_eof_after_failure(
-    secure, tmp_path, store
-):
+async def test_fill_racing_take_never_yields_eof_after_failure(secure, tmp_path, store):
     url = await _tampered(secure, tmp_path, store)
     for _ in range(200):
         raw = (await secure.get_object_stream(url))._raw

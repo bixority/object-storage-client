@@ -134,15 +134,12 @@ def test_exit_is_immediate_without_pending_aborts(run_isolated, tmp_path):
 
 def test_exit_builds_no_runtime_when_no_call_was_made(run_isolated):
     # Registered before the import, so it runs after the module's exit hook.
-    code = (
-        _RUNTIME_THREADS
-        + textwrap.dedent(
-            """
+    code = _RUNTIME_THREADS + textwrap.dedent(
+        """
             import atexit
             atexit.register(lambda: print("workers", workers()))
             import object_storage_client
             """
-        )
     )
     proc = run_isolated(code, timeout=30)
     assert proc.returncode == 0, proc.stderr

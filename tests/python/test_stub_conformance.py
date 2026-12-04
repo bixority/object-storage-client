@@ -102,7 +102,11 @@ def test_signature_cases_cover_the_client_methods():
 
 @pytest.mark.parametrize(
     "node",
-    [n for n in _stub_classes() if n.name in {"ObjectStorageClient", "EncryptedObjectStorageClient"}],
+    [
+        n
+        for n in _stub_classes()
+        if n.name in {"ObjectStorageClient", "EncryptedObjectStorageClient"}
+    ],
     ids=lambda n: n.name,
 )
 def test_client_methods_are_not_coroutines_in_the_stub(node):
@@ -112,7 +116,9 @@ def test_client_methods_are_not_coroutines_in_the_stub(node):
 
 
 def test_all_is_in_stub():
-    defined = {n.name for n in TREE.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
+    defined = {
+        n.name for n in TREE.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))
+    }
     imported = {
         a.asname or a.name
         for n in TREE.body

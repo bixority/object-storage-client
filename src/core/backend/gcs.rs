@@ -2,8 +2,8 @@
 
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, delete_plain, encode, error_body, read_capped,
-    request_failed, send_with_retry,
+    conditional_delete_outcome, create_failed, encode, error_body, read_capped, request_failed,
+    send_with_retry,
 };
 #[cfg(feature = "gui")]
 use super::{collect_pages, read_listing};
@@ -11,11 +11,12 @@ use crate::client::{Error, Result};
 use crate::sign::{SignMethod, SignOptions};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use object_store::gcp::{GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey};
+use object_store::gcp::{
+    GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey,
+};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
 use object_store::{ObjectMeta, ObjectStore};
-#[cfg(feature = "gui")]
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,30 +104,29 @@ impl GcsBackend {
         Self::with_shared(scheme, host, vars, &Shared::default())
     }
 
-    /// The bearer token, or an empty one (no header is sent) when signing is
+    /// The `OAuth2` credential, or `None` (no header is sent) when signing is
     /// skipped. Under `skip_signature` this never consults the credential
     /// provider, which for a store without credentials is the GCE metadata
     /// server.
-    async fn bearer(&self) -> Result<String> {
+    async fn credential(&self) -> Result<Option<Arc<GcpCredential>>> {
         if self.skip_signature {
-            return Ok(String::new());
+            return Ok(None);
         }
-        Ok(self
-            .inner
-            .credentials()
-            .get_credential()
-            .await?
-            .bearer
-            .clone())
+        Ok(Some(self.inner.credentials().get_credential().await?))
     }
 
-    /// `buckets.get` (`GET /storage/v1/b/<bucket>`) with the bearer token.
-    async fn get_bucket(&self, bearer: &str) -> Result<reqwest::Response> {
-        let uri = format!("{}/storage/v1/b/{}", self.base_url, encode(&self.bucket));
-        with_bearer(self.http.get()?.get(uri), &self.base_url, bearer)
+    /// Sends `request`, with the bearer token as [`with_bearer`] attaches it.
+    /// `what` names the call in the error.
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+        bearer: Option<&str>,
+        what: &str,
+    ) -> Result<reqwest::Response> {
+        with_bearer(request, &self.base_url, bearer)
             .send()
             .await
-            .map_err(|e| request_failed("GCS buckets.get request", e))
+            .map_err(|e| request_failed(what, e))
     }
 
     /// `buckets.list` for the project: the names of all its buckets, sorted,
@@ -140,38 +140,39 @@ impl GcsBackend {
                     .into(),
             )
         })?;
-        let bearer = self.bearer().await?;
-        collect_pages(|token| {
-            let (bearer, project) = (&bearer, project);
-            async move {
-                let mut uri = format!(
-                    "{}/storage/v1/b?project={}&fields=items/name,nextPageToken",
-                    self.base_url,
-                    encode(project)
-                );
-                if let Some(token) = token {
-                    let _ = write!(uri, "&pageToken={}", encode(&token));
-                }
-                let response = with_bearer(self.http.get()?.get(uri), &self.base_url, bearer)
-                    .send()
-                    .await
-                    .map_err(|e| request_failed("GCS buckets.list request", e))?;
-                let body = read_listing(response, "GCS buckets.list").await?;
-                let page: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
-                    Error::Generic("GCS buckets.list answered a document that is not JSON".into())
-                })?;
-                let names = page["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| item["name"].as_str().map(str::to_owned))
-                    .collect();
-                let next = page["nextPageToken"]
-                    .as_str()
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_owned);
-                Ok((names, next))
+        let credential = self.credential().await?;
+        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
+        collect_pages(|token| async move {
+            let mut uri = format!(
+                "{}/storage/v1/b?project={}&fields=items/name,nextPageToken",
+                self.base_url,
+                encode(project)
+            );
+            if let Some(token) = token {
+                let _ = write!(uri, "&pageToken={}", encode(&token));
             }
+            let response = self
+                .send(
+                    self.http.get()?.get(uri),
+                    bearer,
+                    "GCS buckets.list request",
+                )
+                .await?;
+            let body = read_listing(response, "GCS buckets.list").await?;
+            let page: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+                Error::Generic("GCS buckets.list answered a document that is not JSON".into())
+            })?;
+            let names = page["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["name"].as_str().map(str::to_owned))
+                .collect();
+            let next = page["nextPageToken"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            Ok((names, next))
         })
         .await
     }
@@ -194,17 +195,20 @@ impl GcsBackend {
     /// `buckets.list?prefix=<bucket>&maxResults=1`: names sort, so the bucket
     /// is the first item when it is in the project. Anything else, a failed
     /// answer included, is an error.
-    async fn check_owned(&self, bearer: &str, project: &str) -> Result<()> {
+    async fn check_owned(&self, bearer: Option<&str>, project: &str) -> Result<()> {
         let uri = format!(
             "{}/storage/v1/b?project={}&prefix={}&maxResults=1&fields=items/name",
             self.base_url,
             encode(project),
             encode(&self.bucket)
         );
-        let response = with_bearer(self.http.get()?.get(uri), &self.base_url, bearer)
-            .send()
-            .await
-            .map_err(|e| request_failed("GCS buckets.list request", e))?;
+        let response = self
+            .send(
+                self.http.get()?.get(uri),
+                bearer,
+                "GCS buckets.list request",
+            )
+            .await?;
         let status = response.status();
         let listed = if status.is_success() {
             let body = read_capped(response, LIST_LIMIT).await;
@@ -282,16 +286,18 @@ pub(super) fn tls(vars: &Vars) -> super::Tls {
 
 /// Attaches the bearer token to `request`, but only when `base` is an https
 /// origin so a token is never sent in clear text to a custom `GCS_BASE_URL`.
-/// `disable_oauth` (emulators) yields an empty bearer: no header is sent.
+/// No token (signing skipped) or `disable_oauth` (emulators, an empty bearer)
+/// sends no header.
 fn with_bearer(
     request: reqwest::RequestBuilder,
     base: &str,
-    bearer: &str,
+    bearer: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    if bearer.is_empty() || !super::has_scheme(base, "https") {
-        request
-    } else {
-        request.bearer_auth(bearer)
+    match bearer {
+        Some(token) if !token.is_empty() && super::has_scheme(base, "https") => {
+            request.bearer_auth(token)
+        }
+        _ => request,
     }
 }
 
@@ -323,7 +329,8 @@ impl Backend for GcsBackend {
             )
         })?;
 
-        let bearer = self.bearer().await?;
+        let credential = self.credential().await?;
+        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
         let body = Bytes::from(serde_json::json!({ "name": self.bucket }).to_string());
         let uri = format!("{}/storage/v1/b?project={}", self.base_url, encode(project));
 
@@ -333,18 +340,16 @@ impl Backend for GcsBackend {
             .post(uri)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(body);
-        let request = with_bearer(request, &self.base_url, &bearer);
-        let response = request
-            .send()
-            .await
-            .map_err(|e| request_failed("GCS buckets.insert request", e))?;
+        let response = self
+            .send(request, bearer, "GCS buckets.insert request")
+            .await?;
 
         let status = response.status();
         if status.is_success() {
             return Ok(());
         }
         if status.as_u16() == 409 {
-            return self.check_owned(&bearer, project).await;
+            return self.check_owned(bearer, project).await;
         }
         let text = error_body(response).await;
         Err(create_failed("GCS buckets.insert", status, &text))
@@ -356,8 +361,12 @@ impl Backend for GcsBackend {
     /// objects: HTTP `200` means it exists and `404` that it does not. A `403` or
     /// `401` is an error: existence is unknown.
     async fn bucket_exists(&self, _url: &Url) -> Result<bool> {
-        let bearer = self.bearer().await?;
-        let response = self.get_bucket(&bearer).await?;
+        let credential = self.credential().await?;
+        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
+        let uri = format!("{}/storage/v1/b/{}", self.base_url, encode(&self.bucket));
+        let response = self
+            .send(self.http.get()?.get(uri), bearer, "GCS buckets.get request")
+            .await?;
         bucket_exists_from_response(response, "GCS").await
     }
 
@@ -391,33 +400,27 @@ impl Backend for GcsBackend {
             encode(&self.bucket),
             encode(dst_path.as_ref()),
         );
-        let mut query = Vec::new();
-        if let Some(generation) = known.and_then(|meta| meta.version.as_deref()) {
-            query.push(format!("ifSourceGenerationMatch={}", encode(generation)));
-        }
-        let mut token: Option<String> = None;
+        let mut uri = object_uri;
+        // What starts the next query pair.
+        let sep = known
+            .and_then(|meta| meta.version.as_deref())
+            .map_or('?', |generation| {
+                let _ = write!(uri, "?ifSourceGenerationMatch={}", encode(generation));
+                '&'
+            });
+        let fixed = uri.len();
+        let client = self.http.get()?;
         for _ in 0..REWRITE_CALLS_MAX {
             // A long rewrite outlives one token, so ask the cache every call.
-            let bearer = self.bearer().await?;
-            let mut pairs = query.clone();
-            if let Some(token) = &token {
-                pairs.push(format!("rewriteToken={}", encode(token)));
-            }
-            let uri = if pairs.is_empty() {
-                object_uri.clone()
-            } else {
-                format!("{object_uri}?{}", pairs.join("&"))
-            };
-            let client = self.http.get()?;
+            let credential = self.credential().await?;
+            let bearer = credential.as_deref().map(|c| c.bearer.as_str());
             let response = send_with_retry(|| async {
-                with_bearer(
+                self.send(
                     client.post(&uri).body(Bytes::new()),
-                    &self.base_url,
-                    &bearer,
+                    bearer,
+                    "GCS objects.rewrite request",
                 )
-                .send()
                 .await
-                .map_err(|e| request_failed("GCS objects.rewrite request", e))
             })
             .await?;
             let status = response.status();
@@ -435,17 +438,16 @@ impl Backend for GcsBackend {
             if answer["done"].as_bool() == Some(true) {
                 return Ok(true);
             }
-            token = Some(
-                answer["rewriteToken"]
-                    .as_str()
-                    .filter(|t| !t.is_empty())
-                    .ok_or_else(|| {
-                        Error::Generic(
-                            "GCS objects.rewrite is not done and gave no rewriteToken".into(),
-                        )
-                    })?
-                    .to_owned(),
-            );
+            let token = answer["rewriteToken"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| {
+                    Error::Generic(
+                        "GCS objects.rewrite is not done and gave no rewriteToken".into(),
+                    )
+                })?;
+            uri.truncate(fixed);
+            let _ = write!(uri, "{sep}rewriteToken={}", encode(token));
         }
         Err(Error::Generic(format!(
             "GCS objects.rewrite was not done after {REWRITE_CALLS_MAX} calls; the source was kept"
@@ -457,17 +459,19 @@ impl Backend for GcsBackend {
     /// token and `ifGenerationMatch`, the generation in `read`. A `412` is
     /// [`Error::SourceChanged`], and `404` is success. Without a generation
     /// (`0` means "no live object" and is never sent), or on a `501` answer,
-    /// the delete is the plain one of the store. Transient failures are
+    /// this returns `false`, so that [`delete_if_unchanged`](super::delete_if_unchanged)
+    /// falls back to the plain delete of the store. Transient failures are
     /// retried, see [`send_with_retry`].
-    async fn delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<()> {
+    async fn try_delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<bool> {
         let Some(generation) = read
             .version
             .as_deref()
             .filter(|v| v.parse::<u64>().is_ok_and(|g| g > 0))
         else {
-            return delete_plain(self.store().as_ref(), path).await;
+            return Ok(false);
         };
-        let bearer = self.bearer().await?;
+        let credential = self.credential().await?;
+        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
         let uri = format!(
             "{}/storage/v1/b/{}/o/{}?ifGenerationMatch={}",
             self.base_url,
@@ -477,10 +481,8 @@ impl Backend for GcsBackend {
         );
         let client = self.http.get()?;
         let response = send_with_retry(|| async {
-            with_bearer(client.delete(&uri), &self.base_url, &bearer)
-                .send()
+            self.send(client.delete(&uri), bearer, "GCS objects.delete request")
                 .await
-                .map_err(|e| request_failed("GCS objects.delete request", e))
         })
         .await?;
         let status = response.status();
@@ -489,18 +491,13 @@ impl Backend for GcsBackend {
         } else {
             error_body(response).await
         };
-        let done = conditional_delete_outcome(
+        conditional_delete_outcome(
             "GCS objects.delete",
             status,
             status.as_u16() == 412,
             false,
             &text,
-        )?;
-        if done {
-            Ok(())
-        } else {
-            delete_plain(self.store().as_ref(), path).await
-        }
+        )
     }
 
     /// `None` under `skip_signature`: the store's signer would read the
@@ -526,28 +523,37 @@ impl Backend for GcsBackend {
         if !options.is_empty() {
             return Err(crate::sign::content_binding_unsupported());
         }
-        let signing = paths
-            .iter()
-            .map(|path| signer.signed_url(method.into_http(), path, expires_in))
-            .collect();
-        sign_ordered(signing).await
+        sign_paths(signer, paths, method, expires_in).await
     }
 }
 
 /// Signatures made at a time at most, since `signBlob` is limited per project.
 const SIGN_CONCURRENCY: usize = 8;
 
+/// The URLs of `paths`, signed with `signer`, in order, see [`sign_ordered`].
+/// The futures are made as `buffered` polls them, not all at once.
+fn sign_paths<'a>(
+    signer: &'a dyn Signer,
+    paths: &'a [ObjectPath],
+    method: SignMethod,
+    expires_in: Duration,
+) -> impl Future<Output = Result<Vec<String>>> + Send + 'a {
+    // The closure is named so its argument keeps the lifetime of `paths`.
+    let sign = move |path: &'a ObjectPath| signer.signed_url(method.into_http(), path, expires_in);
+    sign_ordered(paths.iter().map(sign))
+}
+
 /// The URLs `signing` makes, in its order. The first failure is returned and
 /// the signatures still running are dropped.
-async fn sign_ordered<Fut>(signing: Vec<Fut>) -> Result<Vec<String>>
+async fn sign_ordered<Fut>(signing: impl IntoIterator<Item = Fut>) -> Result<Vec<String>>
 where
     Fut: Future<Output = object_store::Result<Url>>,
 {
-    let urls: Vec<Url> = futures::stream::iter(signing)
+    Ok(futures::stream::iter(signing)
         .buffered(SIGN_CONCURRENCY)
+        .map_ok(String::from)
         .try_collect()
-        .await?;
-    Ok(urls.into_iter().map(Into::into).collect())
+        .await?)
 }
 
 #[cfg(test)]
@@ -682,7 +688,7 @@ mod tests {
                 Ok(Url::parse(&format!("https://h/{index}")).expect("url"))
             }
         });
-        let urls = sign_ordered(signing.collect()).await.expect("signed");
+        let urls = sign_ordered(signing).await.expect("signed");
         let want: Vec<_> = (0..20).map(|i| format!("https://h/{i}")).collect();
         assert_eq!(urls, want);
         assert_eq!(peak.load(Ordering::SeqCst), SIGN_CONCURRENCY);
@@ -704,7 +710,7 @@ mod tests {
                 }
             }
         });
-        let result = sign_ordered(signing.collect()).await;
+        let result = sign_ordered(signing).await;
         let err = result.expect_err("fails").to_string();
         assert!(err.contains("o3 refused"), "{err}");
     }
@@ -767,7 +773,7 @@ mod tests {
     #[test]
     fn bearer_is_sent_only_over_https() {
         let client = reqwest::Client::new();
-        let header = |base: &str, token: &str| {
+        let header = |base: &str, token: Option<&str>| {
             with_bearer(client.get("http://localhost/x"), base, token)
                 .build()
                 .expect("request")
@@ -775,10 +781,11 @@ mod tests {
                 .get(http::header::AUTHORIZATION)
                 .cloned()
         };
-        assert!(header("https://storage.googleapis.com", "tok").is_some());
-        assert!(header("HTTPS://example.com", "tok").is_some());
-        assert!(header("http://127.0.0.1:4443", "tok").is_none());
-        assert!(header("https://storage.googleapis.com", "").is_none());
+        assert!(header("https://storage.googleapis.com", Some("tok")).is_some());
+        assert!(header("HTTPS://example.com", Some("tok")).is_some());
+        assert!(header("http://127.0.0.1:4443", Some("tok")).is_none());
+        assert!(header("https://storage.googleapis.com", Some("")).is_none());
+        assert!(header("https://storage.googleapis.com", None).is_none());
     }
 
     #[test]
@@ -943,6 +950,24 @@ mod tests {
                 "ifSourceGenerationMatch=7 HTTP/1.1",
                 "ifSourceGenerationMatch=7&rewriteToken=T%201 HTTP/1.1",
                 "ifSourceGenerationMatch=7&rewriteToken=T2 HTTP/1.1",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rewrite_token_without_a_generation_starts_the_query() {
+        let (result, requests) = rewrite(vec![partial("T 1"), partial("T2"), done()], None).await;
+        assert!(result.expect("rewrite"));
+        let queries: Vec<_> = requests
+            .iter()
+            .map(|r| r.line.split('?').nth(1).unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            queries,
+            [
+                "",
+                "rewriteToken=T%201 HTTP/1.1",
+                "rewriteToken=T2 HTTP/1.1"
             ]
         );
     }
@@ -1114,9 +1139,8 @@ mod tests {
             &Shared::default(),
         )
         .expect("build");
-        let result = dst
-            .delete_if_unchanged(&ObjectPath::from("a b/c"), read)
-            .await;
+        let result =
+            crate::backend::delete_if_unchanged(&dst, &ObjectPath::from("a b/c"), read).await;
         (result, stub.requests())
     }
 

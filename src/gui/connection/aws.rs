@@ -1,12 +1,11 @@
 //! AWS connections: the environment and the profiles in `~/.aws`.
 
 use super::{Connection, Discovery, Host, Login, Provider, Source, SsoLogin};
-use crate::backend::{Vars, profile_files, profile_settings};
+use crate::backend::{profile_files_at, profile_settings};
 use aws_config::profile::ProfileSet;
 use aws_runtime::env_config::file::EnvConfigFiles;
 use aws_types::os_shim_internal::Fs;
 use futures::FutureExt;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// The scope the AWS CLI registers a session with when it names none.
@@ -81,6 +80,8 @@ pub(super) fn profiles(host: &Host, out: &mut Discovery) {
     };
     let config = file("AWS_CONFIG_FILE", "config");
     let credentials = file("AWS_SHARED_CREDENTIALS_FILE", "credentials");
+    // The files every profile's endpoint is read from, built once.
+    let files = profile_files_at(config.as_deref(), credentials.as_deref());
 
     let mut names: Vec<&str> = set.profiles().collect();
     names.sort_unstable();
@@ -131,7 +132,7 @@ pub(super) fn profiles(host: &Host, out: &mut Discovery) {
                     .iter()
                     .filter_map(|key| Some(((*key).to_owned(), host.var(key)?)))
                     .collect(),
-                endpoint: profile_endpoint(name, config.as_ref(), credentials.as_ref()),
+                endpoint: profile_endpoint(name, &files),
             },
             login: sso_login(&set, name).map(Login::AwsSso),
         });
@@ -147,23 +148,8 @@ pub(super) fn profiles(host: &Host, out: &mut Discovery) {
 /// The S3 `endpoint_url` of `name`, read now from the files the connection's
 /// client will read (the same `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`
 /// paths), so the TLS indicator never reads files while drawing.
-fn profile_endpoint(
-    name: &str,
-    config: Option<&PathBuf>,
-    credentials: Option<&PathBuf>,
-) -> Option<String> {
-    let mut paths = HashMap::new();
-    if let Some(path) = config {
-        paths.insert("AWS_CONFIG_FILE".to_owned(), path.display().to_string());
-    }
-    if let Some(path) = credentials {
-        paths.insert(
-            "AWS_SHARED_CREDENTIALS_FILE".to_owned(),
-            path.display().to_string(),
-        );
-    }
-    let vars = Vars::map(paths);
-    profile_settings(name, profile_files(&vars), false)
+fn profile_endpoint(name: &str, files: &EnvConfigFiles) -> Option<String> {
+    profile_settings(name, files, false)
         .ok()
         .and_then(|settings| settings.s3_endpoint)
 }

@@ -2,8 +2,8 @@
 
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, delete_plain, error_body, ms_error_code,
-    send_signed, send_with_retry,
+    conditional_delete_outcome, create_failed, error_body, ms_error_code, send_signed,
+    send_with_retry,
 };
 #[cfg(feature = "gui")]
 use super::{
@@ -12,6 +12,7 @@ use super::{
 };
 use crate::client::{Error, Result};
 use http::Method;
+#[cfg(feature = "gui")]
 use object_store::ClientConfigKey;
 use object_store::azure::{
     AzureAuthorizer, AzureConfigKey, AzureCredential, MicrosoftAzure, MicrosoftAzureBuilder,
@@ -47,8 +48,9 @@ pub struct AzureBackend {
     inner: Arc<MicrosoftAzure>,
     scheme: String,
     container: String,
-    /// The target of the container calls, read from the configured builder.
-    target: Target,
+    /// The target of the container calls, read from the configured builder, or
+    /// why there is none (reported when a call needs it).
+    endpoint: std::result::Result<Endpoint, String>,
     /// Set by `AZURE_SKIP_SIGNATURE`: requests are sent unsigned.
     skip_signature: bool,
     /// The client of the container calls, with the store's transport settings.
@@ -58,21 +60,40 @@ pub struct AzureBackend {
     customer_key: bool,
 }
 
-/// What the container-management requests are sent to, read from the builder
-/// the store is built from (so every `object_store` alias applies).
-struct Target {
-    account: Option<String>,
-    endpoint: Option<String>,
-    allow_http: bool,
-    /// The setting that moves the store's endpoint in a way these calls do not
-    /// follow, if one is set.
-    mode: Option<&'static str>,
+/// What the container-management requests are sent to: the account and the
+/// blob endpoint, resolved once when the backend is built.
+#[derive(Debug, PartialEq)]
+struct Endpoint {
+    account: String,
+    /// The endpoint without a trailing slash, as the request URIs extend it.
+    base: String,
+    /// The endpoint, parsed once: blob URLs extend a copy of it.
+    url: Url,
 }
 
-impl Target {
-    fn read(builder: &MicrosoftAzureBuilder) -> Self {
+impl Endpoint {
+    /// The `(account, blob endpoint)` the container-management requests
+    /// target, as the store's builder was configured: the account name and
+    /// endpoint with every alias `object_store` accepts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message of the error if the account name is unset, if the
+    /// emulator or the Fabric endpoint is selected without an explicit
+    /// endpoint (the store derives its own address then, which these calls do
+    /// not), if the endpoint is plain `http://` while `AZURE_ALLOW_HTTP` does
+    /// not allow it (the credential, key, SAS or bearer token, would travel in
+    /// the clear; that is the setting `object_store` requires for the object
+    /// path too), or if the endpoint is no URL blobs can be addressed under.
+    fn read(
+        builder: &MicrosoftAzureBuilder,
+        allow_http: bool,
+    ) -> std::result::Result<Self, String> {
         let get = |key: &AzureConfigKey| builder.get_config_value(key);
         let flag = |key: &AzureConfigKey| super::flag(get(key));
+        let endpoint = get(&AzureConfigKey::Endpoint);
+        // The setting that moves the store's endpoint in a way these calls do
+        // not follow, if one is set.
         let mode = if flag(&AzureConfigKey::UseEmulator) {
             Some("AZURE_STORAGE_USE_EMULATOR")
         } else if flag(&AzureConfigKey::UseFabricEndpoint) {
@@ -80,12 +101,35 @@ impl Target {
         } else {
             None
         };
-        Self {
-            account: get(&AzureConfigKey::AccountName),
-            endpoint: get(&AzureConfigKey::Endpoint),
-            allow_http: flag(&AzureConfigKey::Client(ClientConfigKey::AllowHttp)),
-            mode,
+        if let Some(mode) = mode
+            && endpoint.is_none()
+        {
+            return Err(format!(
+                "Azure container operations do not follow {mode}; set AZURE_STORAGE_ENDPOINT"
+            ));
         }
+        let account = get(&AzureConfigKey::AccountName).ok_or_else(|| {
+            "Azure container operations require AZURE_STORAGE_ACCOUNT_NAME".to_owned()
+        })?;
+        let endpoint =
+            endpoint.unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+        let plain = endpoint
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+        if plain && !allow_http {
+            return Err(
+                "Azure container operations over plain http need AZURE_ALLOW_HTTP=true".into(),
+            );
+        }
+        let url = Url::parse(&endpoint).map_err(|e| format!("Invalid Azure endpoint: {e}"))?;
+        if url.cannot_be_a_base() {
+            return Err("Invalid Azure endpoint".into());
+        }
+        Ok(Self {
+            account,
+            base: endpoint.trim_end_matches('/').to_owned(),
+            url,
+        })
     }
 }
 
@@ -107,18 +151,16 @@ impl AzureBackend {
         let container =
             host.ok_or_else(|| Error::InvalidInput("Missing container in Azure URL".into()))?;
         let mut builder = configured(container, vars).with_http_connector(shared.connector());
-        let target = Target::read(&builder);
         let skip_signature = super::flag(builder.get_config_value(&AzureConfigKey::SkipSignature));
         let customer_key = builder
             .get_config_value(&AzureConfigKey::EncryptionKey)
             .is_some();
-        let http = BucketClient::new(
-            Transport::read(
-                |k| builder.get_config_value(&AzureConfigKey::Client(k)),
-                vars,
-            ),
-            &shared.clients,
+        let transport = Transport::read(
+            |k| builder.get_config_value(&AzureConfigKey::Client(k)),
+            vars,
         );
+        let endpoint = Endpoint::read(&builder, transport.allow_http);
+        let http = BucketClient::new(transport, &shared.clients);
         // The registry's one provider, except for a store that skips signing,
         // whose provider must never be called.
         let share = !skip_signature;
@@ -135,7 +177,7 @@ impl AzureBackend {
             inner,
             scheme: scheme.to_string(),
             container: container.to_string(),
-            target,
+            endpoint,
             skip_signature,
             http,
             customer_key,
@@ -148,43 +190,16 @@ impl AzureBackend {
         Self::with_shared(scheme, host, vars, &Shared::default())
     }
 
-    /// The `(account, blob endpoint)` the container-management requests
-    /// target, as the store's builder was configured: the account name and
-    /// endpoint with every alias `object_store` accepts.
+    /// The account and blob endpoint the container-management requests target.
     ///
     /// # Errors
     ///
-    /// Returns an error if the account name is unset, if the emulator or the
-    /// Fabric endpoint is selected without an explicit endpoint (the store
-    /// derives its own address then, which these calls do not), or if the
-    /// endpoint is plain `http://` while `AZURE_ALLOW_HTTP` does not allow it:
-    /// the credential (key, SAS or bearer token) would travel in the clear.
-    /// That is the setting `object_store` requires for the object path too.
-    fn account_and_endpoint(&self) -> Result<(String, String)> {
-        let target = &self.target;
-        if let Some(mode) = target.mode
-            && target.endpoint.is_none()
-        {
-            return Err(Error::Generic(format!(
-                "Azure container operations do not follow {mode}; set AZURE_STORAGE_ENDPOINT"
-            )));
-        }
-        let account = target.account.clone().ok_or_else(|| {
-            Error::Generic("Azure container operations require AZURE_STORAGE_ACCOUNT_NAME".into())
-        })?;
-        let endpoint = target
-            .endpoint
-            .clone()
-            .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
-        let plain = endpoint
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
-        if plain && !target.allow_http {
-            return Err(Error::Generic(
-                "Azure container operations over plain http need AZURE_ALLOW_HTTP=true".into(),
-            ));
-        }
-        Ok((account, endpoint))
+    /// Returns the error found when the backend was built, see
+    /// [`Endpoint::read`].
+    fn endpoint(&self) -> Result<&Endpoint> {
+        self.endpoint
+            .as_ref()
+            .map_err(|message| Error::Generic(message.clone()))
     }
 
     /// The storage credential, or `None` when signing is skipped.
@@ -203,13 +218,12 @@ impl AzureBackend {
     /// authorized with `object_store`'s `SharedKey` / SAS / Bearer scheme
     /// unless signing is skipped.
     async fn container_request(&self, method: Method) -> Result<HttpRequest> {
-        let (account, endpoint) = self.account_and_endpoint()?;
         let uri = format!(
             "{}/{}?restype=container",
-            endpoint.trim_end_matches('/'),
+            self.endpoint()?.base,
             self.container
         );
-        self.signed_request(method, &uri, &account, &[]).await
+        self.signed_request(method, &uri, &[]).await
     }
 
     /// `List Containers` (`GET /?comp=list` on the account endpoint): the names
@@ -217,14 +231,11 @@ impl AzureBackend {
     #[cfg(feature = "gui")]
     pub async fn list_buckets(&self) -> Result<Vec<String>> {
         collect_pages(|marker| async move {
-            let (account, endpoint) = self.account_and_endpoint()?;
-            let mut uri = format!("{}/?comp=list", endpoint.trim_end_matches('/'));
+            let mut uri = format!("{}/?comp=list", self.endpoint()?.base);
             if let Some(marker) = marker {
                 let _ = write!(uri, "&marker={}", encode(&marker));
             }
-            let request = self
-                .signed_request(Method::GET, &uri, &account, &[])
-                .await?;
+            let request = self.signed_request(Method::GET, &uri, &[]).await?;
             xml_listing_page(
                 self.http.get()?,
                 request,
@@ -237,36 +248,28 @@ impl AzureBackend {
     }
 
     /// A blob-level request for `path`, built and authorized like
-    /// [`container_request`](Self::container_request). The path is encoded as
-    /// `object_store` encodes it.
-    async fn blob_request(&self, method: Method, path: &ObjectPath) -> Result<HttpRequest> {
-        self.blob_request_with(method, path, &[]).await
-    }
-
-    /// As [`blob_request`](Self::blob_request), with `headers` set before the
-    /// request is authorized, so that they are signed.
-    async fn blob_request_with(
+    /// [`container_request`](Self::container_request), with `headers` set
+    /// before the request is authorized, so that they are signed. The path is
+    /// encoded as `object_store` encodes it.
+    async fn blob_request(
         &self,
         method: Method,
         path: &ObjectPath,
         headers: &[(&'static str, http::HeaderValue)],
     ) -> Result<HttpRequest> {
-        let (account, url) = self.blob_url(path)?;
-        self.signed_request(method, url.as_str(), &account, headers)
-            .await
+        let url = self.blob_url(path)?;
+        self.signed_request(method, url.as_str(), headers).await
     }
 
-    /// The account and the URL of the blob `path` in this container.
-    fn blob_url(&self, path: &ObjectPath) -> Result<(String, Url)> {
-        let (account, endpoint) = self.account_and_endpoint()?;
-        let mut url = Url::parse(&endpoint)
-            .map_err(|e| Error::Generic(format!("Invalid Azure endpoint: {e}")))?;
+    /// The URL of the blob `path` in this container.
+    fn blob_url(&self, path: &ObjectPath) -> Result<Url> {
+        let mut url = self.endpoint()?.url.clone();
         url.path_segments_mut()
             .map_err(|()| Error::Generic("Invalid Azure endpoint".into()))?
             .pop_if_empty()
             .push(&self.container)
             .extend(path.parts());
-        Ok((account, url))
+        Ok(url)
     }
 
     /// An empty-bodied request to `uri` with `headers`, signed unless signing
@@ -275,9 +278,9 @@ impl AzureBackend {
         &self,
         method: Method,
         uri: &str,
-        account: &str,
         headers: &[(&'static str, http::HeaderValue)],
     ) -> Result<HttpRequest> {
+        let account = &self.endpoint()?.account;
         let credential = self.credential().await?;
         let mut builder = http::Request::builder().method(&method).uri(uri);
         if method == Method::PUT {
@@ -311,30 +314,24 @@ impl AzureBackend {
             && !self.customer_key
             && !other.customer_key
             && Arc::ptr_eq(self.inner.credentials(), other.inner.credentials())
-            && self.account_and_endpoint().ok()? == other.account_and_endpoint().ok()?;
+            && self.endpoint.as_ref().ok()? == other.endpoint.as_ref().ok()?;
         usable.then_some(other)
     }
 
     /// One `Get Blob Properties` on `path`: whether its copy is still pending.
     /// A copy that failed or was aborted is an error.
     async fn copy_pending(&self, path: &ObjectPath) -> Result<bool> {
-        let request = self.blob_request(Method::HEAD, path).await?;
+        let request = self.blob_request(Method::HEAD, path, &[]).await?;
         let response = send_signed(self.http.get()?, request).await?;
         let status = response.status();
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
+        let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
         if !status.is_success() {
             let code =
                 crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64);
             return Err(create_failed("Azure Get Blob Properties", status, &code));
         }
         let copy = header("x-ms-copy-status").unwrap_or_default();
-        match copy.as_str() {
+        match copy {
             "" | "success" => Ok(false),
             "pending" => Ok(true),
             _ => {
@@ -343,8 +340,8 @@ impl AzureBackend {
                     "Azure copy to {}/{} ended as {}: {}; the source was kept",
                     self.container,
                     crate::text::escape(path.as_ref(), 256),
-                    crate::text::escape(&copy, 32),
-                    crate::text::escape(&description, 256),
+                    crate::text::escape(copy, 32),
+                    crate::text::escape(description, 256),
                 )))
             }
         }
@@ -377,7 +374,7 @@ impl Backend for AzureBackend {
         max: usize,
         token: Option<String>,
     ) -> Result<ListPage> {
-        let (account, endpoint) = self.account_and_endpoint()?;
+        let endpoint = self.endpoint()?;
         let prefix = if dir.as_ref().is_empty() {
             String::new()
         } else {
@@ -385,8 +382,7 @@ impl Backend for AzureBackend {
         };
         let mut uri = format!(
             "{}/{}?restype=container&comp=list&delimiter=%2F&maxresults={max}",
-            endpoint.trim_end_matches('/'),
-            self.container
+            endpoint.base, self.container
         );
         if !prefix.is_empty() {
             let _ = write!(uri, "&prefix={}", encode(&prefix));
@@ -396,9 +392,7 @@ impl Backend for AzureBackend {
         }
         let client = self.http.get()?;
         let response = send_with_retry(|| async {
-            let request = self
-                .signed_request(Method::GET, &uri, &account, &[])
-                .await?;
+            let request = self.signed_request(Method::GET, &uri, &[]).await?;
             send_signed(client, request).await
         })
         .await?;
@@ -508,7 +502,7 @@ impl Backend for AzureBackend {
         ) {
             return Ok(false);
         }
-        let (_, source_url) = source.blob_url(src_path)?;
+        let source_url = source.blob_url(src_path)?;
         let value = |text: &str| {
             http::HeaderValue::from_str(text)
                 .map_err(|_| Error::Generic("Azure copy source is not a header value".into()))
@@ -523,9 +517,7 @@ impl Backend for AzureBackend {
         }
         let client = self.http.get()?;
         let response = send_with_retry(|| async {
-            let request = self
-                .blob_request_with(Method::PUT, dst_path, &headers)
-                .await?;
+            let request = self.blob_request(Method::PUT, dst_path, &headers).await?;
             send_signed(client, request).await
         })
         .await?;
@@ -554,22 +546,21 @@ impl Backend for AzureBackend {
     /// `404` is success. No snapshot header is sent, as `object_store`'s own
     /// delete sends none. Without an e-tag, with
     /// one that is no header value, or on a `501` or `NotImplemented` answer
-    /// the delete is the plain one of the store. Transient failures are
+    /// this returns `false`, so that [`delete_if_unchanged`](super::delete_if_unchanged)
+    /// falls back to the plain delete of the store. Transient failures are
     /// retried, see [`send_with_retry`].
-    async fn delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<()> {
+    async fn try_delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<bool> {
         let Some(etag) = read
             .e_tag
             .as_deref()
             .and_then(|etag| http::HeaderValue::from_str(etag).ok())
         else {
-            return delete_plain(self.store().as_ref(), path).await;
+            return Ok(false);
         };
         let headers = [("If-Match", etag)];
         let client = self.http.get()?;
         let response = send_with_retry(|| async {
-            let request = self
-                .blob_request_with(Method::DELETE, path, &headers)
-                .await?;
+            let request = self.blob_request(Method::DELETE, path, &headers).await?;
             send_signed(client, request).await
         })
         .await?;
@@ -580,18 +571,13 @@ impl Backend for AzureBackend {
         } else {
             format!("{code} {}", error_body(response).await)
         };
-        let done = conditional_delete_outcome(
+        conditional_delete_outcome(
             "Azure Delete Blob",
             status,
             status.as_u16() == 412 && code == "ConditionNotMet",
             code == "NotImplemented",
             &text,
-        )?;
-        if done {
-            Ok(())
-        } else {
-            delete_plain(self.store().as_ref(), path).await
-        }
+        )
     }
 
     /// Waits for the `Copy Blob` that wrote `path` to finish. Azure may answer
@@ -696,6 +682,7 @@ mod tests {
     use super::*;
     use crate::backend::stub::{Reply, closed_port, serve};
     use crate::codec::Transfer;
+    use object_store::ClientConfigKey;
 
     fn backend(pairs: &[(&str, &str)]) -> AzureBackend {
         AzureBackend::new("az", Some("c"), &Vars::from_pairs(pairs)).expect("build")
@@ -709,18 +696,21 @@ mod tests {
         ];
         let with = |extra: &[(&str, &str)]| backend(&[&base[..], extra].concat());
 
-        let default = with(&[]).account_and_endpoint().expect("endpoint");
-        assert_eq!(default.1, "https://acct.blob.core.windows.net");
+        let default = with(&[]);
+        assert_eq!(
+            default.endpoint().expect("endpoint").base,
+            "https://acct.blob.core.windows.net"
+        );
 
         let https = with(&[("AZURE_STORAGE_ENDPOINT", "https://h:1")]);
-        assert!(https.account_and_endpoint().is_ok());
+        assert!(https.endpoint().is_ok());
 
         let http = [("AZURE_STORAGE_ENDPOINT", "http://127.0.0.1:10000/acct")];
-        assert!(with(&http).account_and_endpoint().is_err());
+        assert!(with(&http).endpoint().is_err());
         let off = [&http[..], &[("AZURE_ALLOW_HTTP", "false")][..]].concat();
-        assert!(with(&off).account_and_endpoint().is_err());
+        assert!(with(&off).endpoint().is_err());
         let on = [&http[..], &[("AZURE_ALLOW_HTTP", "true")][..]].concat();
-        assert!(with(&on).account_and_endpoint().is_ok());
+        assert!(with(&on).endpoint().is_ok());
     }
 
     #[test]
@@ -729,17 +719,14 @@ mod tests {
         let with = |extra: &[(&str, &str)]| backend(&[&base[..], extra].concat());
 
         let alias = with(&[("AZURE_ENDPOINT", "https://h:1")]);
-        assert_eq!(
-            alias.account_and_endpoint().expect("alias").1,
-            "https://h:1"
-        );
+        assert_eq!(alias.endpoint().expect("alias").base, "https://h:1");
         let plain = with(&[
             ("AZURE_ENDPOINT", "http://h:1"),
             ("AZURE_ALLOW_HTTP", "true"),
         ]);
-        assert!(plain.account_and_endpoint().is_ok());
+        assert!(plain.endpoint().is_ok());
         let off = with(&[("AZURE_ENDPOINT", "http://h:1")]);
-        assert!(off.account_and_endpoint().is_err());
+        assert!(off.endpoint().is_err());
     }
 
     #[test]
@@ -768,18 +755,49 @@ mod tests {
             ("AZURE_USE_FABRIC_ENDPOINT", "AZURE_USE_FABRIC_ENDPOINT"),
         ] {
             let pairs = [("AZURE_STORAGE_ACCOUNT_NAME", "acct"), (var, "true")];
-            let err = backend(&pairs).account_and_endpoint().expect_err("mode");
+            let err = backend(&pairs).endpoint().expect_err("mode");
             assert!(err.to_string().contains(name), "{err}");
             // An explicit endpoint is used as it is.
             let with_endpoint = [&pairs[..], &[("AZURE_STORAGE_ENDPOINT", "https://h:1")][..]];
-            let ok = backend(&with_endpoint.concat()).account_and_endpoint();
-            assert_eq!(ok.expect("endpoint").1, "https://h:1");
+            let with = backend(&with_endpoint.concat());
+            assert_eq!(with.endpoint().expect("endpoint").base, "https://h:1");
         }
         // The emulator needs no account name; the refusal comes first.
         let err = backend(&[("AZURE_STORAGE_USE_EMULATOR", "true")])
-            .account_and_endpoint()
+            .endpoint()
             .expect_err("emulator");
         assert!(err.to_string().contains("USE_EMULATOR"), "{err}");
+    }
+
+    #[test]
+    fn the_endpoint_is_resolved_once_and_blob_urls_extend_it() {
+        let base = [
+            ("AZURE_STORAGE_ACCOUNT_NAME", "acct"),
+            ("AZURE_STORAGE_ENDPOINT", "https://h:1/"),
+        ];
+        let a = backend(&base);
+        let endpoint = a.endpoint().expect("endpoint");
+        assert_eq!(endpoint.base, "https://h:1");
+        let url = a.blob_url(&ObjectPath::from("d/a b")).expect("url");
+        assert_eq!(url.as_str(), "https://h:1/c/d/a%20b");
+        // A trailing slash does not make another account.
+        let slash = backend(&[
+            ("AZURE_STORAGE_ACCOUNT_NAME", "acct"),
+            ("AZURE_STORAGE_ENDPOINT", "https://h:1"),
+        ]);
+        assert_eq!(a.endpoint, slash.endpoint);
+    }
+
+    #[test]
+    fn an_endpoint_that_is_no_url_is_refused_by_the_container_calls() {
+        let err = backend(&[
+            ("AZURE_STORAGE_ACCOUNT_NAME", "acct"),
+            ("AZURE_STORAGE_USE_EMULATOR", "true"),
+            ("AZURE_STORAGE_ENDPOINT", "not a url"),
+        ])
+        .endpoint()
+        .expect_err("unparsable");
+        assert!(err.to_string().contains("Invalid Azure endpoint"), "{err}");
     }
 
     /// A backend that runs unsigned against the stub `base`. The managed
@@ -1670,9 +1688,8 @@ mod tests {
     ) -> (Result<()>, Vec<crate::backend::stub::Request>) {
         let stub = serve(replies).await;
         let (dst, _) = copy_pair(&stub.base);
-        let result = dst
-            .delete_if_unchanged(&ObjectPath::from("a b"), read)
-            .await;
+        let result =
+            crate::backend::delete_if_unchanged(&dst, &ObjectPath::from("a b"), read).await;
         (result, stub.requests())
     }
 

@@ -30,7 +30,7 @@ use crate::client::{Error, Result};
 use crate::sign::{SignMethod, SignOptions};
 pub use aws_profile::AwsProfile;
 #[cfg(feature = "gui")]
-pub use aws_profile::{files as profile_files, settings as profile_settings};
+pub use aws_profile::{files_at as profile_files_at, settings as profile_settings};
 pub use body::FILE_BUF;
 pub use body::body_stream;
 #[cfg(feature = "gui")]
@@ -479,22 +479,27 @@ pub trait Backend: std::any::Any + Send + Sync {
         Ok(false)
     }
 
-    /// Deletes `path`, but only if it is still the object that `read` describes:
-    /// the provider rejects the `DELETE` when the e-tag (S3, Azure) or the
-    /// generation (GCS) differs, which closes the gap between the caller's
-    /// `HEAD` and this call. An object that is gone is not an error.
+    /// Deletes `path` with a condition, if the provider has one: the provider
+    /// rejects the `DELETE` when the e-tag (S3, Azure) or the generation (GCS)
+    /// differs, which closes the gap between the caller's `HEAD` and this call.
+    /// An object that is gone is not an error. Callers use [`delete_if_unchanged`],
+    /// which adds the plain delete.
     ///
-    /// The default, and the fallback of the overrides when `read` has no e-tag
-    /// or generation, or the server does not support the condition, is the
-    /// plain `delete` of the store.
+    /// Returns `false`, with nothing deleted, when no conditional delete was
+    /// possible: `read` has no e-tag or generation, or the server does not
+    /// support the condition. The default is `false`.
     ///
     /// # Errors
     ///
     /// Returns an error if the provider refused or failed the delete, and
     /// [`Error::SourceChanged`] (with an empty URL, which the caller fills in)
     /// if the object no longer matches `read`.
-    async fn delete_if_unchanged(&self, path: &ObjectPath, _read: &ObjectMeta) -> Result<()> {
-        delete_plain(self.store().as_ref(), path).await
+    async fn try_delete_if_unchanged(
+        &self,
+        _path: &ObjectPath,
+        _read: &ObjectMeta,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// The `object_store` signer for host-only pre-signing, if the store has one.
@@ -998,6 +1003,29 @@ fn xml_unescape(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Deletes `path`, but only if it is still the object that `read` describes,
+/// see [`Backend::try_delete_if_unchanged`]. An object that is gone is not an
+/// error. When no conditional delete is possible (no e-tag or generation in
+/// `read`, or a server that does not support the condition) the delete is the
+/// plain one of the store.
+///
+/// # Errors
+///
+/// Returns an error if the provider refused or failed the delete, and
+/// [`Error::SourceChanged`] (with an empty URL, which the caller fills in) if
+/// the object no longer matches `read`.
+pub async fn delete_if_unchanged(
+    backend: &(impl Backend + ?Sized),
+    path: &ObjectPath,
+    read: &ObjectMeta,
+) -> Result<()> {
+    if backend.try_delete_if_unchanged(path, read).await? {
+        Ok(())
+    } else {
+        delete_plain(backend.store().as_ref(), path).await
+    }
+}
+
 /// The plain, unconditional delete of `path`; an object that is gone is fine.
 async fn delete_plain(store: &dyn ObjectStore, path: &ObjectPath) -> Result<()> {
     match store.delete(path).await {
@@ -1006,7 +1034,7 @@ async fn delete_plain(store: &dyn ObjectStore, path: &ObjectPath) -> Result<()> 
     }
 }
 
-/// What a conditional `DELETE` (see [`Backend::delete_if_unchanged`]) was
+/// What a conditional `DELETE` (see [`delete_if_unchanged`]) was
 /// answered with: `true` when the object is deleted or already gone (`2xx`,
 /// `404`), `false` when the server does not support the condition (`501`, or
 /// `unsupported`, an error code saying so) and the caller falls back to a plain

@@ -3,8 +3,8 @@
 use super::aws_profile;
 use super::{
     AwsProfile, Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, delete_plain, error_body, flag, parse_bool,
-    read_document, redact_error_body, send_signed, send_with_retry,
+    conditional_delete_outcome, create_failed, error_body, flag, parse_bool, read_document,
+    redact_error_body, send_signed, send_with_retry,
 };
 #[cfg(feature = "gui")]
 use super::{
@@ -853,20 +853,22 @@ impl Backend for S3Backend {
     /// when a concurrent write or delete won, is [`Error::SourceChanged`], and
     /// `404` is success. Without an e-tag, with one that is no header value, or
     /// on a `501` or `NotImplemented` answer (a server without conditional
-    /// deletes) the delete is the plain one of the store, as it is for an S3
-    /// Express store, which has session auth only through the store. A
+    /// deletes) this returns `false`, so that
+    /// [`delete_if_unchanged`](super::delete_if_unchanged) falls back to the plain
+    /// delete of the store, as it does for an S3 Express store, which has
+    /// session auth only through the store. A
     /// requester-pays store sends `x-amz-request-payer: requester`. Transient
     /// failures are retried, see [`send_with_retry`].
-    async fn delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<()> {
+    async fn try_delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<bool> {
         if self.provider_policy == Policy::Express {
-            return delete_plain(self.store().as_ref(), path).await;
+            return Ok(false);
         }
         let Some(etag) = read
             .e_tag
             .as_deref()
             .filter(|etag| http::HeaderValue::from_str(etag).is_ok())
         else {
-            return delete_plain(self.store().as_ref(), path).await;
+            return Ok(false);
         };
         let uri = self.object_uri(path);
         let with_payer;
@@ -892,18 +894,13 @@ impl Backend for S3Backend {
             crate::text::escape(&error_body(response).await, 4096)
         };
         let code = |code: &str| text.contains(&format!("<Code>{code}</Code>"));
-        let done = conditional_delete_outcome(
+        conditional_delete_outcome(
             "S3 DeleteObject",
             status,
             matches!(status.as_u16(), 409 | 412) || code("PreconditionFailed"),
             code("NotImplemented"),
             &text,
-        )?;
-        if done {
-            Ok(())
-        } else {
-            delete_plain(self.store().as_ref(), path).await
-        }
+        )
     }
 
     /// Issues an S3 `CreateBucket` request, signed with `object_store`'s
@@ -2929,9 +2926,8 @@ mod tests {
     ) -> (Result<()>, Vec<Request>) {
         let stub = serve(replies).await;
         let (dst, _) = copy_pair(&stub.base);
-        let result = dst
-            .delete_if_unchanged(&ObjectPath::from("a b/c"), read)
-            .await;
+        let result =
+            crate::backend::delete_if_unchanged(&dst, &ObjectPath::from("a b/c"), read).await;
         (result, stub.requests())
     }
 
@@ -2977,7 +2973,7 @@ mod tests {
         all.extend_from_slice(extra);
         let backend = S3Backend::new(Some(bucket), &Vars::from_pairs(&all), None).expect("build");
         let (path, read) = (ObjectPath::from("a b/c"), meta(Some("\"abc\"")));
-        let result = backend.delete_if_unchanged(&path, &read).await;
+        let result = crate::backend::delete_if_unchanged(&backend, &path, &read).await;
         (result, stub.requests())
     }
 

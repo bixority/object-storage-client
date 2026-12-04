@@ -39,6 +39,7 @@ use futures::future::{BoxFuture, Shared};
 use object_store::aws::AwsCredential;
 use object_store::{CredentialProvider, Error as StoreError};
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::time::Instant;
@@ -67,32 +68,40 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The legacy global STS region, used when nothing names one.
 const FALLBACK_STS_REGION: &str = "us-east-1";
 
-/// The profile files `vars` selects, or `None` for the SDK defaults.
+/// The profile files `vars` selects.
 ///
-/// [`Vars::Env`] returns `None`, so production reads the files the AWS CLI
-/// reads. An injected map reads only `AWS_CONFIG_FILE` and
+/// [`Vars::Env`] returns the SDK defaults, so production reads the files the
+/// AWS CLI reads. An injected map reads only `AWS_CONFIG_FILE` and
 /// `AWS_SHARED_CREDENTIALS_FILE` from itself, and never the real `~/.aws`.
-pub fn files(vars: &Vars) -> Option<EnvConfigFiles> {
+pub fn files(vars: &Vars) -> EnvConfigFiles {
     let Vars::Map { .. } = vars else {
-        return None;
+        return EnvConfigFiles::default();
     };
+    let path = |key| vars.get(key).filter(|v| !v.is_empty());
+    let (config, credentials) = (path("AWS_CONFIG_FILE"), path("AWS_SHARED_CREDENTIALS_FILE"));
+    files_at(
+        config.as_deref().map(Path::new),
+        credentials.as_deref().map(Path::new),
+    )
+}
+
+/// Only the profile files at the given paths, never the real `~/.aws`. The
+/// paths are used as they are, so a name that is no UTF-8 text works too.
+pub fn files_at(config: Option<&Path>, credentials: Option<&Path>) -> EnvConfigFiles {
     // `build` panics on an empty set, so an empty config file is always present.
     let mut builder = EnvConfigFiles::builder()
         .include_default_config_file(false)
         .include_default_credentials_file(false)
         .with_contents(EnvConfigFileKind::Config, "");
-    for (key, kind) in [
-        ("AWS_CONFIG_FILE", EnvConfigFileKind::Config),
-        (
-            "AWS_SHARED_CREDENTIALS_FILE",
-            EnvConfigFileKind::Credentials,
-        ),
+    for (path, kind) in [
+        (config, EnvConfigFileKind::Config),
+        (credentials, EnvConfigFileKind::Credentials),
     ] {
-        if let Some(path) = vars.get(key).filter(|v| !v.is_empty()) {
+        if let Some(path) = path {
             builder = builder.with_file(kind, path);
         }
     }
-    Some(builder.build())
+    builder.build()
 }
 
 /// `AWS_REGION`, then `AWS_DEFAULT_REGION`; empty values are ignored. This is
@@ -130,6 +139,17 @@ struct InFlight {
     id: u64,
     started: Instant,
     lookup: Lookup,
+}
+
+impl InFlight {
+    /// Waits for this lookup, with `fallback` as the answer to use if it fails.
+    fn join(&self, fallback: Option<Arc<AwsCredential>>) -> Step {
+        Step::Await {
+            id: self.id,
+            lookup: self.lookup.clone(),
+            fallback,
+        }
+    }
 }
 
 /// What the lock guards. It is never held across an await.
@@ -192,8 +212,8 @@ pub struct ProfileCredentials {
     profile: String,
     /// `AWS_REGION` / `AWS_DEFAULT_REGION`, the first choice for STS.
     env_region: Option<String>,
-    /// The profile files; `None` means the SDK defaults.
-    files: Option<EnvConfigFiles>,
+    /// The profile files, see [`files`].
+    files: EnvConfigFiles,
     #[cfg(test)]
     hooks: Hooks,
     state: Mutex<State>,
@@ -235,11 +255,7 @@ impl ProfileCredentials {
         let mut state = self.state();
         // Another caller may have started one meanwhile.
         if let Some(f) = &state.in_flight {
-            return Step::Await {
-                id: f.id,
-                lookup: f.lookup.clone(),
-                fallback,
-            };
+            return f.join(fallback);
         }
         let provider = Arc::clone(state.provider.get_or_insert(provider));
         let lookup = Self::start(self.profile.clone(), provider);
@@ -299,11 +315,7 @@ impl ProfileCredentials {
             return Plan::Done(Step::Ready(Arc::clone(credential)));
         }
         if let Some(f) = &state.in_flight {
-            return Plan::Done(Step::Await {
-                id: f.id,
-                lookup: f.lookup.clone(),
-                fallback,
-            });
+            return Plan::Done(f.join(fallback));
         }
         Plan::Start {
             provider: state.provider.clone(),
@@ -384,18 +396,16 @@ impl ProfileCredentials {
         match result {
             Ok(cached) => Ok(cached.credential),
             // The text is already redacted, so it may be logged.
-            Err(text) => fallback.map_or_else(
-                || {
-                    Err(StoreError::Generic {
+            Err(text) => {
+                let Some(credential) = fallback else {
+                    return Err(StoreError::Generic {
                         store: "S3",
-                        source: text.clone().into(),
-                    })
-                },
-                |credential| {
-                    tracing::warn!("{text}; using the cached credential");
-                    Ok(credential)
-                },
-            ),
+                        source: text.into(),
+                    });
+                };
+                tracing::warn!("{text}; using the cached credential");
+                Ok(credential)
+            }
         }
     }
 
@@ -403,8 +413,8 @@ impl ProfileCredentials {
     ///
     /// `env_region` is the region STS is called in; without it the profile's
     /// own `region` (or `us-east-1`) is used. `files` are the profile files
-    /// (see [`files`]); `None` means the SDK defaults.
-    pub fn new(profile: String, env_region: Option<String>, files: Option<EnvConfigFiles>) -> Self {
+    /// (see [`files`]).
+    pub fn new(profile: String, env_region: Option<String>, files: EnvConfigFiles) -> Self {
         Self {
             profile,
             env_region,
@@ -418,7 +428,7 @@ impl ProfileCredentials {
     /// The SDK provider. Building it does no I/O apart from the profile lookup.
     fn build_provider(&self) -> ProfileFileCredentialsProvider {
         let region = self.env_region.clone().unwrap_or_else(|| {
-            settings(&self.profile, self.files.clone(), true)
+            settings(&self.profile, &self.files, true)
                 .ok()
                 .and_then(|s| s.region)
                 .unwrap_or_else(|| FALLBACK_STS_REGION.to_owned())
@@ -442,11 +452,7 @@ impl ProfileCredentials {
             .fold(builder, |b, (name, source)| {
                 b.with_custom_provider(*name, source.clone())
             });
-        match &self.files {
-            Some(files) => builder.profile_files(files.clone()),
-            None => builder,
-        }
-        .build()
+        builder.profile_files(self.files.clone()).build()
     }
 }
 
@@ -455,8 +461,6 @@ impl ProfileCredentials {
 /// provider re-reads the profile files when it is (re)built, and all backends
 /// sign through one credential cache.
 pub struct AwsProfile {
-    name: String,
-    files: Option<EnvConfigFiles>,
     /// `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`: skip the profile's endpoint.
     ignore_endpoints: bool,
     /// Kept only after a successful read, so a fixed file is picked up later.
@@ -468,7 +472,7 @@ pub struct AwsProfile {
 impl fmt::Debug for AwsProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AwsProfile")
-            .field("name", &self.name)
+            .field("name", &self.credentials.profile)
             .finish_non_exhaustive()
     }
 }
@@ -477,17 +481,10 @@ impl AwsProfile {
     /// The profile `name`, with its files and STS region taken from `vars`.
     /// Does no I/O.
     pub fn new(name: String, vars: &Vars) -> Self {
-        let files = files(vars);
         let env_region = env_region(vars);
         let ignore_endpoints = flag(vars.get("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"));
         Self {
-            credentials: Arc::new(ProfileCredentials::new(
-                name.clone(),
-                env_region,
-                files.clone(),
-            )),
-            name,
-            files,
+            credentials: Arc::new(ProfileCredentials::new(name, env_region, files(vars))),
             ignore_endpoints,
             settings: OnceLock::new(),
         }
@@ -502,7 +499,11 @@ impl AwsProfile {
         if let Some(settings) = self.settings.get() {
             return Ok(settings);
         }
-        let read = settings(&self.name, self.files.clone(), self.ignore_endpoints)?;
+        let read = settings(
+            &self.credentials.profile,
+            &self.credentials.files,
+            self.ignore_endpoints,
+        )?;
         Ok(self.settings.get_or_init(|| read))
     }
 
@@ -536,8 +537,8 @@ fn causes(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
     causes
 }
 
-/// The region and S3 endpoint of `profile`, loaded from `files` (the SDK
-/// defaults when `None`). `ignore_endpoints` skips the endpoint lookup, as
+/// The region and S3 endpoint of `profile`, loaded from `files`.
+/// `ignore_endpoints` skips the endpoint lookup, as
 /// `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS` asks; the profile's own
 /// `ignore_configured_endpoint_urls` does the same.
 ///
@@ -550,16 +551,11 @@ fn causes(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
 /// Returns [`Error::Generic`] naming the profile when its files cannot be read
 /// or parsed, or when the load does not complete in one poll (an SDK change).
 /// A missing profile is not an error here: its credentials report it.
-pub fn settings(
-    profile: &str,
-    files: Option<EnvConfigFiles>,
-    ignore_endpoints: bool,
-) -> Result<Settings> {
-    let files = files.unwrap_or_default();
+pub fn settings(profile: &str, files: &EnvConfigFiles, ignore_endpoints: bool) -> Result<Settings> {
     let loaded = aws_config::profile::load(
         &Fs::real(),
         &Env::real(),
-        &files,
+        files,
         Some(profile.to_owned().into()),
     )
     .now_or_never()
@@ -684,7 +680,7 @@ mod tests {
 
     /// A provider for `profile` reading `files`.
     fn creds(profile: &str, files: EnvConfigFiles) -> ProfileCredentials {
-        ProfileCredentials::new(profile.to_owned(), None, Some(files))
+        ProfileCredentials::new(profile.to_owned(), None, files)
     }
 
     /// What the recording connector saw of one request.
@@ -1079,7 +1075,24 @@ mod tests {
 
     #[test]
     fn the_real_environment_keeps_the_sdk_default_files() {
-        assert!(super::files(&Vars::Env).is_none());
+        // `EnvConfigFiles` has no equality, so its debug text stands in.
+        assert_eq!(
+            format!("{:?}", super::files(&Vars::Env)),
+            format!("{:?}", EnvConfigFiles::default())
+        );
+    }
+
+    // macOS file systems refuse names that are not UTF-8, so Linux only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_at_reads_a_path_that_is_no_utf8_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(std::ffi::OsStr::from_bytes(b"config-\xff"));
+        assert!(path.to_str().is_none());
+        std::fs::write(&path, "[profile dev]\nregion = eu-north-1\n").expect("write");
+        let got = settings("dev", &files_at(Some(&path), None), false).expect("settings");
+        assert_eq!(got.region.as_deref(), Some("eu-north-1"));
     }
 
     #[tokio::test]
@@ -1616,7 +1629,7 @@ mod tests {
 
     #[test]
     fn settings_follow_source_profile_and_read_the_s3_endpoint() {
-        let read = |config: &str| settings("p", Some(files(config)), false).expect("settings");
+        let read = |config: &str| settings("p", &files(config), false).expect("settings");
 
         let got = read(
             "[profile p]\nsource_profile = base\nendpoint_url = https://global.example\n\
@@ -1643,9 +1656,7 @@ mod tests {
         // So can the caller (AWS_IGNORE_CONFIGURED_ENDPOINT_URLS).
         let got = settings(
             "p",
-            Some(files(
-                "[profile p]\nendpoint_url = https://global.example\n",
-            )),
+            &files("[profile p]\nendpoint_url = https://global.example\n"),
             true,
         )
         .expect("settings");
@@ -1656,9 +1667,7 @@ mod tests {
     fn a_source_profile_cycle_ends() {
         let got = settings(
             "a",
-            Some(files(
-                "[profile a]\nsource_profile = b\n[profile b]\nsource_profile = a\n",
-            )),
+            &files("[profile a]\nsource_profile = b\n[profile b]\nsource_profile = a\n"),
             false,
         )
         .expect("settings");
@@ -1667,8 +1676,8 @@ mod tests {
 
     #[test]
     fn an_unparsable_file_is_an_error_naming_the_profile() {
-        let err = settings("dev", Some(files("[profile dev\nregion = x\n")), false)
-            .expect_err("unparsable");
+        let err =
+            settings("dev", &files("[profile dev\nregion = x\n"), false).expect_err("unparsable");
         assert!(err.to_string().contains("`dev`"), "{err}");
     }
 
@@ -1682,7 +1691,7 @@ mod tests {
             .include_default_credentials_file(false)
             .with_file(EnvConfigFileKind::Config, &path)
             .build();
-        let got = settings("dev", Some(files), false).expect("one poll is enough");
+        let got = settings("dev", &files, false).expect("one poll is enough");
         assert_eq!(got.region.as_deref(), Some("eu-west-3"));
     }
 }

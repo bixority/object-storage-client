@@ -389,7 +389,7 @@ fn copied_attributes(
 /// and reported as [`Error::SourceChanged`].
 ///
 /// On S3, Azure and GCS the delete itself is conditional on the e-tag (S3,
-/// Azure) or generation (GCS) that was read ([`Backend::delete_if_unchanged`]),
+/// Azure) or generation (GCS) that was read ([`crate::backend::delete_if_unchanged`]),
 /// so the gap between the HEAD and the delete is closed there when the store
 /// reported one. Elsewhere, and on servers that answer `501` to the condition,
 /// this is a best effort: a writer can still land between the HEAD and the
@@ -407,7 +407,7 @@ pub(crate) async fn delete_unchanged_source(src: &Resolved, read: &ObjectMeta) -
         Err(object_store::Error::NotFound { .. }) => return Ok(()),
         Err(e) => return Err(e.into()),
     }
-    match src.backend.delete_if_unchanged(&src.loc.path, read).await {
+    match crate::backend::delete_if_unchanged(src.backend.as_ref(), &src.loc.path, read).await {
         Err(Error::SourceChanged { .. }) => Err(Error::SourceChanged {
             url: redacted(&src.loc.url),
         }),

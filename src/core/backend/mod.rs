@@ -24,6 +24,8 @@ mod http;
 #[cfg(feature = "gui")]
 mod listing;
 mod local;
+#[cfg(all(test, any(feature = "cli", feature = "gui")))]
+pub mod marker;
 mod raw;
 mod s3;
 #[cfg(test)]

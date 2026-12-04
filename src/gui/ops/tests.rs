@@ -1,6 +1,8 @@
 use super::*;
 use crate::ObjectStorageClient;
 use crate::backend::ObjectState;
+use crate::backend::marker::MarkerStore;
+use crate::core::forward::forward_object_store;
 use crate::encryption::EncryptionConfig;
 use crate::encryption::keys::Keyring;
 use crate::gui::model::{MAX_PLAN_ITEMS, PAGE_SIZE};
@@ -1111,89 +1113,6 @@ async fn a_plan_over_the_cap_names_a_long_source_folder_once_escaped() {
     assert!(plan.failures[0].name.ends_with(" bytes]"));
 }
 
-/// An `InMemory` store that also lists the console folder marker `p/sub/` the
-/// way S3 does: as `p/sub`, with size 0. The marker is not an addressable key.
-#[derive(Debug, Default)]
-struct MarkerStore {
-    inner: object_store::memory::InMemory,
-}
-
-impl std::fmt::Display for MarkerStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MarkerStore")
-    }
-}
-
-#[async_trait::async_trait]
-impl object_store::ObjectStore for MarkerStore {
-    async fn put_opts(
-        &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<
-            'static,
-            object_store::Result<object_store::path::Path>,
-        >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        let marker = object_store::ObjectMeta {
-            location: object_store::path::Path::from("p/sub"),
-            last_modified: chrono::DateTime::UNIX_EPOCH,
-            size: 0,
-            e_tag: None,
-            version: None,
-        };
-        futures::stream::iter([Ok(marker)])
-            .chain(self.inner.list(prefix))
-            .boxed()
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-
 #[tokio::test]
 async fn folder_markers_are_skipped_not_failed() {
     let client = ObjectStorageClient::new();
@@ -1252,96 +1171,66 @@ impl std::fmt::Display for SpyStore {
     }
 }
 
-#[async_trait::async_trait]
-impl object_store::ObjectStore for SpyStore {
-    async fn put_opts(
-        &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        if options.head {
-            self.heads.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<
-            'static,
-            object_store::Result<object_store::path::Path>,
-        >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
-        use object_store::ObjectStoreExt as _;
-        self.delete_streams.fetch_add(1, Ordering::SeqCst);
-        let failing = self.failing.clone();
-        let inner = Arc::clone(&self.inner);
-        locations
-            .then(move |path| {
-                let (failing, inner) = (failing.clone(), Arc::clone(&inner));
-                async move {
-                    let path = path?;
-                    if failing.contains(&path.as_ref()) {
-                        return Err(object_store::Error::Generic {
-                            store: "spy",
-                            source: "refused".into(),
-                        });
-                    }
-                    inner.delete(&path).await?;
-                    Ok(path)
-                }
-            })
-            .boxed()
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        let inner = self.inner.list(prefix);
-        let slow = prefix.and_then(|p| self.slow.iter().find(|(name, _)| *name == p.as_ref()));
-        let delay = slow.map(|(_, ms)| std::time::Duration::from_millis(*ms));
-        futures::stream::once(async move {
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
+forward_object_store! {
+    impl ObjectStore for SpyStore => inner;
+    forward [put_opts, put_multipart_opts, list_with_delimiter, copy_opts];
+    {
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if options.head {
+                self.heads.fetch_add(1, Ordering::SeqCst);
             }
-            inner
-        })
-        .flatten()
-        .boxed()
-    }
+            self.inner.get_opts(location, options).await
+        }
 
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+            use object_store::ObjectStoreExt as _;
+            self.delete_streams.fetch_add(1, Ordering::SeqCst);
+            let failing = self.failing.clone();
+            let inner = Arc::clone(&self.inner);
+            locations
+                .then(move |path| {
+                    let (failing, inner) = (failing.clone(), Arc::clone(&inner));
+                    async move {
+                        let path = path?;
+                        if failing.contains(&path.as_ref()) {
+                            return Err(object_store::Error::Generic {
+                                store: "spy",
+                                source: "refused".into(),
+                            });
+                        }
+                        inner.delete(&path).await?;
+                        Ok(path)
+                    }
+                })
+                .boxed()
+        }
 
-    async fn copy_opts(
-        &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            let inner = self.inner.list(prefix);
+            let slow = prefix.and_then(|p| self.slow.iter().find(|(name, _)| *name == p.as_ref()));
+            let delay = slow.map(|(_, ms)| std::time::Duration::from_millis(*ms));
+            futures::stream::once(async move {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                inner
+            })
+            .flatten()
+            .boxed()
+        }
     }
 }
 

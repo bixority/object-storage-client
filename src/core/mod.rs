@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 #[macro_use]
-mod forward;
+pub mod forward;
 
 pub mod backend;
 pub mod client;

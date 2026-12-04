@@ -112,3 +112,9 @@ macro_rules! forward_object_store {
         ]);
     };
 }
+
+/// Lets code outside `core` import the macro by path, as
+/// `crate::core::forward::forward_object_store`. Only the GUI tests use it;
+/// without that feature the import would be unused.
+#[cfg(feature = "gui")]
+pub(crate) use forward_object_store;

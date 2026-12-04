@@ -237,9 +237,9 @@ impl ScanCounts {
 
 /// What a walk saw go wrong in the listing: how many errors, and the first.
 #[derive(Default)]
-pub(super) struct Listing {
-    pub errors: usize,
-    pub first: Option<StorageError>,
+struct Listing {
+    errors: usize,
+    first: Option<StorageError>,
 }
 
 impl Listing {
@@ -256,7 +256,7 @@ impl Listing {
 /// # Errors
 ///
 /// A failure to print, which stops the walk.
-pub(super) async fn drain<T>(
+async fn drain<T>(
     mut results: impl Stream<Item = Result<T, StorageError>> + Unpin,
     mut on_item: impl FnMut(T) -> Option<String>,
 ) -> Result<Listing, CliError> {

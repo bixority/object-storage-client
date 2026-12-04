@@ -1,7 +1,11 @@
 //! Shared fixtures of the unit tests and the fuzz harness.
 
+use bytes::Bytes;
+
+use super::frame::{Decryptor, Progress};
 use super::header::{DecodeLimits, EncryptedDataKey};
 use super::keys::DataKey;
+use super::suite::DecryptError;
 
 /// A data key of 32 copies of `b`.
 pub fn dek(b: u8) -> DataKey {
@@ -23,6 +27,59 @@ pub fn small_limits() -> DecodeLimits {
         min_frame_length: 1,
         ..DecodeLimits::default()
     }
+}
+
+/// Feeds `msg` to `d` in `piece()`-sized pieces, calling `key` once the header
+/// is parsed. Returns every plaintext byte released before the outcome, and
+/// the outcome. Test and fuzz harnesses share this loop.
+pub fn drive(
+    mut d: Decryptor,
+    msg: &[u8],
+    mut piece: impl FnMut() -> usize,
+    mut key: impl FnMut(&mut Decryptor) -> Result<Progress, DecryptError>,
+) -> (Vec<u8>, Result<(), DecryptError>) {
+    let mut out = Vec::new();
+    let mut rest = msg;
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(piece().max(1).min(rest.len()));
+        rest = tail;
+        let step = match d.feed(Bytes::copy_from_slice(chunk)) {
+            Ok(Progress::NeedKey) => key(&mut d),
+            other => other,
+        };
+        if let Err(e) = step {
+            return (out, Err(e));
+        }
+        while let Some(f) = d.pop_plaintext() {
+            out.extend_from_slice(&f);
+        }
+    }
+    (out, d.finish())
+}
+
+/// Like [`drive`] for a whole-object decryptor (`d` is switched to that mode):
+/// feeds `msg` in `piece()`-sized pieces, calls `key` once the header is
+/// parsed, and returns the plaintext [`Decryptor::finish_whole`] releases.
+///
+/// # Errors
+/// The first error of a feed, of `key` or of `finish_whole`.
+pub fn drive_whole(
+    d: Decryptor,
+    msg: &[u8],
+    mut piece: impl FnMut() -> usize,
+    mut key: impl FnMut(&mut Decryptor) -> Result<Progress, DecryptError>,
+) -> Result<Bytes, DecryptError> {
+    let mut d = d.whole_object();
+    let mut rest = msg;
+    while !rest.is_empty() {
+        let (chunk, tail) = rest.split_at(piece().max(1).min(rest.len()));
+        rest = tail;
+        if matches!(d.feed(Bytes::copy_from_slice(chunk))?, Progress::NeedKey) {
+            // A whole-object decryptor yields no plaintext before the end.
+            let _ = key(&mut d)?;
+        }
+    }
+    d.finish_whole()
 }
 
 #[cfg(test)]

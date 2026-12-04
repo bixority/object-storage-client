@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use bytes::{Bytes, BytesMut};
 
 use super::context::EncryptionContext;
-use super::fixtures::{dek, edk, small_limits};
-use super::frame::{self, Decryptor, Encryptor, Progress};
+use super::fixtures::{self, dek, drive_whole, edk, small_limits};
+use super::frame::{Decryptor, Encryptor, Progress};
 use super::header::{DecodeLimits, HeaderCodec, HeaderParse};
 use super::keys::DataKey;
 use super::suite::DecryptError;
@@ -92,7 +92,7 @@ pub fn decryptor_feed(data: &[u8]) {
 /// Runs `msg` through a keyed [`Decryptor`] in `piece`-byte feeds. Returns
 /// every plaintext byte released before the outcome, and the outcome.
 fn drive(msg: &[u8], piece: usize) -> (Vec<u8>, Result<(), DecryptError>) {
-    frame::drive(
+    fixtures::drive(
         Decryptor::new(small_limits(), None),
         msg,
         || piece,
@@ -165,7 +165,7 @@ pub fn encrypt_mutate(data: &[u8]) {
         usize::from(*dec_piece)
     };
     let (released, result) = drive(&msg, piece);
-    let whole = frame::drive_whole(
+    let whole = drive_whole(
         Decryptor::new(small_limits(), None),
         &msg,
         || piece,

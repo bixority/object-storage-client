@@ -1,102 +1,11 @@
 use super::*;
+use crate::backend::marker::MarkerStore;
 use crate::encryption::{Keyring, new_keyring, rotate_keyring};
-use async_trait::async_trait;
 use chrono::NaiveDate;
-use futures::stream;
-use object_store::memory::InMemory;
-use object_store::path::Path as ObjectPath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::Duration;
 use tempfile::tempdir;
-
-/// An `InMemory` store that also lists the console folder marker `p/sub/` the
-/// way S3 does: as `p/sub`, with size 0. The marker is not an addressable key.
-#[derive(Debug, Default)]
-struct MarkerStore {
-    inner: InMemory,
-    reads: Mutex<Vec<String>>,
-}
-
-impl std::fmt::Display for MarkerStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MarkerStore")
-    }
-}
-
-#[async_trait]
-impl ObjectStore for MarkerStore {
-    async fn put_opts(
-        &self,
-        location: &ObjectPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &ObjectPath,
-        opts: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(
-        &self,
-        location: &ObjectPath,
-        options: GetOptions,
-    ) -> object_store::Result<GetResult> {
-        self.reads
-            .lock()
-            .expect("lock")
-            .push(location.as_ref().to_owned());
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectPath>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectPath>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let marker = ObjectMeta {
-            location: ObjectPath::from("p/sub"),
-            last_modified: chrono::DateTime::UNIX_EPOCH,
-            size: 0,
-            e_tag: None,
-            version: None,
-        };
-        stream::iter([Ok(marker)])
-            .chain(self.inner.list(prefix))
-            .boxed()
-    }
-
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &ObjectPath,
-        to: &ObjectPath,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
 
 fn day() -> NaiveDate {
     NaiveDate::from_ymd_opt(2026, 1, 1).expect("date")
@@ -265,4 +174,52 @@ fn scan_lines_name_the_status_and_filter_by_key() {
     );
     assert_eq!(scan_line("s3://b/o", &encrypted, false, Some("k2")), None);
     assert_eq!(scan_line("s3://b/o", &encrypted, false, None), None);
+}
+
+#[tokio::test]
+async fn drain_reports_items_in_flight_when_the_listing_fails() {
+    use futures::FutureExt;
+    let in_flight: Vec<futures::future::BoxFuture<'static, Result<i32, StorageError>>> = vec![
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(1)
+        }
+        .boxed(),
+        async { Err(StorageError::Generic("listing failed".into())) }.boxed(),
+    ];
+    let results = futures::stream::iter(in_flight).buffer_unordered(2);
+
+    let mut seen = Vec::new();
+    let listing = drain(results, |n| {
+        seen.push(n);
+        None
+    })
+    .await
+    .expect("drain");
+
+    assert_eq!(seen, [1], "the item in flight is still reported");
+    assert_eq!(listing.errors, 1);
+    assert!(matches!(listing.first, Some(StorageError::Generic(_))));
+}
+
+#[tokio::test]
+async fn drain_counts_every_listing_error_and_keeps_the_first() {
+    let results = futures::stream::iter([
+        Err(StorageError::Generic("first".into())),
+        Ok(7),
+        Err(StorageError::Generic("second".into())),
+    ]);
+    let mut seen = Vec::new();
+    let listing = drain(results, |n| {
+        seen.push(n);
+        None
+    })
+    .await
+    .expect("drain");
+    assert_eq!(seen, [7]);
+    assert_eq!(listing.errors, 2);
+    assert_eq!(
+        listing.first.expect("first").to_string(),
+        "Generic error: first"
+    );
 }

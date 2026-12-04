@@ -5,10 +5,8 @@ use bytes::{Bytes, BytesMut};
 use proptest::prelude::*;
 
 use super::context::{CallerContext, EncryptionContext};
-use super::fixtures::{dek, edk, encrypt, encrypt_with, plain, small_limits};
-use super::frame::{
-    Decryptor, Encryptor, FrameLayout, Progress, drive, drive_whole, encrypt_full_final,
-};
+use super::fixtures::{dek, drive, drive_whole, edk, encrypt, encrypt_with, plain, small_limits};
+use super::frame::{Decryptor, Encryptor, FrameLayout, Progress, encrypt_full_final};
 use super::header::{DecodeLimits, FormatError};
 use super::suite::DecryptError;
 

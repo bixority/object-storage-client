@@ -1620,57 +1620,62 @@ async fn delete_batch(
     targets: Vec<(usize, ObjectPath)>,
     each: &mut impl FnMut(usize, Result<()>),
 ) {
-    let mut order = Vec::new();
-    let mut waiting: std::collections::HashMap<ObjectPath, Vec<usize>> =
+    // Each distinct key is cloned once into the request; `waiting` keeps the
+    // position in the request and the URL indexes that named it.
+    let mut request = Vec::new();
+    let mut waiting: std::collections::HashMap<ObjectPath, (usize, Vec<usize>)> =
         std::collections::HashMap::new();
     for (index, path) in targets {
-        let indexes = waiting.entry(path.clone()).or_default();
-        if indexes.is_empty() {
-            order.push(path);
+        match waiting.entry(path) {
+            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().1.push(index),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                request.push(e.key().clone());
+                e.insert((request.len() - 1, vec![index]));
+            }
         }
-        indexes.push(index);
     }
-    let paths = futures::stream::iter(order.clone().into_iter().map(Ok)).boxed();
+    let paths = futures::stream::iter(request.into_iter().map(Ok)).boxed();
     let mut stray = Vec::new();
     let mut deleted = store.delete_stream(paths);
     while let Some(result) = deleted.next().await {
         let path = match result {
             Ok(path) => path,
-            Err(object_store::Error::NotFound { path, .. })
-                if waiting.contains_key(&ObjectPath::from(path.as_str())) =>
-            {
-                ObjectPath::from(path.as_str())
-            }
+            // The error carries the raw key, which `parse` keeps as it is;
+            // `from` would percent-encode `%`, `[`, `~` and the like.
+            Err(object_store::Error::NotFound { path, source }) => match ObjectPath::parse(&path) {
+                Ok(key) if waiting.contains_key(&key) => key,
+                _ => {
+                    stray.push(object_store::Error::NotFound { path, source });
+                    continue;
+                }
+            },
             Err(e) => {
                 stray.push(e);
                 continue;
             }
         };
-        for index in waiting.remove(&path).unwrap_or_default() {
+        for index in waiting.remove(&path).map_or_else(Vec::new, |(_, v)| v) {
             each(index, Ok(()));
         }
     }
-    let left: Vec<ObjectPath> = order
-        .into_iter()
-        .filter(|path| waiting.contains_key(path))
-        .collect();
+    if waiting.is_empty() {
+        return;
+    }
+    // The keys that got no result, in request order.
+    let mut left: Vec<_> = waiting.into_values().collect();
+    left.sort_unstable_by_key(|(position, _)| *position);
     let shared = stray.first().map_or_else(
         || "the store gave no result for the key".to_owned(),
         ToString::to_string,
     );
-    let mut stray: Vec<Option<object_store::Error>> = if stray.len() == left.len() {
-        stray.into_iter().map(Some).collect()
-    } else {
-        left.iter().map(|_| None).collect()
-    };
-    for (path, error) in left.iter().zip(&mut stray) {
-        for index in waiting.remove(path).unwrap_or_default() {
-            let error = error
-                .take()
-                .unwrap_or_else(|| object_store::Error::Generic {
-                    store: "delete_stream",
-                    source: shared.clone().into(),
-                });
+    let mut paired = (stray.len() == left.len()).then(|| stray.into_iter());
+    for (_, indexes) in left {
+        let mut own = paired.as_mut().and_then(Iterator::next);
+        for index in indexes {
+            let error = own.take().unwrap_or_else(|| object_store::Error::Generic {
+                store: "delete_stream",
+                source: shared.clone().into(),
+            });
             each(index, Err(error.into()));
         }
     }
@@ -1933,7 +1938,7 @@ mod tests {
     struct ListingStore {
         keys: Vec<&'static str>,
         missing: Option<&'static str>,
-        broken: Option<&'static str>,
+        broken: Vec<&'static str>,
         requested: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
@@ -1942,7 +1947,7 @@ mod tests {
             Self {
                 keys: vec!["p", "p/a", "p/b", "q/x"],
                 missing,
-                broken,
+                broken: broken.into_iter().collect(),
                 requested: Arc::default(),
             }
         }
@@ -1985,7 +1990,7 @@ mod tests {
             &self,
             locations: BoxStream<'static, object_store::Result<ObjectPath>>,
         ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-            let (missing, broken) = (self.missing, self.broken);
+            let (missing, broken) = (self.missing, self.broken.clone());
             let requested = Arc::clone(&self.requested);
             locations
                 .map(move |location| {
@@ -2000,10 +2005,10 @@ mod tests {
                             source: "gone".into(),
                         });
                     }
-                    if Some(location.as_ref()) == broken {
+                    if broken.contains(&location.as_ref()) {
                         return Err(object_store::Error::Generic {
                             store: "fake",
-                            source: "boom".into(),
+                            source: format!("boom {location}").into(),
                         });
                     }
                     Ok(location)
@@ -2065,6 +2070,53 @@ mod tests {
         let store = ListingStore::new(None, Some("p/a"));
         let err = delete_listed(&store, ObjectPath::from("p")).await.err();
         assert!(matches!(err, Some(Error::ObjectStore(_))), "{err:?}");
+    }
+
+    /// Runs `delete_batch` for the URLs against `store`; one result per URL.
+    #[cfg(feature = "gui")]
+    async fn batch_results(store: &ListingStore, urls: &[&str]) -> Vec<Result<()>> {
+        let targets = urls
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (i, object_path(&Url::parse(u).expect("url")).expect("path")))
+            .collect();
+        let mut results: Vec<Option<Result<()>>> = urls.iter().map(|_| None).collect();
+        delete_batch(store, targets, &mut |i, r| {
+            assert!(results[i].replace(r).is_none(), "index {i} reported twice");
+        })
+        .await;
+        results.into_iter().map(|r| r.expect("result")).collect()
+    }
+
+    #[cfg(feature = "gui")]
+    #[tokio::test]
+    async fn delete_batch_matches_gone_keys_by_their_raw_name() {
+        for (url, key) in [
+            ("s3://b/photos%20%5B1%5D.jpg", "photos [1].jpg"),
+            ("s3://b/50%25.txt", "50%.txt"),
+            ("s3://b/a%23b~c.txt", "a#b~c.txt"),
+        ] {
+            let store = ListingStore::new(Some(key), None);
+            let results = batch_results(&store, &[url]).await;
+            assert_eq!(*store.requested.lock().expect("lock"), [key]);
+            assert!(matches!(results[..], [Ok(())]), "{key}: {results:?}");
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    #[tokio::test]
+    async fn delete_batch_pairs_a_stray_error_with_the_leftover_key() {
+        let mut store = ListingStore::new(None, None);
+        store.broken = vec!["a", "c"];
+        let urls = ["s3://b/c", "s3://b/x", "s3://b/a", "s3://b/c"];
+        let results = batch_results(&store, &urls).await;
+        assert!(results[1].is_ok(), "{results:?}");
+        let msg = |i: usize| results[i].as_ref().expect_err("failed").to_string();
+        // Each leftover key gets its own error, in request order.
+        assert!(msg(0).contains("boom c") && !msg(0).contains("delete_stream"));
+        assert!(msg(2).contains("boom a") && !msg(2).contains("delete_stream"));
+        // The repeated URL of a paired key gets the shared fallback.
+        assert!(msg(3).contains("delete_stream"), "{}", msg(3));
     }
 
     #[tokio::test]

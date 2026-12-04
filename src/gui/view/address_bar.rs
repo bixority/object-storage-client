@@ -14,7 +14,8 @@ pub(in crate::gui) fn address_id(side: Side) -> egui::Id {
 pub(super) fn draw(ui: &mut egui::Ui, state: &AppState, side: Side, actions: &mut Vec<Action>) {
     let panel = &state.panels[side.index()];
     ui.horizontal(|ui| {
-        let tls = security::tls_state(&panel.connection);
+        let tls =
+            security::cached_tls_state(ui.ctx(), side, &panel.connection, security::tls_state);
         ui.label(egui::RichText::new(security::tls_icon(tls)).monospace())
             .on_hover_text(security::tls_hover(tls));
         egui::ComboBox::from_id_salt(("osc-gui connection", side.index()))

@@ -4,7 +4,9 @@
 
 use crate::backend::{Vars, tls};
 use crate::gui::connection::{Connection, Provider, Source};
-use crate::gui::model::Encryption;
+use crate::gui::model::{Encryption, Side};
+use eframe::egui;
+use std::sync::Arc;
 
 /// What a connection's configuration says about TLS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,8 +28,9 @@ pub(super) fn tls_state(connection: &Connection) -> TlsState {
         Provider::Azure => "az",
     };
     let vars = match (connection.vars(), &connection.source) {
-        // The profile's endpoint, read at discovery, counts as the endpoint
-        // unless the connection's own variables name one (S3 ranks those first).
+        // The profile's endpoint, read at discovery, counts as the endpoint.
+        // A profile connection's variables never name one (only regions and
+        // file paths), so nothing ranks above it.
         (
             Some(mut vars),
             Source::AwsProfile {
@@ -35,23 +38,33 @@ pub(super) fn tls_state(connection: &Connection) -> TlsState {
                 ..
             },
         ) => {
-            const ENDPOINT_KEYS: [&str; 4] = [
-                "S3_ENDPOINT",
-                "AWS_ENDPOINT_URL_S3",
-                "AWS_ENDPOINT",
-                "AWS_ENDPOINT_URL",
-            ];
-            if ENDPOINT_KEYS
-                .iter()
-                .all(|key| vars.get(*key).is_none_or(String::is_empty))
-            {
-                vars.insert("AWS_ENDPOINT_URL_S3".to_owned(), endpoint.clone());
-            }
+            vars.insert("AWS_ENDPOINT_URL_S3".to_owned(), endpoint.clone());
             Vars::map(vars)
         }
         (vars, _) => vars.map_or(Vars::Env, Vars::map),
     };
     state_of(scheme, &vars)
+}
+
+/// The TLS state of the connection on `side`, computed by `compute` only when
+/// the connection is not the one it was last computed for. The state depends
+/// only on the connection definition, and a changed definition arrives as a
+/// new `Arc`, so this saves the variable map and environment scan per frame.
+pub(super) fn cached_tls_state(
+    ctx: &egui::Context,
+    side: Side,
+    connection: &Arc<Connection>,
+    compute: impl FnOnce(&Connection) -> TlsState,
+) -> TlsState {
+    let id = egui::Id::unique(("osc-gui tls", side.index()));
+    if let Some((cached, state)) = ctx.data(|d| d.get_temp::<(Arc<Connection>, TlsState)>(id))
+        && Arc::ptr_eq(&cached, connection)
+    {
+        return state;
+    }
+    let state = compute(connection);
+    ctx.data_mut(|d| d.insert_temp(id, (Arc::clone(connection), state)));
+    state
 }
 
 fn state_of(scheme: &str, vars: &Vars) -> TlsState {
@@ -117,6 +130,25 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         state_of("s3", &Vars::map(vars))
+    }
+
+    #[test]
+    fn tls_state_is_computed_once_per_connection() {
+        let ctx = egui::Context::default();
+        let conn = Arc::new(Connection::local());
+        let calls = std::cell::Cell::new(0);
+        let draw = |c: &Arc<Connection>| {
+            cached_tls_state(&ctx, Side::Left, c, |c| {
+                calls.set(calls.get() + 1);
+                tls_state(c)
+            })
+        };
+        assert_eq!(draw(&conn), TlsState::Plain);
+        assert_eq!(draw(&conn), TlsState::Plain);
+        assert_eq!(calls.get(), 1);
+        // A new definition (a new Arc) is computed again.
+        assert_eq!(draw(&Arc::new(Connection::local())), TlsState::Plain);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

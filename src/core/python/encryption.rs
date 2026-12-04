@@ -268,7 +268,7 @@ client_pyclass!(EncryptedObjectStorageClient, {
         let ctx = context.unwrap_or_default();
 
         call(py, async move {
-            inner.put_stream_inner(&url, stream, ctx, &opts).await
+            inner.put_stream_inner(&url, stream, &ctx, &opts).await
         })
     }
 

@@ -849,8 +849,9 @@ async fn out_of_range_frame_length_fails_before_any_wrap() {
         .encode(&loc, &CallerContext::new(), Bytes::from_static(b"x"))
         .await;
     assert!(matches!(r, Err(Error::InvalidInput(_))));
-    let mut s = env.encode_stream(loc, CallerContext::new(), stream::empty().boxed());
-    assert!(matches!(s.next().await, Some(Err(Error::InvalidInput(_)))));
+    // The error comes from the call itself, before any stream exists to drive.
+    let s = env.encode_stream(&loc, &CallerContext::new(), stream::empty().boxed());
+    assert!(matches!(s, Err(Error::InvalidInput(_))));
 }
 
 #[test]
@@ -1165,7 +1166,9 @@ async fn a_provider_that_cannot_wrap_fails_the_encrypting_stream() {
     let env = Envelope::new(EncryptionConfig::with_provider(Arc::new(BrokenProvider)));
     let (_, _, _, loc) = fixture();
     let plain = stream::iter([Ok(Bytes::from_static(b"data"))]).boxed();
-    let mut s = env.encode_stream(loc, CallerContext::new(), plain);
+    let mut s = env
+        .encode_stream(&loc, &CallerContext::new(), plain)
+        .expect("a valid context");
     assert!(matches!(
         s.next().await,
         Some(Err(Error::Key(KeyError::Rng)))

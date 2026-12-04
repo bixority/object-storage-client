@@ -845,15 +845,13 @@ impl sealed::CodecImpl for Envelope {
             .map_err(|e| Error::Generic(format!("encryption task failed: {e}")))
     }
 
-    fn check_write(&self, loc: &Location, ctx: &CallerContext) -> Result<()> {
-        self.context(loc, ctx).map(drop)
-    }
-
-    fn encode_stream(&self, loc: Location, ctx: CallerContext, plain: ByteStream) -> ByteStream {
-        match self.context(&loc, &ctx) {
-            Ok(context) => self.encode_with(context, plain),
-            Err(e) => stream::once(async move { Err(e) }).boxed(),
-        }
+    fn encode_stream(
+        &self,
+        loc: &Location,
+        ctx: &CallerContext,
+        plain: ByteStream,
+    ) -> Result<ByteStream> {
+        Ok(self.encode_with(self.context(loc, ctx)?, plain))
     }
 
     fn decode(

@@ -466,7 +466,7 @@ client_pyclass!(ObjectStorageClient, {
 
         call(py, async move {
             inner
-                .put_stream_inner(&url, stream, CallerContext::new(), &opts)
+                .put_stream_inner(&url, stream, &CallerContext::new(), &opts)
                 .await
         })
     }

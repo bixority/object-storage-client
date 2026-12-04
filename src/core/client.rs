@@ -418,21 +418,14 @@ impl<C: Codec> Client<C> {
         // A large body takes the streaming path, so an encrypting codec seals
         // it in slices beside the upload and never holds the whole ciphertext.
         // `http(s)` buffers everything anyway, so it keeps the one-shot path.
-        if data.len() >= defaults.part_size
-            && (r.backend.supports_multipart() || r.backend.local_path(&r.loc.path)?.is_some())
-        {
+        if data.len() >= defaults.part_size && r.backend.supports_multipart() {
             let opts = UploadOptions {
                 size_hint: Some(data.len() as u64),
                 ..defaults
             };
             let chunk: Result<Bytes> = Ok(data);
             return self
-                .put_stream_inner(
-                    url,
-                    futures::stream::iter([chunk]).boxed(),
-                    ctx.clone(),
-                    &opts,
-                )
+                .put_resolved(&r, futures::stream::iter([chunk]).boxed(), ctx, &opts)
                 .await;
         }
         let stored = self.codec.encode(&r.loc, ctx, data).await?;
@@ -460,43 +453,34 @@ impl<C: Codec> Client<C> {
         self.put_stream_inner(
             url,
             data.boxed(),
-            CallerContext::new(),
+            &CallerContext::new(),
             &UploadOptions::default(),
         )
         .await
-    }
-
-    /// [`Self::put_stream`] of a local file with permission bits `source_mode`:
-    /// a new `file://` destination takes them (less the umask), as a copy does,
-    /// so uploading a private file does not create a world-readable one.
-    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
-    pub(crate) async fn put_local_file(
-        &self,
-        url: &str,
-        data: ByteStream,
-        source_mode: Option<u32>,
-        size_hint: Option<u64>,
-    ) -> Result<()> {
-        let opts = UploadOptions {
-            source_mode,
-            size_hint,
-            ..UploadOptions::default()
-        };
-        self.put_stream_inner(url, data, CallerContext::new(), &opts)
-            .await
     }
 
     pub(crate) async fn put_stream_inner(
         &self,
         url: &str,
         data: ByteStream,
-        ctx: CallerContext,
+        ctx: &CallerContext,
         opts: &UploadOptions,
     ) -> Result<()> {
         let r = self.resolve(url)?;
-        // Before the upload creates directories or staging files.
-        self.codec.check_write(&r.loc, &ctx)?;
-        let stored = self.codec.encode_stream(r.loc.clone(), ctx, data);
+        self.put_resolved(&r, data, ctx, opts).await
+    }
+
+    /// Uploads a stream to an already resolved location.
+    async fn put_resolved(
+        &self,
+        r: &Resolved,
+        data: ByteStream,
+        ctx: &CallerContext,
+        opts: &UploadOptions,
+    ) -> Result<()> {
+        // A refused context fails here, before the upload creates directories
+        // or staging files.
+        let stored = self.codec.encode_stream(&r.loc, ctx, data)?;
         upload_stream(r.backend.as_ref(), &r.loc.path, stored, opts).await
     }
 
@@ -1088,7 +1072,7 @@ impl Client<Envelope> {
     where
         S: Stream<Item = Result<Bytes>> + Send + 'static,
     {
-        self.put_stream_inner(url, data.boxed(), ctx, &UploadOptions::default())
+        self.put_stream_inner(url, data.boxed(), &ctx, &UploadOptions::default())
             .await
     }
 }

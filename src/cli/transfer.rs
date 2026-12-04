@@ -4,6 +4,8 @@ use super::output::{show_path, show_url};
 use super::tree::{SourceTree, destination_url};
 use super::{CliError, to_url};
 use crate::client::Error as StorageError;
+use crate::codec::CallerContext;
+use crate::upload::UploadOptions;
 use crate::{Client, Codec};
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -238,8 +240,16 @@ async fn put_opened<C: Codec>(
     (size, expected, source_mode): (Option<u64>, Option<u64>, Option<u32>),
 ) -> Result<(), CliError> {
     let chunks = file_chunks(file, expected, show_path(path)).await;
+    // A new `file://` destination takes the source's permission bits (less the
+    // umask), as a copy does, so uploading a private file does not create a
+    // world-readable one.
+    let opts = UploadOptions {
+        source_mode,
+        size_hint: size,
+        ..UploadOptions::default()
+    };
     client
-        .put_local_file(dst_url, chunks, source_mode, size)
+        .put_stream_inner(dst_url, chunks, &CallerContext::new(), &opts)
         .await?;
     Ok(())
 }

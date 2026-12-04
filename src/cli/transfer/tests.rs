@@ -290,7 +290,13 @@ async fn a_file_that_shrinks_during_the_upload_is_an_error_and_commits_nothing()
     handle.set_len(0).expect("truncate");
     let client = crate::Client::<crate::Plain>::default();
     let url = format!("file://{}", dst.display());
-    let got = client.put_local_file(&url, chunks, None, Some(size)).await;
+    let opts = crate::upload::UploadOptions {
+        size_hint: Some(size),
+        ..Default::default()
+    };
+    let got = client
+        .put_stream_inner(&url, chunks, &crate::codec::CallerContext::new(), &opts)
+        .await;
     assert!(got.is_err(), "{got:?}");
     assert!(!dst.exists(), "a short object must not be committed");
 }

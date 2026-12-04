@@ -62,12 +62,14 @@ pub(crate) mod sealed {
             data: Bytes,
         ) -> impl Future<Output = Result<Bytes>> + Send;
 
-        /// Rejects a write context the codec would refuse, before any I/O.
-        fn check_write(&self, loc: &Location, ctx: &CallerContext) -> Result<()>;
-
-        /// Encodes a stream of plaintext chunks into stored bytes.
-        fn encode_stream(&self, loc: Location, ctx: CallerContext, plain: ByteStream)
-        -> ByteStream;
+        /// Encodes a stream of plaintext chunks into stored bytes. Rejects a
+        /// write context the codec would refuse here, before any I/O.
+        fn encode_stream(
+            &self,
+            loc: &Location,
+            ctx: &CallerContext,
+            plain: ByteStream,
+        ) -> Result<ByteStream>;
 
         /// Decodes a stream of stored bytes into plaintext chunks.
         fn decode(
@@ -148,12 +150,13 @@ impl sealed::CodecImpl for Plain {
         std::future::ready(Ok(data))
     }
 
-    fn check_write(&self, _loc: &Location, _ctx: &CallerContext) -> Result<()> {
-        Ok(())
-    }
-
-    fn encode_stream(&self, _loc: Location, _ctx: CallerContext, plain: ByteStream) -> ByteStream {
-        plain
+    fn encode_stream(
+        &self,
+        _loc: &Location,
+        _ctx: &CallerContext,
+        plain: ByteStream,
+    ) -> Result<ByteStream> {
+        Ok(plain)
     }
 
     fn decode(

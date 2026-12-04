@@ -7,20 +7,31 @@ use std::time::Duration;
 use tempfile::{TempDir, tempdir};
 
 #[test]
+fn destination_url_rejects_a_root_with_query_or_fragment() {
+    for root in ["s3://b/p/?x", "s3://b/p/#f"] {
+        let root = url::Url::parse(root).expect("root");
+        assert!(matches!(
+            destination_url(&root, Path::new("a.txt")),
+            Err(CliError::UnsafePath { .. })
+        ));
+    }
+}
+
+#[test]
 fn destination_url_encodes_each_component_and_rejects_escapes() {
-    let root = "file:///data/dst/inner/";
+    let root = url::Url::parse("file:///data/dst/inner/").expect("root");
     assert_eq!(
-        destination_url(root, Path::new("a/b c/d.txt")).expect("ok"),
+        destination_url(&root, Path::new("a/b c/d.txt")).expect("ok"),
         "file:///data/dst/inner/a/b%20c/d.txt"
     );
     assert_eq!(
-        destination_url(root, Path::new("%2e%2e/x")).expect("ok"),
+        destination_url(&root, Path::new("%2e%2e/x")).expect("ok"),
         "file:///data/dst/inner/%252e%252e/x"
     );
     for bad in ["../x", "/abs", "a/../../x", ""] {
         assert!(
             matches!(
-                destination_url(root, Path::new(bad)),
+                destination_url(&root, Path::new(bad)),
                 Err(CliError::UnsafePath { .. })
             ),
             "{bad:?}"

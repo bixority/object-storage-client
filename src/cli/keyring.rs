@@ -17,7 +17,8 @@ use super::CliError;
 use super::output::{sanitize, write_stdout};
 use crate::encryption::keys::keyring::MAX_KEYRING_LEN;
 use crate::encryption::{
-    Keyring, activate_key, add_key_with_id, new_keyring, retire_key, rotate_keyring,
+    EncryptionConfig, Keyring, activate_key, add_key_with_id, new_keyring, retire_key,
+    rotate_keyring,
 };
 
 /// How long `OSC_KEYRING_COMMAND` may run.
@@ -123,6 +124,20 @@ pub async fn open(source: Source) -> Result<Arc<Keyring>, CliError> {
         Source::Command(command) => run_command(&command, COMMAND_TIMEOUT).await?,
     };
     Ok(Arc::new(ring))
+}
+
+/// The encryption a command that passes object bytes through the codec gets:
+/// the keyring of the key source, or `None` (plaintext) when there is no
+/// source, unless `required` (`--require-encryption`) forbids that.
+pub async fn config(
+    source: Option<Source>,
+    required: bool,
+) -> Result<Option<EncryptionConfig>, CliError> {
+    match source {
+        Some(source) => Ok(Some(EncryptionConfig::new(open(source).await?))),
+        None if required => Err(CliError::EncryptionRequired),
+        None => Ok(None),
+    }
 }
 
 /// Runs `command` through the shell and parses its standard output.

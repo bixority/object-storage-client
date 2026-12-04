@@ -231,3 +231,38 @@ async fn a_large_object_takes_the_large_weight_only_when_it_is_rewritten() {
     let got = run("s3://b/p/sub/x").await.expect("free");
     assert_eq!(got.expect("outcome"), Reencrypted::Rewritten);
 }
+
+#[test]
+fn scan_counts_move_each_key_id_in_and_tally_the_rest() {
+    let mut counts = ScanCounts::default();
+    counts.add(Scanned::Encrypted(vec!["a".into(), "b".into()]));
+    counts.add(Scanned::Encrypted(vec!["a".into()]));
+    counts.add(Scanned::Encrypted(vec![]));
+    counts.add(Scanned::NotEncrypted);
+    counts.add(Scanned::Unreadable("x".into()));
+    let keys: Vec<_> = counts.keys.iter().map(|(k, n)| (k.as_str(), *n)).collect();
+    assert_eq!(keys, [("a", 2), ("b", 1)]);
+    assert_eq!(
+        (counts.no_key, counts.not_encrypted, counts.unreadable),
+        (1, 1, 1)
+    );
+}
+
+#[test]
+fn scan_lines_name_the_status_and_filter_by_key() {
+    let encrypted = Scanned::Encrypted(vec!["k1".into()]);
+    assert_eq!(
+        scan_line("s3://b/o", &encrypted, true, None).as_deref(),
+        Some(r#"{"url":"s3://b/o","key_ids":["k1"],"status":"encrypted"}"#)
+    );
+    assert_eq!(
+        scan_line("s3://b/o", &Scanned::Unreadable("bad".into()), true, None).as_deref(),
+        Some(r#"{"url":"s3://b/o","key_ids":[],"status":"unreadable","error":"bad"}"#)
+    );
+    assert_eq!(
+        scan_line("s3://b/o", &encrypted, false, Some("k1")).as_deref(),
+        Some("s3://b/o")
+    );
+    assert_eq!(scan_line("s3://b/o", &encrypted, false, Some("k2")), None);
+    assert_eq!(scan_line("s3://b/o", &encrypted, false, None), None);
+}

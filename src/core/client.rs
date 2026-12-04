@@ -1356,7 +1356,7 @@ impl From<object_store::Error> for Error {
         let source = |s: BoxedSource| -> BoxedSource {
             Box::new(EscapedText(text::escape_display(&s, ERROR_SOURCE_CAP)))
         };
-        let path = |p: String| text::escape(&p, ERROR_PATH_CAP);
+        let path = |p: String| text::escape(&p, ERROR_PATH_CAP).into_owned();
         Self::ObjectStore(match e {
             e @ (E::PermissionDenied { .. } | E::Unauthenticated { .. }) => {
                 let shown = text::escape_display(&e, ERROR_SOURCE_CAP);

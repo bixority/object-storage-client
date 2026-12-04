@@ -510,36 +510,14 @@ mod local {
     #[cfg(unix)]
     use crate::client::Error;
     #[cfg(unix)]
-    use crate::fsmode;
+    use crate::fsmode::{self, RemoveOnDrop};
     #[cfg(unix)]
     use futures::StreamExt;
     #[cfg(unix)]
     use std::io;
-    use std::path::{Path, PathBuf};
-
-    /// Removes the staging file unless disarmed, also when the upload future
-    /// is dropped.
-    struct Staging(Option<PathBuf>);
-
-    impl Staging {
-        fn path(&self) -> &Path {
-            self.0.as_deref().unwrap_or_else(|| Path::new(""))
-        }
-
-        fn disarm(&mut self) {
-            self.0 = None;
-        }
-    }
-
-    impl Drop for Staging {
-        fn drop(&mut self) {
-            if let Some(path) = self.0.take() {
-                // Inline, so the staging file is gone when the write returns
-                // or is dropped, also during shutdown.
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
 
     #[cfg(unix)]
     fn io_err(e: &io::Error, what: &str, path: &Path) -> Error {
@@ -552,7 +530,10 @@ mod local {
     /// Creates `{dest}#{n}` exclusively (the name `object_store`'s own staging
     /// files use, which its listings skip), with the parent directories.
     #[cfg(unix)]
-    fn create_staging(dest: &Path, create_mode: Option<u32>) -> Result<(std::fs::File, Staging)> {
+    fn create_staging(
+        dest: &Path,
+        create_mode: Option<u32>,
+    ) -> Result<(std::fs::File, RemoveOnDrop)> {
         use std::os::unix::fs::OpenOptionsExt;
         let mut n = 1_u64;
         loop {
@@ -568,7 +549,7 @@ mod local {
                 options.mode(mode);
             }
             match options.open(&path) {
-                Ok(file) => return Ok((file, Staging(Some(path)))),
+                Ok(file) => return Ok((file, RemoveOnDrop::new(path))),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     let parent = dest.parent().ok_or_else(|| io_err(&e, "create", &path))?;
@@ -591,7 +572,7 @@ mod local {
         source_mode: Option<u32>,
         source_path: Option<&Path>,
         moving: bool,
-    ) -> Result<(std::fs::File, Staging, Option<u32>)> {
+    ) -> Result<(std::fs::File, RemoveOnDrop, Option<u32>)> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let existing = match std::fs::symlink_metadata(dest) {
             Ok(m) if m.is_file() => Some((m.mode(), m.uid())),
@@ -652,22 +633,6 @@ mod local {
         Ok(file)
     }
 
-    /// Syncs the directory that holds the file `dir` names (the current
-    /// directory when the name has no directory part), so a rename into it is
-    /// durable.
-    #[cfg(unix)]
-    async fn sync_parent(mut dir: PathBuf) -> Result<()> {
-        if !dir.pop() || dir.as_os_str().is_empty() {
-            dir = PathBuf::from(".");
-        }
-        crate::client::blocking("Local write", move || {
-            std::fs::File::open(&dir)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| io_err(&e, "sync directory", &dir))
-        })
-        .await?
-    }
-
     /// Streams `data` into a private staging file next to `dest`, applies the
     /// final mode and renames it over `dest`. On any error, or if the future
     /// is dropped, the staging file is removed and `dest` is untouched.
@@ -717,7 +682,9 @@ mod local {
             .map_err(|e| io_err(&e, "rename onto", &dest))?;
         staging.disarm();
         // Make the rename durable before a move deletes its source.
-        sync_parent(dest).await
+        fsmode::sync_parent(dest)
+            .await
+            .map_err(|(e, dir)| io_err(&e, "sync directory", &dir))
     }
 
     #[cfg(not(unix))]

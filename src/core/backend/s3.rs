@@ -837,7 +837,7 @@ impl Backend for S3Backend {
             if is_copy_result(&text) {
                 return Ok(true);
             }
-            crate::text::escape(&redact_error_body(&text), ERROR_TEXT_LIMIT)
+            crate::text::escape(&redact_error_body(&text), ERROR_TEXT_LIMIT).into_owned()
         } else {
             error_body(response).await
         };

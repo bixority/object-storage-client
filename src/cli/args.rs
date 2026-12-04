@@ -46,7 +46,9 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub(super) enum Commands {
     #[command(flatten)]
-    Object(ObjectCommand),
+    Data(DataCommand),
+    #[command(flatten)]
+    Store(StoreCommand),
     /// Generate a pre-signed URL (S3, GCS and Azure only).
     Sign(SignArgs),
     /// Create, rotate and inspect keyrings (standard input to standard output).
@@ -83,9 +85,11 @@ pub(super) struct SignArgs {
     pub(super) content_type: Option<String>,
 }
 
-/// Subcommands that work on objects and run against either client.
+/// Subcommands that pass object bytes through the codec, so that they run
+/// against the encrypting client when a key source is configured and
+/// `--require-encryption` applies to them.
 #[derive(Subcommand)]
-pub(super) enum ObjectCommand {
+pub(super) enum DataCommand {
     /// Copy an object, within a store or between stores.
     Cp {
         /// Source URL or local path.
@@ -130,6 +134,14 @@ pub(super) enum ObjectCommand {
         /// Local file to write instead of standard output.
         dst: Option<PathBuf>,
     },
+}
+
+/// Subcommands that never touch object bytes. They never read the keyring: no
+/// key source command runs, no key is loaded, and `--require-encryption` does
+/// not apply. A new command goes into this enum or [`DataCommand`], which is
+/// how it is classified.
+#[derive(Subcommand)]
+pub(super) enum StoreCommand {
     /// List the objects under a URL, one name per line.
     ///
     /// Names are the literal names in the store. A name with `%` in it is not
@@ -154,25 +166,4 @@ pub(super) enum ObjectCommand {
     Mb { url: String },
     /// Check whether a bucket / container exists, printing `true` or `false`.
     BucketExists { url: String },
-}
-
-impl ObjectCommand {
-    /// Whether the command passes object bytes through the codec. The others
-    /// never read the keyring: no key source command runs, no key is loaded,
-    /// and `--require-encryption` does not apply. No wildcard, so a new
-    /// command must be classified.
-    pub(super) const fn needs_keys(&self) -> bool {
-        match self {
-            Self::Cp { .. }
-            | Self::Mv { .. }
-            | Self::Put { .. }
-            | Self::Get { .. }
-            | Self::GetStream { .. } => true,
-            Self::Ls { .. }
-            | Self::Rm { .. }
-            | Self::Exists { .. }
-            | Self::Mb { .. }
-            | Self::BucketExists { .. } => false,
-        }
-    }
 }

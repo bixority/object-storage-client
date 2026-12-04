@@ -326,7 +326,8 @@ impl AzureBackend {
         let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok());
         if !status.is_success() {
             let code =
-                crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64);
+                crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64)
+                    .into_owned();
             return Err(create_failed("Azure Get Blob Properties", status, &code));
         }
         let copy = header("x-ms-copy-status").unwrap_or_default();
@@ -521,7 +522,8 @@ impl Backend for AzureBackend {
         if status.is_success() {
             return Ok(true);
         }
-        let code = crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64);
+        let code = crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64)
+            .into_owned();
         if status.as_u16() == 412 && code == "SourceConditionNotMet" {
             return Err(Error::SourceChanged { url: String::new() });
         }
@@ -559,7 +561,8 @@ impl Backend for AzureBackend {
             .send_retrying(|| self.blob_request(Method::DELETE, path, &headers))
             .await?;
         let status = response.status();
-        let code = crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64);
+        let code = crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64)
+            .into_owned();
         let text = if status.is_success() || status.as_u16() == 404 {
             String::new()
         } else {

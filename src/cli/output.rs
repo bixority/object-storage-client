@@ -56,7 +56,7 @@ pub(super) async fn write_stdout<T: AsRef<[u8]> + Send + 'static>(text: T) -> Re
 #[doc(hidden)]
 #[must_use]
 pub fn sanitize(text: &str) -> String {
-    text::escape(text, usize::MAX)
+    text::escape(text, usize::MAX).into_owned()
 }
 
 /// A URL made safe for a status line: redacted, then escaped.
@@ -66,5 +66,5 @@ pub(super) fn show_url(text: &str) -> String {
 
 /// A local path made safe for a status line.
 pub(super) fn show_path(path: &Path) -> String {
-    sanitize(&path.display().to_string())
+    text::escape_display(&path.display(), usize::MAX)
 }

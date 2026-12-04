@@ -1,5 +1,61 @@
-//! File-mode rules shared by the `file://` writer and the CLI download.
+//! File-mode rules, the staging-file guard and the directory sync shared by
+//! the `file://` writer and the CLI download. The commit sequences of the two
+//! stay separate: their steps, order and messages differ on purpose.
 #![cfg_attr(not(unix), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+/// Removes a file when dropped, unless disarmed: covers an error and a
+/// cancelled write alike.
+pub struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    pub const fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    /// Keeps the file: nothing is removed when this is dropped.
+    pub fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            // Inline, so the file is gone when the write returns or is
+            // dropped, also during shutdown.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Makes a rename into `path` durable by syncing its directory (Unix only).
+/// It takes the path by value and cuts it down to the directory in place, so
+/// it allocates nothing. On failure the directory comes back with the error,
+/// for the message (empty if the blocking task itself failed).
+pub async fn sync_parent(mut path: PathBuf) -> Result<(), (std::io::Error, PathBuf)> {
+    #[cfg(unix)]
+    {
+        if !path.pop() || path.as_os_str().is_empty() {
+            path = PathBuf::from(".");
+        }
+        tokio::task::spawn_blocking(move || {
+            std::fs::File::open(&path)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|e| (e, path))
+        })
+        .await
+        .map_err(|e| (std::io::Error::other(e), PathBuf::new()))??;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
 
 /// The process umask, or `None` when it cannot be read. It is read from
 /// `/proc/self/status`, which avoids the racy set-and-restore of `umask(2)`,
@@ -187,6 +243,26 @@ pub fn modes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_guard_removes_its_file_unless_disarmed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (gone, kept) = (dir.path().join("gone"), dir.path().join("kept"));
+        std::fs::write(&gone, b"x").expect("write");
+        std::fs::write(&kept, b"x").expect("write");
+        drop(RemoveOnDrop::new(gone.clone()));
+        let mut guard = RemoveOnDrop::new(kept.clone());
+        assert_eq!(guard.path(), kept);
+        guard.disarm();
+        drop(guard);
+        assert!(!gone.exists() && kept.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bare_name_syncs_the_current_directory() {
+        sync_parent(PathBuf::from("a")).await.expect("sync");
+    }
 
     #[test]
     fn new_file_gets_default_less_umask_after_private_staging() {

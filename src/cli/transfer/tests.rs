@@ -4,14 +4,14 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 #[cfg(unix)]
-#[tokio::test]
-async fn temp_file_for_an_existing_0600_file_is_never_more_permissive() {
+#[test]
+fn temp_file_for_an_existing_0600_file_is_never_more_permissive() {
     use std::os::unix::fs::PermissionsExt;
     let w = tempdir().expect("work");
     let tmp = w.path().join("dst.bin.osc-tmp-test");
 
-    let (file, _guard) = create_temp_file(&tmp, Some(0o600)).await.expect("create");
-    let mode = file.metadata().await.expect("meta").permissions().mode();
+    let (file, _guard) = create_temp_file(&tmp, Some(0o600)).expect("create");
+    let mode = file.metadata().expect("meta").permissions().mode();
     assert_eq!(mode & 0o777, 0o600, "mode right after creation");
     assert_eq!(
         std::fs::metadata(&tmp).expect("meta").len(),
@@ -20,25 +20,23 @@ async fn temp_file_for_an_existing_0600_file_is_never_more_permissive() {
     );
 
     // Exclusive: an existing temp path is refused.
-    assert!(
-        create_temp_file(&tmp, Some(0o600)).await.is_err(),
-        "create_new"
-    );
+    assert!(create_temp_file(&tmp, Some(0o600)).is_err(), "create_new");
 }
 
 #[tokio::test]
-async fn a_dropped_temp_file_creation_leaves_no_file() {
+async fn a_dropped_target_creation_leaves_no_file() {
     let w = tempfile::tempdir().expect("work");
-    let tmp = w.path().join("dst.bin.osc-tmp-test");
+    let dst = w.path().join("dst.bin");
     {
-        let mut create = std::pin::pin!(create_temp_file(&tmp, None));
+        let mut open = std::pin::pin!(open_target(&dst));
         // Start the open, then drop the future before it is awaited.
-        let _ = futures::poll!(create.as_mut());
+        let _ = futures::poll!(open.as_mut());
     }
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(!tmp.exists(), "a cancelled create leaves nothing behind");
+    let left: Vec<_> = std::fs::read_dir(w.path()).expect("dir").collect();
+    assert!(left.is_empty(), "a cancelled create leaves nothing behind");
 }
 
 #[test]
@@ -75,41 +73,18 @@ async fn large_jobs_share_the_budget() {
     assert_eq!(most.load(Ordering::SeqCst), 2);
 }
 
+/// The temp file of a destination we own is private like any other; the
+/// final mode is the destination's own.
+#[cfg(unix)]
 #[test]
-fn download_modes_adopts_the_mode_only_of_a_file_we_own() {
-    // Owned by us: the mode is kept, special bits dropped.
-    assert_eq!(
-        download_modes(Some((0o100_666, 1000)), 1000, || Some(0o022)),
-        (Some(0o666), Some(0o666))
-    );
-    assert_eq!(
-        download_modes(Some((0o106_777, 1000)), 1000, || Some(0o022)),
-        (Some(0o777), Some(0o777))
-    );
-    assert_eq!(
-        download_modes(Some((0o104_600, 1000)), 1000, || None),
-        (Some(0o600), Some(0o600))
-    );
-    // Owned by someone else: like a new file, private first and the umask
-    // default at the end, whatever the foreign file allowed.
-    assert_eq!(
-        download_modes(Some((0o106_666, 1001)), 1000, || Some(0o027)),
-        (Some(0o600), Some(0o640))
-    );
-    assert_eq!(
-        download_modes(Some((0o101_777, 0)), 1000, || Some(0o022)),
-        (Some(0o600), Some(0o644))
-    );
-    assert_eq!(
-        download_modes(Some((0o100_666, 1001)), 1000, || None),
-        (None, None)
-    );
-    // New file.
-    assert_eq!(
-        download_modes(None, 1000, || Some(0o077)),
-        (Some(0o600), Some(0o600))
-    );
-    assert_eq!(download_modes(None, 1000, || None), (None, None));
+fn staging_adopts_the_mode_of_a_file_we_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = tempdir().expect("work");
+    let dst = w.path().join("dst.bin");
+    std::fs::write(&dst, b"old").expect("write");
+    std::fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)).expect("chmod");
+    let meta = std::fs::metadata(&dst).expect("meta");
+    assert_eq!(staging_modes(Some(&meta), &dst), (Some(0o600), Some(0o640)));
 }
 
 #[test]
@@ -163,12 +138,10 @@ async fn download_temp_file_is_private_without_proc() {
         .expect("lock")
         .push(dst.clone());
     // What `get` decides for a new destination, and what it creates.
-    let (create, last) = download_modes(None, platform::effective_uid(), || {
-        crate::fsmode::umask_near(&dst)
-    });
+    let (create, last) = staging_modes(None, &dst);
     assert_eq!((create, last), (Some(0o600), Some(want)));
     let tmp = w.path().join("dst.bin.osc-tmp-test");
-    let (_file, guard) = create_temp_file(&tmp, create).await.expect("create");
+    let (_file, guard) = create_temp_file(&tmp, create).expect("create");
     assert_eq!(mode_of(&tmp), 0o600);
     drop(guard);
     assert!(!tmp.exists(), "the guard removes the temp file");
@@ -316,9 +289,14 @@ async fn a_file_that_grows_after_open_uploads_in_full() {
     let client = crate::Client::<crate::Plain>::default();
     // The size was taken before the append in a real run; here it is taken
     // after, so the stream is also checked directly with the smaller size.
-    put_file(&client, file, &format!("file://{}", dst.display()), &path)
-        .await
-        .expect("put");
+    put_file(
+        &client,
+        file,
+        &format!("file://{}", dst.display()),
+        show_path(&path),
+    )
+    .await
+    .expect("put");
     assert_eq!(
         std::fs::metadata(&dst).expect("meta").len(),
         4 * FILE_BUF as u64 + 1000

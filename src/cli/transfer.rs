@@ -2,9 +2,10 @@
 
 use super::output::{show_path, show_url};
 use super::tree::{SourceTree, destination_url};
-use super::{CliError, to_url};
+use super::{CliError, dir_root, to_url};
 use crate::client::Error as StorageError;
-use crate::codec::CallerContext;
+use crate::codec::{ByteStream, CallerContext};
+use crate::fsmode::{RemoveOnDrop, sync_parent};
 use crate::upload::UploadOptions;
 use crate::{Client, Codec};
 use bytes::Bytes;
@@ -79,25 +80,23 @@ pub(super) async fn put<C: Codec>(
             });
         }
 
-        let mut dst_root = to_url(dst)?;
-        if !dst_root.ends_with('/') {
-            dst_root.push('/');
-        }
+        let dst_root = dir_root(dst)?;
         refuse_destination_inside(src, &dst_root)?;
 
         outln!(
             "Recursive upload {} -> {}",
             show_path(src),
-            show_url(&dst_root)
+            show_url(dst_root.as_str())
         )
         .await?;
         upload_dir_recursive(client, src, &dst_root).await?;
     } else {
         let dst_url = to_url(dst)?;
 
-        outln!("Upload {} -> {}", show_path(src), show_url(&dst_url)).await?;
+        let shown = show_path(src);
+        outln!("Upload {shown} -> {}", show_url(&dst_url)).await?;
         let file = tokio::fs::File::open(src).await.map_err(read_err(src))?;
-        put_file(client, file, &dst_url, src).await?;
+        put_file(client, file, &dst_url, shown).await?;
     }
 
     Ok(())
@@ -113,52 +112,42 @@ async fn file_chunks(
     expected: Option<u64>,
     label: String,
 ) -> BoxStream<'static, crate::Result<Bytes>> {
-    struct State {
-        chunks: Option<ReaderStream<tokio::fs::File>>,
-        count: u64,
-        expected: Option<u64>,
-        probe: Option<tokio::fs::File>,
-        label: String,
-    }
     // A second handle to the same file, to see its size at the end.
     let probe = match expected {
         Some(_) => file.try_clone().await.ok(),
         None => None,
     };
-    let state = State {
-        chunks: Some(ReaderStream::with_capacity(file, FILE_BUF)),
-        count: 0,
-        expected,
-        probe,
-        label,
-    };
-    futures::stream::unfold(state, |mut state| async move {
-        let mut chunks = state.chunks.take()?;
-        match chunks.next().await {
-            Some(Ok(chunk)) => {
-                state.count += chunk.len() as u64;
-                state.chunks = Some(chunks);
-                Some((Ok(chunk), state))
+    let chunks = ReaderStream::with_capacity(file, FILE_BUF);
+    // The stream ends after an error, as it does at the end of the file.
+    futures::stream::try_unfold(
+        (chunks, 0u64, probe, label),
+        move |(mut chunks, count, probe, label)| async move {
+            if let Some(chunk) = chunks
+                .next()
+                .await
+                .transpose()
+                .map_err(StorageError::from)?
+            {
+                let count = count + chunk.len() as u64;
+                return Ok(Some((chunk, (chunks, count, probe, label))));
             }
-            Some(Err(e)) => Some((Err(StorageError::from(e)), state)),
-            None => {
-                let short = match (state.expected, &state.probe) {
-                    (Some(size), probe) if state.count < size => match probe {
-                        Some(probe) => probe.metadata().await.map_or(true, |m| m.len() < size),
-                        None => true,
-                    },
-                    _ => false,
-                };
-                short.then(|| {
-                    let e = std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        format!("{} shrank during the upload", state.label),
-                    );
-                    (Err(StorageError::from(e)), state)
-                })
+            let short = match (expected, &probe) {
+                (Some(size), probe) if count < size => match probe {
+                    Some(probe) => probe.metadata().await.map_or(true, |m| m.len() < size),
+                    None => true,
+                },
+                _ => false,
+            };
+            if short {
+                let e = std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("{label} shrank during the upload"),
+                );
+                return Err(StorageError::from(e));
             }
-        }
-    })
+            Ok(None)
+        },
+    )
     .boxed()
 }
 
@@ -187,11 +176,8 @@ fn canonicalize_lenient(path: &Path) -> std::io::Result<PathBuf> {
 /// Refuses a `file://` destination that is the source directory or inside it:
 /// the walk would pick up the copies and staging files the upload writes.
 /// Another mount of the same directory is not seen.
-fn refuse_destination_inside(src: &Path, dst_root: &str) -> Result<(), CliError> {
-    let Some(dst) = url::Url::parse(dst_root)
-        .ok()
-        .and_then(|u| u.to_file_path().ok())
-    else {
+fn refuse_destination_inside(src: &Path, dst_root: &url::Url) -> Result<(), CliError> {
+    let Ok(dst) = dst_root.to_file_path() else {
         return Ok(());
     };
     let src = fs::canonicalize(src).map_err(read_err(src))?;
@@ -206,12 +192,12 @@ fn refuse_destination_inside(src: &Path, dst_root: &str) -> Result<(), CliError>
 }
 
 /// Streams one local file to `dst_url`, so memory use does not grow with the
-/// file size.
+/// file size. `label` is the path as shown in messages.
 async fn put_file<C: Codec>(
     client: &Client<C>,
     file: tokio::fs::File,
     dst_url: &str,
-    path: &Path,
+    label: String,
 ) -> Result<(), CliError> {
     let meta = file.metadata().await.ok();
     // A `file://` destination keeps the source's permission bits, as a copy does.
@@ -222,24 +208,25 @@ async fn put_file<C: Codec>(
     };
     #[cfg(not(unix))]
     let source_mode = None;
-    let size = meta.as_ref().map(std::fs::Metadata::len);
-    let expected = meta
+    let size = meta
         .as_ref()
         .filter(|m| m.is_file())
         .map(std::fs::Metadata::len);
-    put_opened(client, file, dst_url, path, (size, expected, source_mode)).await
+    put_opened(client, file, dst_url, label, size, source_mode).await
 }
 
-/// [`put_file`] for a file whose size, expected length (a regular file) and
-/// mode are known already.
+/// [`put_file`] for a file whose mode and size are known already. `size` is
+/// that of a regular file, and `None` for anything else: it is the length the
+/// file is expected to have, and the size hint of the upload.
 async fn put_opened<C: Codec>(
     client: &Client<C>,
     file: tokio::fs::File,
     dst_url: &str,
-    path: &Path,
-    (size, expected, source_mode): (Option<u64>, Option<u64>, Option<u32>),
+    label: String,
+    size: Option<u64>,
+    source_mode: Option<u32>,
 ) -> Result<(), CliError> {
-    let chunks = file_chunks(file, expected, show_path(path)).await;
+    let chunks = file_chunks(file, size, label).await;
     // A new `file://` destination takes the source's permission bits (less the
     // umask), as a copy does, so uploading a private file does not create a
     // world-readable one.
@@ -254,70 +241,28 @@ async fn put_opened<C: Codec>(
     Ok(())
 }
 
-/// Removes a file when dropped, unless [`Self::keep`] was called. Covers
-/// errors and a cancelled download alike.
-pub(super) struct TempFile(Option<PathBuf>);
-
-impl TempFile {
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
-/// What differs by platform: the owner of a file.
-#[cfg(unix)]
-mod platform {
-    use std::fs::Metadata;
-    use std::os::unix::fs::MetadataExt;
-
-    /// Permission bits and owner of the file being replaced.
-    #[expect(clippy::unnecessary_wraps, reason = "`None` on other platforms")]
-    pub fn mode_and_owner(meta: &Metadata) -> Option<(u32, u32)> {
-        Some((meta.mode(), meta.uid()))
-    }
-
-    pub fn effective_uid() -> u32 {
-        rustix::process::geteuid().as_raw()
-    }
-}
-
-#[cfg(not(unix))]
-mod platform {
-    use std::fs::Metadata;
-
-    pub const fn mode_and_owner(_: &Metadata) -> Option<(u32, u32)> {
-        None
-    }
-
-    pub const fn effective_uid() -> u32 {
-        0
-    }
-}
-
 /// Decides the modes of the download temp file: the mode it is created with
 /// and the mode it gets just before it replaces the destination.
 ///
-/// The mode of a file we own is kept for both; anything else is a new file
-/// ([`crate::fsmode::modes`] with no source): created private (0600), then
-/// `0o666 & !umask`.
-#[must_use]
-pub(super) fn download_modes(
-    existing: Option<(u32, u32)>,
-    euid: u32,
-    umask: impl FnOnce() -> Option<u32>,
-) -> (Option<u32>, Option<u32>) {
-    crate::fsmode::owned_mode(existing, euid).map_or_else(
-        || crate::fsmode::modes(None, euid, None, false, umask),
-        |mode| (Some(mode), Some(mode)),
+/// `existing` is the file being replaced. The mode of a file we own is kept
+/// for the final file; anything else is a new file: `0o666 & !umask`. The temp
+/// file is always created private (0600) when the umask is known, so a
+/// partial plaintext is never readable by others ([`crate::fsmode::modes`]).
+#[cfg(unix)]
+fn staging_modes(existing: Option<&fs::Metadata>, dst: &Path) -> (Option<u32>, Option<u32>) {
+    use std::os::unix::fs::MetadataExt;
+    crate::fsmode::modes(
+        existing.map(|m| (m.mode(), m.uid())),
+        rustix::process::geteuid().as_raw(),
+        None,
+        false,
+        || crate::fsmode::umask_near(dst),
     )
+}
+
+#[cfg(not(unix))]
+const fn staging_modes(_: Option<&fs::Metadata>, _: &Path) -> (Option<u32>, Option<u32>) {
+    (None, None)
 }
 
 /// Name of the download temp file for `name`: `<name>.osc-tmp-<suffix>`, with
@@ -336,27 +281,76 @@ pub(super) fn temp_file_name(name: &std::ffi::OsStr, suffix: &str) -> std::ffi::
 }
 
 /// Creates the download temp file exclusively. With `mode` (Unix only) it is
-/// created with at most those bits, so it is never more readable than the file
-/// it replaces, not even before the data is written. The file and its cleanup
-/// guard are made in one blocking task, so a dropped future cannot leave the
-/// file behind.
-pub(super) async fn create_temp_file(
-    path: &Path,
-    mode: Option<u32>,
-) -> std::io::Result<(tokio::fs::File, TempFile)> {
-    let path = path.to_path_buf();
+/// created with at most those bits (`0600`), so a partial download is never
+/// readable by others, not even before the data is written. The file and its
+/// cleanup guard are made together, so a dropped future cannot leave the file
+/// behind (see [`open_target`], which runs this on the blocking pool).
+fn create_temp_file(path: &Path, mode: Option<u32>) -> std::io::Result<(fs::File, RemoveOnDrop)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    let file = opts.open(path)?;
+    Ok((file, RemoveOnDrop::new(path.to_path_buf())))
+}
+
+/// Where a download is written.
+struct Target {
+    file: tokio::fs::File,
+    /// The final path: the destination, with a symlink followed.
+    dst: PathBuf,
+    /// The temp file and the mode it gets before it replaces `dst`. `None`
+    /// when `dst` is written through.
+    staged: Option<(RemoveOnDrop, Option<u32>)>,
+}
+
+/// Opens the target of a download to `dst` in one blocking task: it looks at
+/// `dst`, decides how to write it and creates the file.
+///
+/// Only a regular file (or absent path) can be replaced atomically; it gets a
+/// temp file next to it. A FIFO, device or `/dev/fd/N` is written through. A
+/// symlink is followed, so the temp file and the rename target are the link's
+/// target.
+async fn open_target(dst: &Path) -> std::io::Result<Target> {
+    let dst = dst.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(mode & 0o777);
+        let meta = fs::metadata(&dst).ok();
+        let direct = meta.as_ref().is_some_and(|m| !m.is_file());
+        let dst = if meta.is_some() {
+            fs::canonicalize(&dst)?
+        } else {
+            dst
+        };
+        if direct {
+            let file = fs::File::create(&dst)?;
+            return Ok(Target {
+                file: tokio::fs::File::from_std(file),
+                dst,
+                staged: None,
+            });
         }
-        #[cfg(not(unix))]
-        let _ = mode;
-        let file = opts.open(&path)?;
-        Ok((tokio::fs::File::from_std(file), TempFile(Some(path))))
+        let name = dst
+            .file_name()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
+        let mut suffix = [0u8; 8];
+        aws_lc_rs::rand::fill(&mut suffix)
+            .map_err(|_| std::io::Error::other("random number generator failed"))?;
+        let tmp = dst.with_file_name(temp_file_name(name, &crate::hex::encode(&suffix)));
+
+        // The temp file starts private (0600) and gets its final mode just
+        // before the rename.
+        let (create_mode, final_mode) = staging_modes(meta.as_ref(), &dst);
+        let (file, guard) = create_temp_file(&tmp, create_mode)?;
+        Ok(Target {
+            file: tokio::fs::File::from_std(file),
+            dst,
+            staged: Some((guard, final_mode)),
+        })
     })
     .await
     .map_err(std::io::Error::other)?
@@ -374,92 +368,44 @@ pub(super) async fn get<C: Codec>(
 
     outln!("Download {} -> {}", show_url(&src_url), show_path(dst)).await?;
 
+    let mut stream = client.get_stream(&src_url).await?;
+    download(&mut stream, dst).await
+}
+
+/// Writes `stream` to `dst` as [`get`] describes. Not generic: only the stream
+/// depends on the codec.
+async fn download(stream: &mut ByteStream, dst: &Path) -> Result<(), CliError> {
+    // Names the destination as the user gave it, also when it is a symlink.
     let write_err = |source| CliError::WriteFile {
         path: dst.display().to_string(),
         source,
     };
 
-    let mut stream = client.get_stream(&src_url).await?;
-
-    // Only a regular file (or absent path) can be replaced atomically. A FIFO,
-    // device or `/dev/fd/N` is written through.
-    let meta = tokio::fs::metadata(dst).await.ok();
-    let direct = meta.as_ref().is_some_and(|m| !m.is_file());
-    // A symlink is followed, so the temp file and the rename target are the
-    // link's target.
-    let dst = if meta.is_some() {
-        tokio::fs::canonicalize(dst).await.map_err(write_err)?
-    } else {
-        dst.to_path_buf()
+    let target = open_target(dst).await.map_err(write_err)?;
+    let mut out = BufWriter::with_capacity(FILE_BUF, target.file);
+    write_stream(stream, &mut out, write_err).await?;
+    let Some((mut guard, mode)) = target.staged else {
+        return Ok(());
     };
-    let dst = dst.as_path();
-
-    let mut final_mode: Option<u32> = None;
-    let (file, guard) = if direct {
-        let file = tokio::fs::File::create(dst).await.map_err(write_err)?;
-        (file, TempFile(None))
-    } else {
-        let name = dst.file_name().ok_or_else(|| {
-            write_err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "no file name",
-            ))
-        })?;
-        let mut suffix = [0u8; 8];
-        aws_lc_rs::rand::fill(&mut suffix)
-            .map_err(|_| write_err(std::io::Error::other("random number generator failed")))?;
-        let tmp = dst.with_file_name(temp_file_name(name, &crate::hex::encode(&suffix)));
-
-        // The mode of a file we own is kept; anything else starts private
-        // (0600) and gets the default mode just before the rename, so a
-        // partial plaintext is never readable by others.
-        let (create_mode, mode) = download_modes(
-            meta.as_ref().and_then(platform::mode_and_owner),
-            platform::effective_uid(),
-            || crate::fsmode::umask_near(dst),
-        );
-        final_mode = mode;
-        create_temp_file(&tmp, create_mode)
-            .await
-            .map_err(write_err)?
-    };
-
-    let mut out = BufWriter::with_capacity(FILE_BUF, file);
-    write_stream(&mut stream, &mut out, write_err).await?;
-    if let Some(tmp) = &guard.0 {
-        out.get_ref().sync_all().await.map_err(write_err)?;
+    async {
+        // The mode before the sync, so that the sync covers it too.
         #[cfg(unix)]
-        if let Some(mode) = final_mode {
+        if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
             out.get_ref()
                 .set_permissions(fs::Permissions::from_mode(mode))
-                .await
-                .map_err(write_err)?;
+                .await?;
         }
         #[cfg(not(unix))]
-        let _ = final_mode;
+        let _ = mode;
+        out.get_ref().sync_all().await?;
         drop(out);
-        tokio::fs::rename(tmp, dst).await.map_err(write_err)?;
-        sync_parent(dst).await.map_err(write_err)?;
+        tokio::fs::rename(guard.path(), &target.dst).await?;
+        sync_parent(target.dst).await.map_err(|(e, _)| e)
     }
-    guard.keep();
-    Ok(())
-}
-
-/// Makes a rename into `path` durable by syncing its directory (Unix only).
-async fn sync_parent(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let dir = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        tokio::task::spawn_blocking(move || fs::File::open(dir)?.sync_all())
-            .await
-            .map_err(std::io::Error::other)??;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+    .await
+    .map_err(write_err)?;
+    guard.disarm();
     Ok(())
 }
 
@@ -500,7 +446,7 @@ async fn write_stream<W: AsyncWrite + Unpin>(
 async fn upload_dir_recursive<C: Codec>(
     client: &Client<C>,
     src_dir: &Path,
-    dst_root_url: &str,
+    dst_root: &url::Url,
 ) -> Result<(), CliError> {
     let root = src_dir.to_path_buf();
     let tree = tokio::task::spawn_blocking(move || SourceTree::open_root(&root))
@@ -539,10 +485,10 @@ async fn upload_dir_recursive<C: Codec>(
             let budget = &budget;
             async move {
                 let file = file?;
-                let dst_url = destination_url(dst_root_url, &file.rel)?;
-                let path = tree.display_path(&file);
+                let dst_url = destination_url(dst_root, &file.rel)?;
+                let shown = show_path(&tree.display_path(&file));
 
-                outln!("Upload {} -> {}", show_path(&path), show_url(&dst_url)).await?;
+                outln!("Upload {shown} -> {}", show_url(&dst_url)).await?;
                 // Each open walks the directory chain from the root: on a slow
                 // file system that must not stall the uploads in flight.
                 let opener = Arc::clone(tree);
@@ -556,13 +502,7 @@ async fn upload_dir_recursive<C: Codec>(
                 run_weighted(
                     budget,
                     weight(size, FILES_IN_FLIGHT),
-                    put_opened(
-                        client,
-                        source,
-                        &dst_url,
-                        &path,
-                        (Some(size), Some(size), mode),
-                    ),
+                    put_opened(client, source, &dst_url, shown, Some(size), mode),
                 )
                 .await
             }

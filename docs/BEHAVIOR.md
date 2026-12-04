@@ -420,9 +420,11 @@ below describe Unix.
   parent directories. It syncs the file and then its directory before it exits
   0 (the directory sync is Unix only).
 - `osc get` keeps the mode of an existing destination only if you own it, and
-  never copies setuid, setgid or sticky bits. A new download, or a destination
-  owned by someone else, is written to a private (`0600`) temp file and gets the
-  default mode (`0666` minus the umask) just before the rename.
+  never copies setuid, setgid or sticky bits. The download is written to a
+  private (`0600`) temp file (always for a file you own; for a new download
+  only when the umask can be learned), which gets that mode (or, for a new download
+  or a destination owned by someone else, the default mode: `0666` minus the
+  umask) just before the rename, before the final sync.
 - `osc get-stream URL` writes only the object bytes to standard output, each
   chunk as it arrives; progress goes to standard error. The output is complete
   only if `osc` exits 0. A failed read, or a truncated or tampered encrypted

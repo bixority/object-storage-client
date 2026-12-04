@@ -656,6 +656,7 @@ pub async fn error_body(response: reqwest::Response) -> String {
         &redact_error_body(&String::from_utf8_lossy(&body)),
         ERROR_TEXT_LIMIT,
     )
+    .into_owned()
 }
 
 /// The first `limit` bytes of `response`'s body. A body that fails midway ends

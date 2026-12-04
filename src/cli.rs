@@ -7,12 +7,14 @@
 //! reach it.
 
 use crate::client::Error as StorageError;
-use crate::encryption::EncryptionConfig;
 use crate::encryption::keys::KeyError;
+use crate::text::Escaped;
 use crate::{Client, Codec, ObjectStorageClient, SignOptions};
-use args::{Commands, ObjectCommand};
-use futures::StreamExt;
+use args::{Commands, DataCommand, StoreCommand};
+use futures::stream::TryReadyChunksError;
+use futures::{StreamExt, TryStreamExt};
 use output::{show_url, write_stdout};
+use std::fmt::Write as _;
 use std::time::Duration;
 use thiserror::Error;
 use transfer::{get, get_stream, put};
@@ -33,7 +35,7 @@ pub use args::Cli;
 #[doc(hidden)]
 pub use harden::harden_process;
 #[cfg(feature = "gui")]
-pub(crate) use keyring::{KeySources, open as open_keyring, source as key_source};
+pub(crate) use keyring::{KeySources, Source, config as key_config, source as key_source};
 
 /// The multi-thread runtime of `osc` and `osc-gui`. Re-exported for the
 /// binaries.
@@ -295,20 +297,13 @@ impl Cli {
         };
 
         match command {
-            Commands::Object(cmd) => {
-                if cmd.needs_keys() {
-                    // Nothing is read when no source is configured.
-                    match source {
-                        Some(source) => {
-                            let cfg = EncryptionConfig::new(keyring::open(source).await?);
-                            return dispatch(&client.with_encryption(cfg), cmd).await;
-                        }
-                        None if require_encryption => return Err(CliError::EncryptionRequired),
-                        None => {}
-                    }
-                }
-                dispatch(&client, cmd).await
-            }
+            // Nothing is read when no source is configured.
+            Commands::Data(cmd) => match keyring::config(source, require_encryption).await? {
+                Some(cfg) => data(&client.with_encryption(cfg), cmd).await,
+                None => data(&client, cmd).await,
+            },
+
+            Commands::Store(cmd) => store(&client, cmd).await,
 
             Commands::Sign(args) => {
                 if source.is_some() {
@@ -342,70 +337,80 @@ impl Cli {
     }
 }
 
-async fn dispatch<C: Codec>(client: &Client<C>, cmd: ObjectCommand) -> Result<(), CliError> {
+async fn data<C: Codec>(client: &Client<C>, cmd: DataCommand) -> Result<(), CliError> {
     match cmd {
-        ObjectCommand::Cp { src, dst } => {
+        DataCommand::Cp { src, dst } => {
             let (src, dst) = (to_url(&src)?, to_url(&dst)?);
             outln!("Copy {} -> {}", show_url(&src), show_url(&dst)).await?;
             client.copy(&src, &dst).await?;
         }
-        ObjectCommand::Mv { src, dst } => {
+        DataCommand::Mv { src, dst } => {
             let (src, dst) = (to_url(&src)?, to_url(&dst)?);
             outln!("Move {} -> {}", show_url(&src), show_url(&dst)).await?;
             client.move_object(&src, &dst).await?;
         }
-        ObjectCommand::Put {
+        DataCommand::Put {
             src,
             dst,
             recursive,
         } => put(client, &src, &dst, recursive).await?,
-        ObjectCommand::Get { src, dst } => get(client, &src, &dst).await?,
-        ObjectCommand::GetStream { src, dst } => get_stream(client, &src, dst.as_deref()).await?,
-        ObjectCommand::Ls { url, url_output } => {
-            // Names print as they arrive, a page or so at a time: one write
-            // per batch of names that are ready, not one per name. An error
-            // mid-listing fails the command after what was listed.
-            let root = url_output.then(|| dir_root(&url)).transpose()?;
-            let mut batches = client.list_stream(&to_url(&url)?)?.ready_chunks(1024);
-            while let Some(batch) = batches.next().await {
-                let mut text = String::new();
-                let mut failed = None;
-                for item in batch {
-                    match item {
-                        Ok(name) => {
-                            match &root {
-                                Some(root) => text.push_str(&sanitize(&name_url(root, &name))),
-                                None => text.push_str(&sanitize(&name)),
-                            }
-                            text.push('\n');
-                        }
-                        Err(e) => {
-                            failed = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if !text.is_empty() {
-                    write_stdout(text).await?;
-                }
-                if let Some(e) = failed {
-                    return Err(e.into());
-                }
-            }
-        }
-        ObjectCommand::Rm { url } => {
+        DataCommand::Get { src, dst } => get(client, &src, &dst).await?,
+        DataCommand::GetStream { src, dst } => get_stream(client, &src, dst.as_deref()).await?,
+    }
+    Ok(())
+}
+
+/// The commands that never see object bytes, so they need no codec.
+async fn store(client: &ObjectStorageClient, cmd: StoreCommand) -> Result<(), CliError> {
+    match cmd {
+        StoreCommand::Ls { url, url_output } => ls(client, &url, url_output).await?,
+        StoreCommand::Rm { url } => {
             let url = to_url(&url)?;
             outln!("Delete {}", show_url(&url)).await?;
             client.delete(&url).await?;
         }
-        ObjectCommand::Exists { url } => outln!("{}", client.exists(&to_url(&url)?).await?).await?,
-        ObjectCommand::Mb { url } => {
+        StoreCommand::Exists { url } => {
+            outln!("{}", client.exists(&to_url(&url)?).await?).await?;
+        }
+        StoreCommand::Mb { url } => {
             let url = to_url(&url)?;
             outln!("Create bucket {}", show_url(&url)).await?;
             client.create_bucket(&url).await?;
         }
-        ObjectCommand::BucketExists { url } => {
+        StoreCommand::BucketExists { url } => {
             outln!("{}", client.bucket_exists(&to_url(&url)?).await?).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Prints the names under `url`, or their URLs.
+///
+/// Names print as they arrive, a page or so at a time: one write per batch of
+/// names that are ready, not one per name. An error mid-listing fails the
+/// command after what was listed.
+async fn ls(client: &ObjectStorageClient, url: &str, url_output: bool) -> Result<(), CliError> {
+    let root = url_output.then(|| dir_root(url)).transpose()?;
+    let mut batches = client.list_stream(&to_url(url)?)?.try_ready_chunks(1024);
+    // Escaped straight into one buffer, which the write hands back to reuse.
+    let mut text = String::new();
+    while let Some(batch) = batches.next().await {
+        let (names, failed) = match batch {
+            Ok(names) => (names, None),
+            Err(TryReadyChunksError(names, e)) => (names, Some(e)),
+        };
+        text.clear();
+        for name in &names {
+            let _ = match &root {
+                Some(root) => writeln!(text, "{}", Escaped(&name_url(root, name))),
+                None => writeln!(text, "{}", Escaped(name)),
+            };
+        }
+        if !text.is_empty() {
+            text = write_stdout(text).await?;
+        }
+        if let Some(e) = failed {
+            return Err(e.into());
         }
     }
     Ok(())

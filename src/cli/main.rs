@@ -1,5 +1,5 @@
 use clap::Parser;
-use object_storage_client::cli::{Cli, build_runtime, drain_pending_aborts, sanitize};
+use object_storage_client::cli::{Cli, CliError, build_runtime, drain_pending_aborts, sanitize};
 use std::env;
 use std::error::Error;
 use std::iter;
@@ -85,6 +85,33 @@ enum Exit {
     Interrupted(ExitCode),
 }
 
+/// Waits for the cancelled uploads' clean-up, for [`DRAIN_TIMEOUT`] at most.
+/// A signal ends the wait at once and prints `on_signal`.
+async fn drain_aborts(on_signal: &str) {
+    tokio::select! {
+        () = drain_pending_aborts(DRAIN_TIMEOUT) => {}
+        _ = shutdown_signal() => errln!("{on_signal}"),
+    }
+}
+
+/// Prints `err` and its causes to standard error.
+fn report(err: &CliError) {
+    // Messages can carry names taken from files and stores.
+    let mut previous = err.to_string();
+    errln!("Error: {}", sanitize(&previous));
+
+    // Print the source chain so wrapped I/O / storage causes are visible.
+    // Library errors embed their source in their own text; a cause that
+    // text already contains adds nothing and is skipped.
+    for cause in iter::successors(err.source(), |&e| e.source()) {
+        let text = cause.to_string();
+        if !previous.contains(&text) {
+            errln!("  caused by: {}", sanitize(&text));
+        }
+        previous = text;
+    }
+}
+
 async fn run() -> Exit {
     // Whichever branch loses is dropped before `select!` returns, so the
     // drop guards of a cancelled command (temp files, in-flight uploads) run
@@ -101,10 +128,7 @@ async fn run() -> Exit {
             errln!("Interrupted by {name}");
             // An aborted upload cleans up in a background task; give it time to
             // finish. A second signal skips the wait.
-            tokio::select! {
-                () = drain_pending_aborts(DRAIN_TIMEOUT) => {}
-                _ = shutdown_signal() => errln!("Interrupted again; exiting at once"),
-            }
+            drain_aborts("Interrupted again; exiting at once").await;
             return Exit::Interrupted(ExitCode::from(code));
         }
     };
@@ -116,27 +140,11 @@ async fn run() -> Exit {
     // A failed command may have dropped uploads that clean up in a background
     // task (a multipart abort, a `file://` staging file); wait for them so the
     // process does not exit first. Ctrl-C skips the wait.
-    tokio::select! {
-        () = drain_pending_aborts(DRAIN_TIMEOUT) => {}
-        _ = shutdown_signal() => errln!("Interrupted; exiting at once"),
-    }
+    drain_aborts("Interrupted; exiting at once").await;
 
     // A closed output pipe is the reader's choice, not a failure to explain.
     if !err.is_broken_pipe() {
-        // Messages can carry names taken from files and stores.
-        let mut previous = err.to_string();
-        errln!("Error: {}", sanitize(&previous));
-
-        // Print the source chain so wrapped I/O / storage causes are visible.
-        // Library errors embed their source in their own text; a cause that
-        // text already contains adds nothing and is skipped.
-        for cause in iter::successors(err.source(), |&e| e.source()) {
-            let text = cause.to_string();
-            if !previous.contains(&text) {
-                errln!("  caused by: {}", sanitize(&text));
-            }
-            previous = text;
-        }
+        report(&err);
     }
 
     Exit::Done(ExitCode::from(err.exit_code()))

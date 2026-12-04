@@ -13,7 +13,6 @@ use crate::text::is_unsafe_char;
 use crate::{Client, Codec, ObjectStorageClient, ReencryptOptions, Reencrypted};
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
-use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
 use tokio::sync::Semaphore;
@@ -162,12 +161,10 @@ type Listed = (String, u64);
 fn object_urls<C: Codec>(
     client: &Client<C>,
     prefix: &str,
-) -> Result<BoxStream<'static, Result<Listed, StorageError>>, StorageError> {
+) -> Result<impl Stream<Item = Result<Listed, StorageError>> + Unpin + use<C>, StorageError> {
     let root = super::dir_root(prefix)?;
     let names = client.list_meta_stream(root.as_str())?;
-    Ok(names
-        .map_ok(move |(name, size)| (super::name_url(&root, &name), size))
-        .boxed())
+    Ok(names.map_ok(move |(name, size)| (super::name_url(&root, &name), size)))
 }
 
 /// What a header read made of an object.
@@ -178,6 +175,38 @@ enum Scanned {
     Unreadable(String),
 }
 
+impl Scanned {
+    /// The key IDs of the header, the status the output names and the reason
+    /// the header could not be read.
+    fn parts(&self) -> (&[String], &'static str, Option<&str>) {
+        match self {
+            Self::Encrypted(ids) => (ids, "encrypted", None),
+            Self::NotEncrypted => (&[], "not-encrypted", None),
+            Self::Unreadable(error) => (&[], "unreadable", Some(error)),
+        }
+    }
+}
+
+/// The line `scan` prints for one object, if any. An unreadable object is
+/// reported on standard error here.
+fn scan_line(url: &str, scanned: &Scanned, json: bool, key: Option<&str>) -> Option<String> {
+    let (ids, status, error) = scanned.parts();
+    if json {
+        let ids: Vec<String> = ids.iter().map(|id| json_str(id)).collect();
+        let error = error.map_or_else(String::new, |e| format!(",\"error\":{}", json_str(e)));
+        return Some(format!(
+            "{{\"url\":{},\"key_ids\":[{}],\"status\":\"{status}\"{error}}}",
+            json_str(&redact_url(url)),
+            ids.join(",")
+        ));
+    }
+    if let Some(error) = error {
+        errln!("unreadable: {}: {}", show_url(url), sanitize(error));
+    }
+    key.is_some_and(|k| ids.iter().any(|id| id == k))
+        .then(|| show_url(url))
+}
+
 /// Counts of a scan, keyed by the labels the summary shows.
 #[derive(Default)]
 struct ScanCounts {
@@ -185,6 +214,25 @@ struct ScanCounts {
     no_key: usize,
     not_encrypted: usize,
     unreadable: usize,
+}
+
+impl ScanCounts {
+    /// Counts one object. The key IDs move into the map, so a new one costs
+    /// no clone.
+    fn add(&mut self, scanned: Scanned) {
+        match scanned {
+            Scanned::Encrypted(ids) => {
+                if ids.is_empty() {
+                    self.no_key += 1;
+                }
+                for id in ids {
+                    *self.keys.entry(id).or_default() += 1;
+                }
+            }
+            Scanned::NotEncrypted => self.not_encrypted += 1,
+            Scanned::Unreadable(_) => self.unreadable += 1,
+        }
+    }
 }
 
 /// What a walk saw go wrong in the listing: how many errors, and the first.
@@ -201,21 +249,25 @@ impl Listing {
     }
 }
 
-/// Hands every item of `results` to `on_item`. A listing error is counted and
-/// the first kept, but the walk goes on, so the items already in flight
-/// finish and are reported.
+/// Hands every item of `results` to `on_item`, and prints the line it returns,
+/// if any. A listing error is counted and the first kept, but the walk goes
+/// on, so the items already in flight finish and are reported.
 ///
 /// # Errors
 ///
-/// What `on_item` returns, which stops the walk.
-pub(super) async fn drain<T, Fut: Future<Output = Result<(), CliError>>>(
+/// A failure to print, which stops the walk.
+pub(super) async fn drain<T>(
     mut results: impl Stream<Item = Result<T, StorageError>> + Unpin,
-    mut on_item: impl FnMut(T) -> Fut,
+    mut on_item: impl FnMut(T) -> Option<String>,
 ) -> Result<Listing, CliError> {
     let mut listing = Listing::default();
     while let Some(result) = results.next().await {
         match result {
-            Ok(item) => on_item(item).await?,
+            Ok(item) => {
+                if let Some(line) = on_item(item) {
+                    out(line).await?;
+                }
+            }
             Err(e) => {
                 listing.errors += 1;
                 listing.first.get_or_insert(e);
@@ -274,48 +326,9 @@ pub(super) async fn scan(
 
     let mut counts = ScanCounts::default();
     let listing = drain(results, |(url, scanned)| {
-        let (ids, status, error) = match &scanned {
-            Scanned::Encrypted(ids) => {
-                if ids.is_empty() {
-                    counts.no_key += 1;
-                }
-                for id in ids {
-                    *counts.keys.entry(id.clone()).or_default() += 1;
-                }
-                (ids.as_slice(), "encrypted", None)
-            }
-            Scanned::NotEncrypted => {
-                counts.not_encrypted += 1;
-                (&[][..], "not-encrypted", None)
-            }
-            Scanned::Unreadable(error) => {
-                counts.unreadable += 1;
-                (&[][..], "unreadable", Some(error))
-            }
-        };
-        let line = if json {
-            let ids: Vec<String> = ids.iter().map(|id| json_str(id)).collect();
-            let error = error.map_or_else(String::new, |e| format!(",\"error\":{}", json_str(e)));
-            Some(format!(
-                "{{\"url\":{},\"key_ids\":[{}],\"status\":\"{status}\"{error}}}",
-                json_str(&redact_url(&url)),
-                ids.join(",")
-            ))
-        } else {
-            let line = key
-                .is_some_and(|k| ids.iter().any(|id| id == k))
-                .then(|| show_url(&url));
-            if let Some(error) = error {
-                errln!("unreadable: {}: {}", show_url(&url), sanitize(error));
-            }
-            line
-        };
-        async move {
-            match line {
-                Some(line) => out(line).await,
-                None => Ok(()),
-            }
-        }
+        let line = scan_line(&url, &scanned, json, key);
+        counts.add(scanned);
+        line
     })
     .await?;
 
@@ -450,13 +463,13 @@ pub(super) async fn reencrypt(
     let listing = drain(results, |(url, outcome)| {
         counts.count(&outcome);
         let url = json_str(&redact_url(&url));
-        match outcome {
-            Ok(done) => outln!("{{\"url\":{url},\"outcome\":\"{}\"}}", done.as_str()),
-            Err(e) => outln!(
+        Some(match outcome {
+            Ok(done) => format!("{{\"url\":{url},\"outcome\":\"{}\"}}", done.as_str()),
+            Err(e) => format!(
                 "{{\"url\":{url},\"outcome\":\"error\",\"error\":{}}}",
                 json_str(&e.to_string())
             ),
-        }
+        })
     })
     .await?;
     outln!(

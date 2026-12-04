@@ -5,12 +5,12 @@ use crate::{codec, text as plain};
 
 /// A URL for display: credentials and query redacted, control characters escaped.
 pub fn url(raw: &str) -> String {
-    plain::escape(&codec::redact_url(raw), DISPLAY_MAX)
+    plain::escape(&codec::redact_url(raw), DISPLAY_MAX).into_owned()
 }
 
 /// Arbitrary text for display: control characters escaped, length capped.
 pub fn text(raw: &str) -> String {
-    plain::escape(raw, DISPLAY_MAX)
+    plain::escape(raw, DISPLAY_MAX).into_owned()
 }
 
 /// [`text`] for what `value` formats to, without building that text first.

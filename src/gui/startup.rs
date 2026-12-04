@@ -2,7 +2,7 @@
 
 use super::args::Args;
 use super::model::Encryption;
-use crate::cli::{CliError, KeySources, key_source, open_keyring};
+use crate::cli::{CliError, KeySources, Source, key_config, key_source};
 use crate::encryption::EncryptionConfig;
 
 /// The encryption every connection's client gets, and where its keys came from.
@@ -11,23 +11,18 @@ pub type Keys = Option<(EncryptionConfig, Encryption)>;
 /// Opens the keyring if a key source is configured; with none, `None`
 /// (plaintext) unless `--require-encryption` forbids it.
 pub async fn open_keys(args: &Args) -> Result<Keys, CliError> {
-    let encryption = if args.keyring.is_some() {
-        Encryption::File
-    } else {
-        Encryption::Command
-    };
     let source = key_source(KeySources {
         file: args.keyring.clone(),
         command: args.keyring_command.clone(),
     })?;
-    match source {
-        Some(source) => Ok(Some((
-            EncryptionConfig::new(open_keyring(source).await?),
-            encryption,
-        ))),
-        None if args.require_encryption => Err(CliError::EncryptionRequired),
-        None => Ok(None),
-    }
+    let kind = if matches!(source, Some(Source::File(_))) {
+        Encryption::File
+    } else {
+        Encryption::Command
+    };
+    Ok(key_config(source, args.require_encryption)
+        .await?
+        .map(|config| (config, kind)))
 }
 
 #[cfg(test)]

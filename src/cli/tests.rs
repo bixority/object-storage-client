@@ -143,7 +143,7 @@ async fn drain_reports_items_in_flight_when_the_listing_fails() {
     let mut seen = Vec::new();
     let listing = enc::drain(results, |n| {
         seen.push(n);
-        std::future::ready(Ok(()))
+        None
     })
     .await
     .expect("drain");
@@ -163,7 +163,7 @@ async fn drain_counts_every_listing_error_and_keeps_the_first() {
     let mut seen = Vec::new();
     let listing = enc::drain(results, |n| {
         seen.push(n);
-        std::future::ready(Ok(()))
+        None
     })
     .await
     .expect("drain");
@@ -173,4 +173,13 @@ async fn drain_counts_every_listing_error_and_keeps_the_first() {
         listing.first.expect("first").to_string(),
         "Generic error: first"
     );
+}
+
+#[tokio::test]
+async fn config_is_plain_only_when_encryption_is_not_required() {
+    assert!(matches!(keyring::config(None, false).await, Ok(None)));
+    assert!(matches!(
+        keyring::config(None, true).await,
+        Err(CliError::EncryptionRequired)
+    ));
 }

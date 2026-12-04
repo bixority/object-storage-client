@@ -86,6 +86,12 @@ fn swapped_or_io(path: &Path, e: rustix::io::Errno) -> CliError {
 }
 
 impl SourceTree {
+    /// The path shown for `file` in messages.
+    #[must_use]
+    pub fn display_path(&self, file: &TreeFile) -> PathBuf {
+        self.root_path.join(&file.rel)
+    }
+
     /// Lists the tree below `root` into a vector, calling `hook` with a
     /// subdirectory's path after the listing reported it and before it is
     /// opened (lets tests swap it deterministically).
@@ -160,12 +166,6 @@ impl SourceTree {
         scan_dir(&self.root_path, &self.root, &mut rel, &mut dirs, emit, hook).map(|_| ())
     }
 
-    /// The path shown for `file` in messages.
-    #[must_use]
-    pub fn display_path(&self, file: &TreeFile) -> PathBuf {
-        self.root_path.join(&file.rel)
-    }
-
     /// Opens `file` for reading, refusing anything that is no longer what the
     /// scan saw: a directory on the way replaced (by a symlink or anything
     /// else), the file replaced, or the file no longer a regular file.
@@ -177,25 +177,28 @@ impl SourceTree {
     pub fn open(&self, file: &TreeFile) -> Result<OpenedFile, CliError> {
         use rustix::fs::{Mode, OFlags, openat};
         use std::os::fd::{AsFd, OwnedFd};
-        let path = self.display_path(file);
+        // The path is built only for an error.
+        let shown = || self.display_path(file);
         let changed = |reason| CliError::UnsafePath {
-            path: path.display().to_string(),
+            path: shown().display().to_string(),
             reason,
         };
         let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
 
-        let comps: Vec<_> = file.rel.components().collect();
-        let (name, parents) = comps.split_last().ok_or_else(|| changed("path is empty"))?;
-        if parents.len() != file.dirs.len() {
+        let mut parents = file.rel.components();
+        let name = parents
+            .next_back()
+            .ok_or_else(|| changed("path is empty"))?;
+        if parents.clone().count() != file.dirs.len() {
             return Err(changed("file changed after the directory scan"));
         }
 
         let mut held: Option<OwnedFd> = None;
-        for (comp, id) in parents.iter().zip(&file.dirs) {
+        for (comp, id) in parents.zip(&file.dirs) {
             let cur = held.as_ref().map_or_else(|| self.root.as_fd(), AsFd::as_fd);
             let next = openat(cur, comp.as_os_str(), dir_flags, Mode::empty())
-                .map_err(|e| swapped_or_io(&path, e))?;
-            let st = rustix::fs::fstat(&next).map_err(|e| io_err(&path, e))?;
+                .map_err(|e| swapped_or_io(&shown(), e))?;
+            let st = rustix::fs::fstat(&next).map_err(|e| io_err(&shown(), e))?;
             if stat_id(&st) != *id {
                 return Err(changed("directory changed after the directory scan"));
             }
@@ -209,8 +212,8 @@ impl SourceTree {
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| swapped_or_io(&path, e))?;
-        let st = rustix::fs::fstat(&fd).map_err(|e| io_err(&path, e))?;
+        .map_err(|e| swapped_or_io(&shown(), e))?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| io_err(&shown(), e))?;
         if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
             return Err(changed("path is no longer a regular file"));
         }
@@ -240,6 +243,7 @@ fn scan_dir(
     hook: &mut dyn FnMut(&Path),
 ) -> Result<ControlFlow<()>, CliError> {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
     if dirs.len() >= MAX_TREE_DEPTH {
@@ -258,17 +262,17 @@ fn scan_dir(
             if raw == b"." || raw == b".." {
                 continue;
             }
-            let name = std::ffi::OsStr::from_bytes(raw).to_os_string();
-            let path = dir_path.join(&name);
+            let name = entry.file_name();
             // Like `DirEntry::metadata`: a symlink is neither a file nor a
-            // directory here and is skipped.
-            let st = statat(dir_fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| io_err(&path, e))?;
+            // directory here and is skipped. The path is built only for an
+            // error.
+            let st = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| io_err(&dir_path.join(OsStr::from_bytes(raw)), e))?;
             match FileType::from_raw_mode(st.st_mode) {
-                FileType::Directory => subdirs.push((name, stat_id(&st))),
+                FileType::Directory => subdirs.push((name.to_owned(), stat_id(&st))),
                 FileType::RegularFile => {
                     let file = TreeFile {
-                        rel: rel.join(&name),
+                        rel: rel.join(OsStr::from_bytes(raw)),
                         id: stat_id(&st),
                         dirs: dirs.clone(),
                     };
@@ -282,11 +286,12 @@ fn scan_dir(
     }
 
     for (name, id) in subdirs {
-        let path = dir_path.join(&name);
+        let name_os = OsStr::from_bytes(name.to_bytes());
+        let path = dir_path.join(name_os);
         hook(&path);
         let fd = openat(
             dir_fd,
-            name.as_os_str(),
+            name.as_c_str(),
             OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
             Mode::empty(),
         )
@@ -298,7 +303,7 @@ fn scan_dir(
                 reason: "directory changed during the scan",
             });
         }
-        rel.push(&name);
+        rel.push(name_os);
         dirs.push(id);
         let res = scan_dir(&path, &fd, rel, dirs, emit, hook);
         dirs.pop();
@@ -363,12 +368,6 @@ impl SourceTree {
         Ok(())
     }
 
-    /// The path shown for `file` in messages.
-    #[must_use]
-    pub fn display_path(&self, file: &TreeFile) -> PathBuf {
-        self.root_path.join(&file.rel)
-    }
-
     /// Opens `file` for reading, refusing a path that is no longer a regular
     /// file. There is no identity or symlink check on this platform.
     ///
@@ -395,7 +394,8 @@ impl SourceTree {
     }
 }
 
-/// Appends `rel_path` to the destination prefix `dst_root_url` (ending in `/`).
+/// Appends `rel_path` to the destination prefix `dst_root`, whose path ends
+/// in `/`.
 ///
 /// Only plain UTF-8 components are accepted and each is percent-encoded on its
 /// own, so no file name can add, remove or reinterpret a path segment. The
@@ -405,38 +405,42 @@ impl SourceTree {
 ///
 /// [`CliError::UnsafePath`] for a non-normal or non-UTF-8 component, or a URL
 /// that leaves the destination prefix.
-pub(super) fn destination_url(dst_root_url: &str, rel_path: &Path) -> Result<String, CliError> {
+pub(super) fn destination_url(dst_root: &url::Url, rel_path: &Path) -> Result<String, CliError> {
     let unsafe_path = |reason| CliError::UnsafePath {
         path: rel_path.display().to_string(),
         reason,
     };
 
-    let mut segments = Vec::new();
+    let mut components = 0;
     for component in rel_path.components() {
         let Component::Normal(name) = component else {
             return Err(unsafe_path("path has a non-normal component"));
         };
-        let name = name
-            .to_str()
-            .ok_or_else(|| unsafe_path("file name is not valid UTF-8"))?;
-        segments.push(name);
+        if name.to_str().is_none() {
+            return Err(unsafe_path("file name is not valid UTF-8"));
+        }
+        components += 1;
     }
-    if segments.is_empty() {
+    if components == 0 {
         return Err(unsafe_path("path is empty"));
     }
-    let dst_url = crate::registry::child_url(dst_root_url, segments.iter().copied());
+    // Every component was checked above.
+    let segments = rel_path.components().filter_map(|c| match c {
+        Component::Normal(name) => name.to_str(),
+        _ => None,
+    });
+    // A query or fragment keeps the root from ending in '/'.
+    if dst_root.query().is_some() || dst_root.fragment().is_some() {
+        return Err(unsafe_path("destination leaves the target prefix"));
+    }
+    let dst_url = crate::registry::child_url(dst_root.as_str(), segments);
 
-    let root = url::Url::parse(dst_root_url).map_err(|_| unsafe_path("invalid destination"))?;
     let parsed = url::Url::parse(&dst_url).map_err(|_| unsafe_path("invalid destination"))?;
-    let root_path = if root.path().ends_with('/') {
-        root.path().to_string()
-    } else {
-        format!("{}/", root.path())
-    };
-    let inside = parsed.scheme() == root.scheme()
-        && parsed.host_str() == root.host_str()
-        && parsed.port() == root.port()
-        && parsed.path().starts_with(&root_path)
+    let root_path = dst_root.path();
+    let inside = parsed.scheme() == dst_root.scheme()
+        && parsed.host_str() == dst_root.host_str()
+        && parsed.port() == dst_root.port()
+        && parsed.path().starts_with(root_path)
         && parsed.path().len() > root_path.len();
     if !inside {
         return Err(unsafe_path("destination leaves the target prefix"));

@@ -118,9 +118,9 @@ fn get_stream_allocates_per_frame_and_holds_a_few_mib() {
         show("plain get_stream 64 MiB", &plain_use);
         show("enc get_stream 64 MiB", &enc_use);
 
-        // Measured: plain 279, enc 565 allocations (about 9 per MiB).
+        // Measured: plain 281, enc 309 allocations (about 5 per MiB).
         at_most("plain get_stream allocs", plain_use.allocs, 450);
-        at_most("enc get_stream allocs", enc_use.allocs, 850);
+        at_most("enc get_stream allocs", enc_use.allocs, 470);
         at_most("plain get_stream peak", plain_use.peak_above_base, 4 * MIB);
         at_most("enc get_stream peak", enc_use.peak_above_base, 4 * MIB);
     });

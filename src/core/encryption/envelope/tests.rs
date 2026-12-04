@@ -25,10 +25,10 @@ fn plain_expecting(
     expect: Option<Header>,
 ) -> ByteStream {
     env.decode_stream(
-        loc.clone(),
+        loc.url.clone(),
         stored,
         env.bound_key(loc),
-        DecodeMode::Plaintext { expect },
+        expect.map(OnHeader::Expect),
     )
 }
 
@@ -714,6 +714,7 @@ async fn decode_fails_when_the_header_differs_from_the_one_probed() {
     let mut bad = plain_expecting(&env, &x.loc, forged_stream, Some(probed));
     let err = bad.next().await.expect("item").expect_err("changed");
     assert!(matches!(err, Error::Changed), "{err:?}");
+    assert!(bad.next().await.is_none(), "nothing follows the error");
 }
 
 #[tokio::test]
@@ -746,7 +747,8 @@ async fn expected_header_is_compared_once_whatever_the_chunking() {
     let mut bad = plain_expecting(&env, &x.loc, one_byte(&other), Some(right));
     let mut failed = false;
     while let Some(frame) = bad.next().await {
-        failed |= frame.is_err();
+        assert!(!failed, "nothing follows the error");
+        failed = frame.is_err();
     }
     assert!(failed);
 }

@@ -1,7 +1,6 @@
 //! The [`Envelope`] codec: ESDK-compatible client-side encryption behind the
 //! [`Codec`] seam.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use bytes::{Bytes, BytesMut};
@@ -309,8 +308,10 @@ impl Envelope {
         stored: BoxStream<'static, object_store::Result<Bytes>>,
         required: CallerContext,
     ) -> ByteStream {
-        let dec = self.decryptor(self.bound_key(&loc), required);
-        self.decode_with(dec, loc, stored, DecodeMode::Plaintext { expect: None })
+        let Location { url, path } = loc;
+        let bound = self.cfg.bind_object_key.then(|| String::from(path));
+        let dec = self.decryptor(bound, required);
+        self.decode_with(dec, url, stored, None)
     }
 
     /// Like [`CodecImpl::get_bytes`], and the header must carry `required`.
@@ -359,38 +360,36 @@ impl Envelope {
         self.cfg.bind_object_key.then(|| loc.bound_key().to_owned())
     }
 
-    /// A decrypting stream; `mode` says what it yields and what it checks or
-    /// records once the header authenticated. `expected_key` is the `osc:key`
-    /// the header must carry, if any.
+    /// A decrypting stream of the plaintext; `on_header` says what it checks
+    /// or records once the header authenticated. `expected_key` is the
+    /// `osc:key` the header must carry, if any.
     fn decode_stream(
         &self,
-        loc: Location,
+        url: Url,
         stored: BoxStream<'static, object_store::Result<Bytes>>,
         expected_key: Option<String>,
-        mode: DecodeMode,
+        on_header: Option<OnHeader>,
     ) -> ByteStream {
         let dec = self.decryptor(expected_key, CallerContext::new());
-        self.decode_with(dec, loc, stored, mode)
+        self.decode_with(dec, url, stored, on_header)
     }
 
     /// [`Self::decode_stream`] with the decryptor given.
     fn decode_with(
         &self,
         dec: Decryptor,
-        loc: Location,
+        url: Url,
         stored: BoxStream<'static, object_store::Result<Bytes>>,
-        mode: DecodeMode,
+        on_header: Option<OnHeader>,
     ) -> ByteStream {
         stream::unfold(
             DecodeState {
                 stored,
                 cur: Bytes::new(),
                 dec: Some(dec),
-                ready: VecDeque::new(),
                 cfg: Arc::clone(&self.cfg),
-                url: loc.url,
-                mode,
-                header_seen: false,
+                url,
+                on_header,
             },
             DecodeState::step,
         )
@@ -536,12 +535,10 @@ impl Envelope {
         };
         let size = got.meta.size;
         let plain = self.decode_stream(
-            r.loc.clone(),
+            r.loc.url.clone(),
             body_stream(got),
             binding,
-            DecodeMode::Plaintext {
-                expect: Some(stored.header),
-            },
+            Some(OnHeader::Expect(stored.header)),
         );
         let upload = self.encode_with(context, plain);
         let options = UploadOptions {
@@ -733,34 +730,48 @@ impl EncodeState {
 }
 
 /// State of a decrypting stream. `dec` is `None` once it has failed or ended.
+/// Verified plaintext waits inside `dec`, so a failure drops it unseen.
 struct DecodeState {
     stored: BoxStream<'static, object_store::Result<Bytes>>,
     /// The rest of a stored chunk longer than `SLICE`, fed one slice at a time.
     cur: Bytes,
     dec: Option<Decryptor>,
-    ready: VecDeque<Bytes>,
     cfg: Arc<EncryptionConfig>,
     url: Url,
-    mode: DecodeMode,
-    /// The authenticated header was handled (compared or recorded).
-    header_seen: bool,
+    /// What to do once with the authenticated header; `None` when there is
+    /// nothing to do or it is done.
+    on_header: Option<OnHeader>,
 }
 
-/// What a decrypting stream yields, and what it checks or records once the
-/// header authenticated.
-enum DecodeMode {
-    /// The plaintext; a `Some` header must equal the authenticated one
-    /// (compared once).
-    Plaintext { expect: Option<Header> },
-    /// The plaintext; `slot` receives the authenticated header's caller
-    /// context before any plaintext is yielded.
-    PlaintextFilling { slot: Arc<OnceLock<CallerContext>> },
+/// What a decrypting stream checks or records once the header authenticated.
+enum OnHeader {
+    /// The header must equal this one.
+    Expect(Header),
+    /// The authenticated header's caller context goes into this slot before
+    /// any plaintext is yielded.
+    Fill(Arc<OnceLock<CallerContext>>),
 }
 
 impl DecodeState {
+    /// Handles the authenticated header once. Returns true when it differs
+    /// from the expected one.
+    fn header_changed(&mut self, dec: &Decryptor) -> bool {
+        let Some(got) = dec.header() else {
+            return false;
+        };
+        match self.on_header.take() {
+            Some(OnHeader::Expect(x)) => x != *got,
+            Some(OnHeader::Fill(slot)) => {
+                let _ = slot.set(caller_context(got));
+                false
+            }
+            None => false,
+        }
+    }
+
     async fn step(mut self) -> Option<(Result<Bytes>, Self)> {
         loop {
-            if let Some(frame) = self.ready.pop_front() {
+            if let Some(frame) = self.dec.as_mut().and_then(Decryptor::pop_plaintext) {
                 return Some((Ok(frame), self));
             }
             let mut dec = self.dec.take()?;
@@ -776,34 +787,17 @@ impl DecodeState {
                     if chunk.len() > SLICE {
                         self.cur = chunk.split_off(SLICE);
                     }
-                    match push(&mut dec, chunk, self.cfg.key_provider.as_ref()).await {
-                        Ok(frames) => {
-                            // `push` unwraps the key before returning, so the
-                            // header is authenticated (tag and, with binding on,
-                            // `osc:key`) as soon as it exists. Handle it once.
-                            if !self.header_seen
-                                && let Some(got) = dec.header()
-                            {
-                                self.header_seen = true;
-                                let changed = match &self.mode {
-                                    DecodeMode::Plaintext { expect } => {
-                                        expect.as_ref().is_some_and(|x| x != got)
-                                    }
-                                    DecodeMode::PlaintextFilling { slot } => {
-                                        let _ = slot.set(caller_context(got));
-                                        self.mode = DecodeMode::Plaintext { expect: None };
-                                        false
-                                    }
-                                };
-                                if changed {
-                                    return Some((Err(Error::Changed), self));
-                                }
-                            }
-                            self.ready.extend(frames);
-                            self.dec = Some(dec);
-                        }
-                        Err(e) => return Some((Err(read_err(&self.url, e)), self)),
+                    // Dropping `dec` on an error drops its queued plaintext.
+                    if let Err(e) = push(&mut dec, chunk, self.cfg.key_provider.as_ref()).await {
+                        return Some((Err(read_err(&self.url, e)), self));
                     }
+                    // `push` unwraps the key before returning, so the header
+                    // is authenticated (tag and, with binding on, `osc:key`)
+                    // as soon as it exists. Handle it once.
+                    if self.header_changed(&dec) {
+                        return Some((Err(Error::Changed), self));
+                    }
+                    self.dec = Some(dec);
                 }
                 Some(Err(e)) => return Some((Err(e.into()), self)),
                 None => {
@@ -818,19 +812,16 @@ impl DecodeState {
 }
 
 /// Feeds one stored chunk, unwrapping the data key as soon as it is needed.
+/// The verified plaintext is queued in `dec`.
 async fn push(
     dec: &mut Decryptor,
     chunk: Bytes,
     provider: &dyn KeyProvider,
-) -> std::result::Result<Vec<Bytes>, DecryptError> {
-    let mut progress = dec.feed(chunk)?;
-    if matches!(progress, Progress::NeedKey) {
-        progress = dec.unwrap_with(provider).await?;
+) -> std::result::Result<(), DecryptError> {
+    if matches!(dec.feed(chunk)?, Progress::NeedKey) {
+        dec.unwrap_with(provider).await?;
     }
-    Ok(match progress {
-        Progress::Plaintext(frames) => frames,
-        Progress::NeedMore | Progress::NeedKey => Vec::new(),
-    })
+    Ok(())
 }
 
 impl sealed::CodecImpl for Envelope {
@@ -917,12 +908,10 @@ impl sealed::CodecImpl for Envelope {
         let read = got.meta.clone();
         let slot = Arc::new(OnceLock::new());
         let plain = self.decode_stream(
-            src.loc.clone(),
+            src.loc.url.clone(),
             body_stream(got),
             self.bound_key(&src.loc),
-            DecodeMode::PlaintextFilling {
-                slot: Arc::clone(&slot),
-            },
+            Some(OnHeader::Fill(Arc::clone(&slot))),
         );
         let upload = self.encode_deferred(dst.loc.clone(), slot, plain);
         let mut options =

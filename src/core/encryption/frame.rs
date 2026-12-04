@@ -13,6 +13,7 @@
 
 use aws_lc_rs::aead::{Aad, Nonce};
 use bytes::{Buf, Bytes, BytesMut};
+use std::collections::VecDeque;
 
 use super::context::{CallerContext, EncryptionContext};
 use super::header::{
@@ -285,34 +286,14 @@ pub(super) fn encrypt_full_final(
 }
 
 /// Result of [`Decryptor::feed`], [`Decryptor::unwrap_with`] and the
-/// key-supplying calls. Dropping it can lose verified plaintext.
-#[must_use]
+/// key-supplying calls. Verified plaintext is not carried here: take it with
+/// [`Decryptor::pop_plaintext`].
+#[derive(Debug)]
 pub enum Progress {
     /// More input is needed.
     NeedMore,
     /// The header is parsed; supply the data key before feeding more.
     NeedKey,
-    /// Verified plaintext, one element per non-empty verified frame. Frames
-    /// with empty content (such as an empty final frame) are omitted.
-    Plaintext(Vec<Bytes>),
-}
-
-/// Redacting: shows the number and lengths of the frames, never plaintext.
-impl std::fmt::Debug for Progress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NeedMore => f.write_str("NeedMore"),
-            Self::NeedKey => f.write_str("NeedKey"),
-            Self::Plaintext(frames) => f
-                .debug_struct("Plaintext")
-                .field("frames", &frames.len())
-                .field(
-                    "lengths",
-                    &frames.iter().map(Bytes::len).collect::<Vec<_>>(),
-                )
-                .finish(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,6 +337,9 @@ pub struct Decryptor {
     /// Whole-object mode: each frame is verified as it arrives, but the
     /// plaintext stays in `buf` until [`Self::finish_whole`].
     whole: Option<Cursor>,
+    /// Verified plaintext not yet taken, one element per non-empty frame.
+    /// Cleared when a call fails, so nothing is released after an error.
+    ready: VecDeque<Bytes>,
     #[cfg(test)]
     header_parses: usize,
 }
@@ -377,6 +361,7 @@ impl Decryptor {
             next_seq: 1,
             header_min_len: 0,
             whole: None,
+            ready: VecDeque::new(),
             #[cfg(test)]
             header_parses: 0,
         }
@@ -409,6 +394,13 @@ impl Decryptor {
         self.buf.reserve(additional);
     }
 
+    /// Takes the next verified frame of plaintext, if any. Frames with empty
+    /// content (such as an empty final frame) are never queued. A failed
+    /// decryptor holds none.
+    pub(crate) fn pop_plaintext(&mut self) -> Option<Bytes> {
+        self.ready.pop_front()
+    }
+
     /// The parsed header, once available.
     ///
     /// The header (context, `osc:key`, EDKs) is unauthenticated until a data
@@ -420,10 +412,12 @@ impl Decryptor {
         self.header.as_ref()
     }
 
-    /// Marks the decryptor failed when `r` is an error.
-    const fn poison<T>(&mut self, r: Result<T, DecryptError>) -> Result<T, DecryptError> {
+    /// Marks the decryptor failed when `r` is an error. It also drops any
+    /// queued plaintext.
+    fn poison<T>(&mut self, r: Result<T, DecryptError>) -> Result<T, DecryptError> {
         if r.is_err() {
             self.state = State::Failed;
+            self.ready.clear();
         }
         r
     }
@@ -441,8 +435,8 @@ impl Decryptor {
 
     /// Supplies the data key: verifies the key commitment and the header tag,
     /// then decrypts any complete frames that were already buffered (so
-    /// feed-all, key, finish works). The returned [`Progress`] carries that
-    /// plaintext and must not be dropped.
+    /// feed-all, key, finish works). That plaintext is queued for
+    /// [`Self::pop_plaintext`].
     ///
     /// # Errors
     /// [`DecryptError::CommitmentMismatch`], [`DecryptError::HeaderAuth`],
@@ -494,7 +488,8 @@ impl Decryptor {
         self.set_data_key(&dek)
     }
 
-    /// Feeds ciphertext.
+    /// Feeds ciphertext. Verified plaintext is queued for
+    /// [`Self::pop_plaintext`].
     ///
     /// # Errors
     /// Any [`DecryptError`]; the decryptor is then failed. Non-empty input
@@ -597,12 +592,11 @@ impl Decryptor {
         if let Some(cursor) = self.whole {
             return self.drain_whole(cursor);
         }
-        let mut out = Vec::new();
         while self.state == State::Frames {
             match self.next_frame()? {
                 Some(plain) => {
                     if !plain.is_empty() {
-                        out.push(plain);
+                        self.ready.push_back(plain);
                     }
                 }
                 None => break,
@@ -611,11 +605,7 @@ impl Decryptor {
         if self.state == State::Done && !self.buf.is_empty() {
             return Err(DecryptError::TrailingBytes);
         }
-        if out.is_empty() {
-            Ok(Progress::NeedMore)
-        } else {
-            Ok(Progress::Plaintext(out))
-        }
+        Ok(Progress::NeedMore)
     }
 
     /// Decrypts the next complete frame in the buffer, if any.
@@ -828,14 +818,11 @@ pub fn drive(
             Ok(Progress::NeedKey) => key(&mut d),
             other => other,
         };
-        match step {
-            Ok(Progress::Plaintext(frames)) => {
-                for f in &frames {
-                    out.extend_from_slice(f);
-                }
-            }
-            Ok(_) => {}
-            Err(e) => return (out, Err(e)),
+        if let Err(e) = step {
+            return (out, Err(e));
+        }
+        while let Some(f) = d.pop_plaintext() {
+            out.extend_from_slice(&f);
         }
     }
     (out, d.finish())
@@ -877,12 +864,10 @@ mod tests {
     const F: u32 = 4096;
     const FU: usize = F as usize;
 
-    /// Appends the plaintext of `p` to `out`.
-    fn take_plaintext(p: Progress, out: &mut Vec<u8>) {
-        if let Progress::Plaintext(frames) = p {
-            for f in &frames {
-                out.extend_from_slice(f);
-            }
+    /// Appends the queued plaintext of `d` to `out`.
+    fn take_plaintext(d: &mut Decryptor, out: &mut Vec<u8>) {
+        while let Some(f) = d.pop_plaintext() {
+            out.extend_from_slice(&f);
         }
     }
 
@@ -900,11 +885,11 @@ mod tests {
         let mut d = Decryptor::new(DecodeLimits::default(), None);
         let (mut peak, mut out) = (0, Vec::new());
         for chunk in msg.chunks(piece) {
-            let mut step = d.feed(Bytes::copy_from_slice(chunk)).expect("feed");
+            let step = d.feed(Bytes::copy_from_slice(chunk)).expect("feed");
             if matches!(step, Progress::NeedKey) {
-                step = d.set_data_key(&dek(0x42)).expect("key");
+                d.set_data_key(&dek(0x42)).expect("key");
             }
-            take_plaintext(step, &mut out);
+            take_plaintext(&mut d, &mut out);
             peak = peak.max(d.buf.capacity());
         }
         d.finish().expect("complete message");
@@ -1006,7 +991,8 @@ mod tests {
             let mut out = Vec::new();
             let step = d.feed(chunk).expect("feed");
             assert!(matches!(step, Progress::NeedKey));
-            take_plaintext(d.set_data_key(&dek(0x42)).expect("key"), &mut out);
+            d.set_data_key(&dek(0x42)).expect("key");
+            take_plaintext(&mut d, &mut out);
             d.finish().expect("finish");
             assert_eq!(out, data);
         }
@@ -1374,7 +1360,8 @@ mod tests {
                 Progress::NeedKey
             ));
             let mut out = Vec::new();
-            take_plaintext(d.set_data_key(&dek(0x42)).expect("key"), &mut out);
+            d.set_data_key(&dek(0x42)).expect("key");
+            take_plaintext(&mut d, &mut out);
             d.finish().expect("complete message after set_data_key");
             assert_eq!(out, data, "{n}");
         }
@@ -1406,20 +1393,27 @@ mod tests {
     }
 
     #[test]
-    fn progress_debug_hides_plaintext() {
-        let p = Progress::Plaintext(vec![
-            Bytes::from_static(b"secret-plaintext"),
-            Bytes::from_static(b"more"),
-        ]);
-        let shown = format!("{p:?}");
-        assert!(!shown.contains("secret"), "{shown}");
-        assert!(!shown.contains("115"), "{shown}"); // 's' as a decimal byte
-        assert!(shown.contains("16") && shown.contains('4'), "{shown}");
-        assert_eq!(format!("{:?}", Progress::NeedKey), "NeedKey");
+    fn a_failed_call_releases_no_earlier_frames_of_that_call() {
+        let data = plain(3 * FU, 0);
+        let (mut msg, _) = encrypt(&data, F);
+        // Damage the last frame; the earlier two verify in the same feed.
+        let last = msg.len() - 1;
+        msg[last] ^= 1;
+        let mut d = Decryptor::new(DecodeLimits::default(), None);
+        assert!(matches!(
+            d.feed(Bytes::from(msg)).expect("header"),
+            Progress::NeedKey
+        ));
+        assert!(matches!(
+            d.set_data_key(&dek(0x42)),
+            Err(DecryptError::FrameAuth { .. })
+        ));
+        assert!(d.pop_plaintext().is_none(), "nothing after an error");
     }
 
     #[test]
-    fn progress_debug_names_the_other_states() {
+    fn progress_debug_names_the_states() {
+        assert_eq!(format!("{:?}", Progress::NeedKey), "NeedKey");
         assert_eq!(format!("{:?}", Progress::NeedMore), "NeedMore");
     }
 
@@ -1625,10 +1619,7 @@ mod tests {
         // Already keyed.
         let mut d = Decryptor::new(DecodeLimits::default(), None);
         let _ = d.feed(Bytes::copy_from_slice(&v.bytes)).expect("feed");
-        take_plaintext(
-            futures::executor::block_on(d.unwrap_with(&provider)).expect("first"),
-            &mut Vec::new(),
-        );
+        futures::executor::block_on(d.unwrap_with(&provider)).expect("first");
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert!(matches!(
             futures::executor::block_on(d.unwrap_with(&provider)),

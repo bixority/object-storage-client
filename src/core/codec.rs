@@ -593,9 +593,8 @@ const S3_MAX_COPY_SOURCE: u64 = 5 << 30;
 /// ([`Backend::copy_from`]), a `file` copy (`object_store` makes it a hard
 /// link, so file copies always stream through the private-staging writer), a
 /// `file` rename crossed devices, an S3 source is too large for one
-/// `CopyObject`, or an http(s) destination already exists. `size` is the source
-/// size when the caller knows it; S3 looks
-/// it up otherwise.
+/// `CopyObject`, or an http(s) destination already exists. A copy carries the source size
+/// ([`Transfer::Copy`]) when the caller knows it; S3 looks it up otherwise.
 ///
 /// A `file` move is an atomic rename when both ends are regular files or
 /// symlinks (see [`plain_rename`]); the file keeps its inode and its mode. The

@@ -507,14 +507,7 @@ impl Envelope {
         }
 
         // Before any write: a context that cannot be written fails here.
-        let context = self.context_bound(
-            binding.as_deref(),
-            stored
-                .header
-                .context
-                .iter()
-                .filter(|(k, _)| !is_reserved(k)),
-        )?;
+        let context = self.context_bound(binding.as_deref(), caller_pairs(&stored.header))?;
 
         // The body is pinned to the version whose header was just read.
         let version = UpdateVersion {
@@ -627,11 +620,13 @@ impl Envelope {
 }
 
 /// The caller-chosen context entries of a header: all but the reserved ones.
+fn caller_pairs(header: &Header) -> impl Iterator<Item = (&str, &str)> {
+    header.context.iter().filter(|(k, _)| !is_reserved(k))
+}
+
+/// [`caller_pairs`] as an owned map.
 fn caller_context(header: &Header) -> CallerContext {
-    header
-        .context
-        .iter()
-        .filter(|(k, _)| !is_reserved(k))
+    caller_pairs(header)
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect()
 }

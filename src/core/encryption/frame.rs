@@ -252,11 +252,13 @@ impl Encryptor {
 
     /// Seals a whole message of `data` in one call: the same bytes as `update`
     /// of `data` followed by `finish`, without buffering the trailing partial
-    /// frame.
+    /// frame. Call it on a fresh encryptor: bytes an earlier `update` left
+    /// buffered are not sealed.
     ///
     /// # Panics
     /// If the message would exceed 2^32 - 2 frames.
     pub fn seal_whole(mut self, data: &[u8], out: &mut BytesMut) {
+        debug_assert!(self.pending.is_empty(), "seal_whole after update");
         let mut frames = data.chunks_exact(self.frame_length);
         for f in &mut frames {
             let seq = self.take_seq();
@@ -1459,7 +1461,8 @@ mod tests {
     fn a_failed_call_releases_no_earlier_frames_of_that_call() {
         let data = plain(3 * FU, 0);
         let (mut msg, _) = encrypt(&data, F);
-        // Damage the last frame; the earlier two verify in the same feed.
+        // Damage the empty final frame; the three full frames before it
+        // verify in the same call.
         let last = msg.len() - 1;
         msg[last] ^= 1;
         let mut d = Decryptor::new(DecodeLimits::default(), None);

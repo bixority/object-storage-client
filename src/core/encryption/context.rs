@@ -25,12 +25,11 @@ impl EncryptionContext {
     /// Context holding only the reserved entries.
     #[must_use]
     pub fn new_reserved(object_key: Option<&str>) -> Self {
-        let mut map = BTreeMap::new();
-        map.insert(KEY_FORMAT.to_owned(), FORMAT_V1.to_owned());
-        if let Some(key) = object_key {
-            map.insert(KEY_OBJECT.to_owned(), key.to_owned());
-        }
-        Self(map)
+        Self(
+            reserved_pairs(object_key)
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        )
     }
 
     /// Adds caller pairs. Fails on a reserved prefix or when the serialized
@@ -83,9 +82,8 @@ impl EncryptionContext {
             }
         }
         let mut size = Size::default();
-        size.add(KEY_FORMAT, FORMAT_V1);
-        if let Some(bound) = bound {
-            size.add(KEY_OBJECT, bound);
+        for (key, value) in reserved_pairs(bound) {
+            size.add(key, value);
         }
         for (key, value) in caller {
             size.add(key.as_ref(), value.as_ref());
@@ -222,6 +220,13 @@ impl Size {
 
 /// Whether `key` is in a reserved namespace. ASCII case-insensitive, so
 /// `OSC:key` cannot pose as (or be read as) a library entry.
+/// The reserved entries of a context, with `osc:key` when the object key is
+/// bound: the one source of [`EncryptionContext::new_reserved`] and
+/// [`EncryptionContext::validate`].
+fn reserved_pairs(object_key: Option<&str>) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::once((KEY_FORMAT, FORMAT_V1)).chain(object_key.map(|key| (KEY_OBJECT, key)))
+}
+
 pub(crate) fn is_reserved(key: &str) -> bool {
     let has_prefix = |prefix: &str| {
         key.as_bytes()

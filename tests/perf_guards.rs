@@ -119,7 +119,7 @@ fn get_stream_allocates_per_frame_and_holds_a_few_mib() {
         show("plain get_stream 64 MiB", &plain_use);
         show("enc get_stream 64 MiB", &enc_use);
 
-        // Measured: plain 281, enc 309 allocations (about 5 per MiB).
+        // Measured: plain 281, enc 305 allocations (about 5 per MiB).
         at_most("plain get_stream allocs", plain_use.allocs, 450);
         at_most("enc get_stream allocs", enc_use.allocs, 470);
         at_most("plain get_stream peak", plain_use.peak_above_base, 4 * MIB);
@@ -147,7 +147,7 @@ fn get_holds_the_object_and_a_few_mib() {
         // Measured: the result buffer plus about 2.5 MiB (enc).
         at_most("plain get peak", plain_use.peak_above_base, SIZE + 4 * MIB);
         at_most("enc get peak", enc_use.peak_above_base, SIZE + 4 * MIB);
-        // Measured: plain 22, enc 308.
+        // Measured: plain 24, enc 305.
         at_most("plain get allocs", plain_use.allocs, 60);
         at_most("enc get allocs", enc_use.allocs, 460);
     });
@@ -292,7 +292,7 @@ fn many_small_objects_cost_a_bounded_number_of_allocations() {
         .await;
         show("plain 1000 x 4 KiB put+get", &plain_use);
         show("enc 1000 x 4 KiB put+get", &enc_use);
-        // Measured: 66 (plain) and 120 (enc) allocations per object.
+        // Measured: 66 (plain) and 107 (enc) allocations per object.
         at_most("plain small objects allocs", plain_use.allocs, 90 * n);
         at_most("enc small objects allocs", enc_use.allocs, 175 * n);
         at_most("small objects peak", enc_use.peak_above_base, 4 * MIB);

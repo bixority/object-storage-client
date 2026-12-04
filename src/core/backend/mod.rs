@@ -856,7 +856,7 @@ fn xml_elements<'a>(xml: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str>
 }
 
 /// The text of the first `<tag>` element of `xml`, with entities resolved.
-/// Borrowed unless an entity had to be resolved.
+/// Borrowed unless the text holds an `&`.
 #[cfg(feature = "gui")]
 fn xml_text<'a>(xml: &'a str, tag: &'a str) -> Option<Cow<'a, str>> {
     xml_elements(xml, tag).next().map(xml_unescape)

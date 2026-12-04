@@ -73,31 +73,32 @@ pub use crate::backend::DirEntry as Entry;
 /// tier names tell the two apart.
 #[must_use]
 pub fn unavailable_reason(state: ObjectState, class: Option<&str>) -> Option<String> {
+    if state == ObjectState::Online {
+        return None;
+    }
     let azure = class.is_some_and(|c| {
         ["Hot", "Cool", "Cold", "Smart", "Archive"]
             .iter()
             .any(|tier| tier.eq_ignore_ascii_case(c))
     });
-    let class = match class {
-        Some(c) if azure => format!(" ({c} tier)"),
-        Some(c) => format!(" ({c})"),
-        None => String::new(),
+    // Online objects are the common case: nothing is formatted for them.
+    let (what, then) = match (state, azure) {
+        (ObjectState::Online, _) => return None, // handled above
+        (ObjectState::Archived, false) => ("Archived", "restore it before copying"),
+        (ObjectState::Archived, true) => ("Archived", "rehydrate it before copying"),
+        (ObjectState::Restoring, false) => {
+            ("Restore in progress", "it can be copied once it finishes")
+        }
+        (ObjectState::Restoring, true) => (
+            "Rehydration in progress",
+            "it can be copied once it finishes",
+        ),
     };
-    match (state, azure) {
-        (ObjectState::Online, _) => None,
-        (ObjectState::Archived, false) => {
-            Some(format!("Archived{class}: restore it before copying"))
-        }
-        (ObjectState::Archived, true) => {
-            Some(format!("Archived{class}: rehydrate it before copying"))
-        }
-        (ObjectState::Restoring, false) => Some(format!(
-            "Restore in progress{class}: it can be copied once it finishes"
-        )),
-        (ObjectState::Restoring, true) => Some(format!(
-            "Rehydration in progress{class}: it can be copied once it finishes"
-        )),
-    }
+    let tier = if azure { " tier" } else { "" };
+    Some(class.map_or_else(
+        || format!("{what}: {then}"),
+        |c| format!("{what} ({c}{tier}): {then}"),
+    ))
 }
 
 impl Entry {
@@ -115,19 +116,27 @@ impl Entry {
         matches!(self, Self::Folder { .. })
     }
 
+    /// The sort key of the listing order: folders first, then by name.
+    pub(crate) fn order(&self) -> (bool, &str) {
+        (!self.is_folder(), self.name())
+    }
+
     /// Listing order: folders first, then by name.
     pub(crate) fn listing_order(a: &Self, b: &Self) -> std::cmp::Ordering {
-        (!a.is_folder(), a.name()).cmp(&(!b.is_folder(), b.name()))
+        a.order().cmp(&b.order())
+    }
+
+    /// The index of the row `(folder, name)` in `entries`, which are in
+    /// listing order.
+    pub(crate) fn find(entries: &[Self], folder: bool, name: &str) -> Option<usize> {
+        entries
+            .binary_search_by(|entry| entry.order().cmp(&(!folder, name)))
+            .ok()
     }
 
     /// The key that identifies this row in a selection.
     pub(crate) fn key(&self) -> EntryKey {
         (self.is_folder(), self.name().to_owned())
-    }
-
-    /// Whether this row is the one `key` identifies.
-    pub(crate) fn is(&self, key: &EntryKey) -> bool {
-        self.is_folder() == key.0 && self.name() == key.1
     }
 }
 
@@ -189,6 +198,11 @@ impl PanelState {
     /// loading panel without one is waiting for its first page.)
     pub(crate) const fn stale(&self) -> bool {
         self.loading && self.next.is_none()
+    }
+
+    /// The index of the row `key` identifies, if it is listed.
+    pub(crate) fn find(&self, key: &EntryKey) -> Option<usize> {
+        Entry::find(&self.entries, key.0, &key.1)
     }
 }
 
@@ -348,14 +362,14 @@ pub(crate) enum Dialog {
         folder: bool,
         from: String,
         to: String,
-        error: Option<String>,
+        error: Option<&'static str>,
     },
     /// `name` is the raw path typed: it may hold separators, to create a
     /// nested folder in `side`'s panel.
     NewFolder {
         side: Side,
         name: String,
-        error: Option<String>,
+        error: Option<&'static str>,
     },
     Overwrite {
         kind: OpKind,
@@ -442,5 +456,32 @@ mod reason_tests {
             unavailable_reason(ObjectState::Archived, None).as_deref(),
             Some("Archived: restore it before copying")
         );
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::*;
+
+    #[test]
+    fn find_locates_rows_by_kind_and_name() {
+        let object = |name: &str| Entry::Object {
+            name: name.to_owned(),
+            size: 0,
+            modified: chrono::DateTime::UNIX_EPOCH,
+            state: ObjectState::Online,
+            class: None,
+        };
+        let folder = |name: &str| Entry::Folder {
+            name: name.to_owned(),
+        };
+        let mut rows = vec![object("b"), folder("b"), object("a"), folder("c")];
+        rows.sort_by(Entry::listing_order);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(Entry::find(&rows, row.is_folder(), row.name()), Some(i));
+        }
+        assert_eq!(Entry::find(&rows, false, "c"), None);
+        assert_eq!(Entry::find(&rows, true, "a"), None);
+        assert_eq!(Entry::find(&[], true, "a"), None);
     }
 }

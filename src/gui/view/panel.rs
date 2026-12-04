@@ -154,14 +154,11 @@ fn table(
     let spacing = ui.spacing().item_spacing.y;
     let ctx = ui.ctx().clone();
     // A ".." row on top goes up one level, when there is a level above.
-    let parent = panel.location.parent().is_some();
+    let parent = panel.location.has_parent();
     let offset = usize::from(parent);
     // Keyboard motion since the last frame: bring the cursor into view.
     // Clicks never scroll, since they do not count as moves.
-    let cursor_at = panel
-        .cursor
-        .as_ref()
-        .and_then(|cursor| panel.entries.iter().position(|e| e.is(cursor)));
+    let cursor_at = panel.cursor.as_ref().and_then(|cursor| panel.find(cursor));
     let mut builder = TableBuilder::new(ui).id_salt(("panel", side.index()));
     if seen_moves(&ctx, side) != Some(panel.cursor_moves) {
         ctx.data_mut(|d| d.insert_temp(seen_moves_id(side), panel.cursor_moves));
@@ -208,8 +205,9 @@ fn table(
                 };
                 let entry = &panel.entries[index];
                 let name = entry.name();
-                let key = entry.key();
-                entry_cells(&mut row, entry, panel.selection.contains(&key));
+                let selected =
+                    !panel.selection.is_empty() && panel.selection.contains(&entry.key());
+                entry_cells(&mut row, entry, selected);
                 let response = row.response();
                 if let Entry::Object { state, class, .. } = entry
                     && let Some(reason) = unavailable_reason(*state, class.as_deref())
@@ -222,6 +220,7 @@ fn table(
                         actions.push(Action::Open(side, name.to_owned()));
                     }
                 } else if response.clicked() {
+                    let key = entry.key();
                     let op = if modifiers.command || modifiers.ctrl {
                         SelectOp::Toggle(key)
                     } else if modifiers.shift {
@@ -294,7 +293,7 @@ fn name_cell(ui: &mut egui::Ui, entry: &Entry) {
         Entry::Object { .. } => "🗋",
         Entry::Link { .. } => "🔗",
     };
-    let text = egui::RichText::new(format!("{icon} {}", display::text(entry.name())));
+    let text = egui::RichText::new(display::text_fmt(&format_args!("{icon} {}", entry.name())));
     let offline = matches!(
         entry,
         Entry::Object {

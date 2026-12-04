@@ -23,29 +23,26 @@ pub(super) fn map_key(
     let panel = &state.panels[side.index()];
     let ctrl = (mods.ctrl || mods.command) && !mods.alt && !mods.shift;
     let plain = mods.is_none();
-    // Motion keys: Shift extends; any other modifier is not ours.
-    let motion_mods = !mods.ctrl && !mods.alt && !mods.command;
+    // Motion keys: Shift extends; any other modifier is not ours. The rows of
+    // a panel still loading its first page are inert.
+    let moves = !mods.ctrl && !mods.alt && !mods.command && !panel.stale();
     let page = page_rows.max(1);
-    let motion = match key {
-        Key::ArrowUp => Some(Motion::Up),
-        Key::ArrowDown => Some(Motion::Down),
-        Key::PageUp => Some(Motion::PageUp(page)),
-        Key::PageDown => Some(Motion::PageDown(page)),
-        Key::Home => Some(Motion::Home),
-        Key::End => Some(Motion::End),
-        _ => None,
-    };
-    if let Some(motion) = motion {
-        // The rows of a panel still loading its first page are inert.
-        return (motion_mods && !panel.stale()).then_some(Action::Select(
+    let motion = |motion| {
+        Some(Action::Select(
             side,
             SelectOp::Move {
                 motion,
                 extend: mods.shift,
             },
-        ));
-    }
+        ))
+    };
     match key {
+        Key::ArrowUp if moves => motion(Motion::Up),
+        Key::ArrowDown if moves => motion(Motion::Down),
+        Key::PageUp if moves => motion(Motion::PageUp(page)),
+        Key::PageDown if moves => motion(Motion::PageDown(page)),
+        Key::Home if moves => motion(Motion::Home),
+        Key::End if moves => motion(Motion::End),
         Key::F5 if plain => Some(Action::Copy),
         Key::F6 if plain => Some(Action::Move),
         Key::F2 if plain => Some(Action::StartRename),
@@ -59,12 +56,12 @@ pub(super) fn map_key(
         // The rows of a panel still loading its first page are inert.
         Key::A if ctrl && !panel.stale() => Some(Action::Select(side, SelectOp::All)),
         // Enter opens the folder under the cursor; a click moves the cursor.
-        Key::Enter if plain && !panel.stale() => {
-            let cursor = panel.cursor.as_ref()?;
-            let (folder, name) = cursor;
-            let listed = panel.entries.iter().any(|entry| entry.is(cursor));
-            (*folder && listed).then(|| Action::Open(side, name.clone()))
-        }
+        // The reducer checks that the folder is listed.
+        Key::Enter if plain && !panel.stale() => panel
+            .cursor
+            .as_ref()
+            .filter(|(folder, _)| *folder)
+            .map(|(_, name)| Action::Open(side, name.clone())),
         _ => None,
     }
 }

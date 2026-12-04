@@ -6,6 +6,7 @@ use crate::registry::{
     child_url, child_url_reserving, is_bucket_scheme, origin, parse_url, provider_root,
 };
 use percent_encoding::percent_decode_str;
+use std::borrow::Cow;
 use url::Url;
 
 /// Whether `segment` names an entry of its own: not empty, `.` or `..`.
@@ -89,13 +90,17 @@ impl Location {
                 .flatten()
                 .map(|url| Self { url });
         }
-        let mut url = self.url.clone();
-        let path = url.path().trim_end_matches('/');
+        let path = self.url.path().trim_end_matches('/');
         let cut = path.rfind('/').map_or(0, |i| i + 1);
+        let mut url = self.url.clone();
         // An empty path would drop the trailing slash and the root check.
-        let parent = if cut == 0 { "/" } else { &path[..cut] }.to_owned();
-        url.set_path(&parent);
+        url.set_path(if cut == 0 { "/" } else { &path[..cut] });
         Some(Self { url })
+    }
+
+    /// Whether [`Self::parent`] is `Some`, without building it.
+    pub(crate) fn has_parent(&self) -> bool {
+        !self.is_provider_root() && (!self.is_root() || is_bucket_scheme(self.url.scheme()))
     }
 
     /// The subfolder `name`, or `None` when `name` is empty, `.` or `..`:
@@ -138,10 +143,10 @@ impl Location {
     }
 
     /// The origin and percent-decoded path, so `(` and `%28` compare equal.
-    fn key(&self) -> (&str, Vec<u8>) {
+    fn key(&self) -> (&str, Cow<'_, [u8]>) {
         (
             origin(&self.url),
-            percent_decode_str(self.url.path()).collect(),
+            percent_decode_str(self.url.path()).into(),
         )
     }
 
@@ -204,6 +209,23 @@ mod tests {
         let root = c.parent().expect("provider root");
         assert_eq!(root.as_str(), "s3:///");
         assert_eq!(root.parent(), None);
+    }
+
+    #[test]
+    fn has_parent_agrees_with_parent() {
+        for text in [
+            "s3://",
+            "gs:///",
+            "s3://b/",
+            "s3://b/p/",
+            "az://c/p/q/",
+            "file:///",
+            "file:///a/",
+            "file:///a/b/",
+        ] {
+            let at = loc(text);
+            assert_eq!(at.has_parent(), at.parent().is_some(), "{text}");
+        }
     }
 
     #[test]

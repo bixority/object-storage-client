@@ -16,12 +16,14 @@ pub(super) const WORKER_GONE: &str = "The background worker stopped; restart to 
 /// The selected entries of `side`, in display order.
 fn selected(state: &AppState, side: Side) -> Vec<Entry> {
     let panel = &state.panels[side.index()];
-    panel
-        .entries
+    // Looks up each selected key, rather than keying every listed row.
+    let mut at: Vec<usize> = panel
+        .selection
         .iter()
-        .filter(|entry| panel.selection.contains(&entry.key()))
-        .cloned()
-        .collect()
+        .filter_map(|key| panel.find(key))
+        .collect();
+    at.sort_unstable();
+    at.iter().map(|&i| panel.entries[i].clone()).collect()
 }
 
 /// Whether a new operation may start. Says so in the status when the worker is gone.
@@ -153,12 +155,21 @@ pub(super) fn start_rename(state: &mut AppState) -> Vec<Command> {
         return Vec::new();
     }
     let side = state.active;
-    let entries = selected(state, side);
-    if let ([entry], true) = (entries.as_slice(), off_root(state, &[side])) {
-        let from = entry.name().to_owned();
+    // Whatever the selection, the status says why a provider root cannot rename.
+    if !off_root(state, &[side]) {
+        return Vec::new();
+    }
+    let panel = &state.panels[side.index()];
+    // Exactly one selected key must be listed; the search stops at the second.
+    let mut listed = panel
+        .selection
+        .iter()
+        .filter(|key| panel.find(key).is_some());
+    if let (Some((folder, from)), None) = (listed.next(), listed.next()) {
+        let (folder, from) = (*folder, from.clone());
         state.dialog = Some(Dialog::Rename {
             side,
-            folder: entry.is_folder(),
+            folder,
             to: from.clone(),
             from,
             error: None,
@@ -215,6 +226,25 @@ fn invalid_name(from: &str, to: &str) -> Option<&'static str> {
     }
 }
 
+/// Shows `problem` in the open rename or new-folder dialog.
+const fn dialog_error(state: &mut AppState, problem: &'static str) -> Vec<Command> {
+    if let Some(Dialog::Rename { error, .. } | Dialog::NewFolder { error, .. }) = &mut state.dialog
+    {
+        *error = Some(problem);
+    }
+    Vec::new()
+}
+
+/// Whether the worker can take the work of the open dialog. Closes the dialog
+/// and says so in the status when it is gone.
+fn close_for_work(state: &mut AppState) -> bool {
+    if !state.worker_alive {
+        state.dialog = None;
+        WORKER_GONE.clone_into(&mut state.status);
+    }
+    state.worker_alive
+}
+
 /// `Proceed` on the rename dialog: validates the name, then plans the rename.
 fn rename(state: &mut AppState) -> Vec<Command> {
     let Some(Dialog::Rename {
@@ -227,35 +257,22 @@ fn rename(state: &mut AppState) -> Vec<Command> {
     else {
         return Vec::new();
     };
-    let (side, to) = (*side, to.clone());
-    let key = (*folder, from.clone());
-    let problem = invalid_name(&key.1, &to).or_else(|| {
-        let listed = state.panels[side.index()]
-            .entries
-            .iter()
-            .any(|entry| entry.is(&key));
-        (!listed).then_some("The entry is no longer listed")
-    });
-    if let Some(problem) = problem {
-        if let Some(Dialog::Rename { error, .. }) = &mut state.dialog {
-            *error = Some(problem.to_owned());
-        }
-        return Vec::new();
-    }
-    if !state.worker_alive {
-        state.dialog = None;
-        WORKER_GONE.clone_into(&mut state.status);
-        return Vec::new();
-    }
+    let side = *side;
     let panel = &state.panels[side.index()];
-    let entries: Vec<Entry> = panel
-        .entries
-        .iter()
-        .filter(|entry| entry.is(&key))
-        .cloned()
-        .collect();
+    if let Some(problem) = invalid_name(from, to) {
+        return dialog_error(state, problem);
+    }
+    let Some(at) = Entry::find(&panel.entries, *folder, from) else {
+        return dialog_error(state, "The entry is no longer listed");
+    };
+    let entries = vec![panel.entries[at].clone()];
     let (conn, dir) = (Arc::clone(&panel.connection), panel.location.clone());
-    state.dialog = None;
+    if !close_for_work(state) {
+        return Vec::new();
+    }
+    let Some(Dialog::Rename { to, .. }) = state.dialog.take() else {
+        return Vec::new();
+    };
     start(
         state,
         Arc::clone(&conn),
@@ -296,11 +313,11 @@ fn invalid_folder(name: &str, entries: &[Entry]) -> Option<&'static str> {
         return Some("A name cannot be . or ..");
     }
     let first = segments[0];
-    match entries.iter().find(|entry| entry.name() == first) {
-        Some(entry) if !entry.is_folder() => Some("A file with that name already exists"),
-        Some(_) if segments.len() == 1 => Some("A folder with that name already exists"),
-        _ => None,
+    // A folder sorts before a file of the same name: it is the one reported.
+    if Entry::find(entries, true, first).is_some() {
+        return (segments.len() == 1).then_some("A folder with that name already exists");
     }
+    Entry::find(entries, false, first).map(|_| "A file with that name already exists")
 }
 
 /// `Proceed` on the new-folder dialog: validates the path, then creates the
@@ -310,37 +327,25 @@ fn new_folder(state: &mut AppState) -> Vec<Command> {
     let Some(Dialog::NewFolder { side, name, .. }) = &state.dialog else {
         return Vec::new();
     };
-    let (side, name) = (*side, name.clone());
+    let side = *side;
     let panel = &state.panels[side.index()];
     if panel.stale() {
         // The rows still belong to the previous folder: no name can be checked.
-        if let Some(Dialog::NewFolder { error, .. }) = &mut state.dialog {
-            *error = Some("Wait for the folder to load".to_owned());
-        }
-        return Vec::new();
+        return dialog_error(state, "Wait for the folder to load");
     }
-    let target = invalid_folder(&name, &panel.entries).map_or_else(
-        || {
-            let mut target = panel.location.clone();
-            for segment in folder_segments(&name) {
-                // Segments were checked: only a malformed bucket name fails.
-                target = target.child_dir(segment)?;
-            }
-            Some(target)
-        },
-        |problem| {
-            if let Some(Dialog::NewFolder { error, .. }) = &mut state.dialog {
-                *error = Some(problem.to_owned());
-            }
-            None
-        },
-    );
-    let Some(target) = target else {
+    if let Some(problem) = invalid_folder(name, &panel.entries) {
+        return dialog_error(state, problem);
+    }
+    // Segments were checked: only a malformed bucket name fails.
+    let Some(target) = folder_segments(name)
+        .into_iter()
+        .try_fold(panel.location.clone(), |dir, segment| {
+            dir.child_dir(segment)
+        })
+    else {
         return Vec::new();
     };
-    if !state.worker_alive {
-        state.dialog = None;
-        WORKER_GONE.clone_into(&mut state.status);
+    if !close_for_work(state) {
         return Vec::new();
     }
     state.dialog = None;
@@ -573,18 +578,12 @@ pub(super) fn progress(
 
 /// The job ended: report it and refresh the panels it can have changed.
 pub(super) fn finished(state: &mut AppState, id: JobId, outcome: Outcome) -> Vec<Command> {
-    let Some(job) = current(state, id).map(|job| {
-        (
-            job.kind,
-            job.total,
-            (job.src_conn.id.clone(), job.src_dir.clone()),
-            (job.dst_conn.id.clone(), job.dst_dir.clone()),
-        )
-    }) else {
+    let Some(job) = state.job.take_if(|job| job.id == id) else {
         return Vec::new();
     };
-    let (kind, total, src, dst) = job;
-    state.job = None;
+    let (kind, total) = (job.kind, job.total);
+    let src = (job.src_conn.id.as_str(), &job.src_dir);
+    let dst = (job.dst_conn.id.as_str(), &job.dst_dir);
     // Closing: the drain owns the status, and nothing is left to report to.
     if state.closing != Closing::Open {
         return Vec::new();
@@ -614,7 +613,7 @@ pub(super) fn finished(state: &mut AppState, id: JobId, outcome: Outcome) -> Vec
     // A copy changes only its destination; a move, rename or delete changes
     // its source, and a move its destination too. A panel above or below such
     // a folder shows the change, one elsewhere keeps its pages and selection.
-    let touched: &[&(String, Location)] = match kind {
+    let touched: &[&(&str, &Location)] = match kind {
         OpKind::Copy => &[&dst],
         OpKind::Move => &[&src, &dst],
         OpKind::Rename | OpKind::Delete => &[&src],

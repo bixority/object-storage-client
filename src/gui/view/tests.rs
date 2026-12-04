@@ -107,12 +107,12 @@ fn dialogs() -> Vec<Dialog> {
             folder: true,
             from: "photos".to_owned(),
             to: "pictures".to_owned(),
-            error: Some("Enter a different name".to_owned()),
+            error: Some("Enter a different name"),
         },
         Dialog::NewFolder {
             side: Side::Left,
             name: "a/b".to_owned(),
-            error: Some("A folder name cannot be empty".to_owned()),
+            error: Some("A folder name cannot be empty"),
         },
         Dialog::Overwrite {
             kind: OpKind::Copy,

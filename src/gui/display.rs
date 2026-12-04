@@ -13,6 +13,11 @@ pub fn text(raw: &str) -> String {
     plain::escape(raw, DISPLAY_MAX)
 }
 
+/// [`text`] for what `value` formats to, without building that text first.
+pub fn text_fmt(value: &dyn std::fmt::Display) -> String {
+    plain::escape_display(value, DISPLAY_MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

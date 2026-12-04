@@ -87,8 +87,8 @@ fn body(
     match dialog {
         Dialog::Rename {
             from, to, error, ..
-        } => rename(ui, from, to, error.as_deref(), actions),
-        Dialog::NewFolder { name, error, .. } => new_folder(ui, name, error.as_deref(), actions),
+        } => rename(ui, from, to, *error, actions),
+        Dialog::NewFolder { name, error, .. } => new_folder(ui, name, *error, actions),
         Dialog::Overwrite {
             kind,
             existing,

@@ -110,11 +110,14 @@ pub(super) fn login_done(
                 .map(|panel| &panel.connection)
                 .chain(&state.connections)
                 .find(|c| c.id == conn_id)
-                .and_then(|c| c.login.clone());
+                .and_then(|c| c.login.as_ref());
+            let hit = [Side::Left, Side::Right].map(|side| {
+                let connection = &state.panels[side.index()].connection;
+                connection.id == conn_id || (login.is_some() && connection.login.as_ref() == login)
+            });
             let mut commands = Vec::new();
             for side in [Side::Left, Side::Right] {
-                let connection = &state.panels[side.index()].connection;
-                if connection.id == conn_id || (login.is_some() && connection.login == login) {
+                if hit[side.index()] {
                     commands.extend(nav::reload(state, side));
                 }
             }

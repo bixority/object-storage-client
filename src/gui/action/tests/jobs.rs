@@ -972,3 +972,45 @@ fn new_folder_cancel_closes_the_dialog() {
     assert_eq!(answer(&mut s, Answer::Cancel), vec![]);
     assert_eq!(s.dialog, None);
 }
+
+#[test]
+fn rename_opens_only_for_exactly_one_listed_selected_entry() {
+    let mut s = state();
+    update(
+        &mut s,
+        page(Side::Left, 1, true, vec![obj("a"), obj("b")], None),
+    );
+    act(&mut s, Action::Select(Side::Left, SelectOp::All));
+    assert_eq!(act(&mut s, Action::StartRename), vec![]);
+    assert_eq!(s.dialog, None);
+    // A selected key that is no longer listed does not count.
+    s.panels[0].selection.clear();
+    s.panels[0].selection.insert((false, "a".to_owned()));
+    s.panels[0].selection.insert((false, "gone".to_owned()));
+    act(&mut s, Action::StartRename);
+    assert!(matches!(
+        &s.dialog,
+        Some(Dialog::Rename { from, folder: false, .. }) if from == "a"
+    ));
+}
+
+#[test]
+fn proceed_after_the_worker_is_gone_closes_rename_and_new_folder() {
+    let mut s = one_selected();
+    act(&mut s, Action::StartRename);
+    act(&mut s, Action::DialogText("renamed".to_owned()));
+    update(&mut s, Msg::Event(Event::WorkerGone));
+    assert!(matches!(s.dialog, Some(Dialog::Rename { .. })));
+    assert_eq!(answer(&mut s, Answer::Proceed), vec![]);
+    assert_eq!(s.dialog, None);
+    assert_eq!(s.status, super::super::job::WORKER_GONE);
+
+    let mut s = one_selected();
+    act(&mut s, Action::StartNewFolder);
+    act(&mut s, Action::DialogText("fresh".to_owned()));
+    update(&mut s, Msg::Event(Event::WorkerGone));
+    assert!(matches!(s.dialog, Some(Dialog::NewFolder { .. })));
+    assert_eq!(answer(&mut s, Answer::Proceed), vec![]);
+    assert_eq!(s.dialog, None);
+    assert_eq!(s.status, super::super::job::WORKER_GONE);
+}

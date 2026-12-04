@@ -20,18 +20,25 @@ pub(super) fn list(side: Side, panel: &PanelState, token: Option<String>) -> Com
 /// Starts a fresh listing of `location`.
 pub(super) fn go(state: &mut AppState, side: Side, location: Location) -> Vec<Command> {
     let panel = &mut state.panels[side.index()];
+    // The address bar shows where the panel is, even if the listing fails.
+    panel.address_text = location.display();
+    panel.address_error = None;
+    panel.location = location;
+    relist(state, side)
+}
+
+/// Lists the panel's location again from the first page, leaving the address
+/// bar alone.
+fn relist(state: &mut AppState, side: Side) -> Vec<Command> {
+    let panel = &mut state.panels[side.index()];
     panel.seq += 1;
     panel.loading = true;
     panel.error = None;
-    panel.address_error = None;
     panel.next = None;
     panel.truncated = false;
     panel.selection.clear();
     panel.anchor = None;
     panel.cursor = None;
-    // The address bar shows where the panel is, even if the listing fails.
-    panel.address_text = location.display();
-    panel.location = location;
     vec![list(side, panel, None)]
 }
 
@@ -75,10 +82,7 @@ pub(super) fn open(state: &mut AppState, side: Side, name: &str) -> Vec<Command>
     if panel.stale() {
         return Vec::new();
     }
-    let is_folder = panel
-        .entries
-        .iter()
-        .any(|entry| entry.is_folder() && entry.name() == name);
+    let is_folder = Entry::find(&panel.entries, true, name).is_some();
     // A name like `..` has no child folder of its own: ignored.
     match panel.location.child_dir(name) {
         Some(child) if is_folder => go(state, side, child),
@@ -87,20 +91,16 @@ pub(super) fn open(state: &mut AppState, side: Side, name: &str) -> Vec<Command>
 }
 
 pub(super) fn refresh(state: &mut AppState, side: Side) -> Vec<Command> {
-    let location = state.panels[side.index()].location.clone();
-    go(state, side, location)
+    let panel = &mut state.panels[side.index()];
+    panel.address_text = panel.location.display();
+    panel.address_error = None;
+    relist(state, side)
 }
 
 /// Lists the panel's location again and keeps the text being typed in the
 /// address bar.
 pub(super) fn reload(state: &mut AppState, side: Side) -> Vec<Command> {
-    let panel = &state.panels[side.index()];
-    let (text, error) = (panel.address_text.clone(), panel.address_error.clone());
-    let commands = refresh(state, side);
-    let panel = &mut state.panels[side.index()];
-    panel.address_text = text;
-    panel.address_error = error;
-    commands
+    relist(state, side)
 }
 
 pub(super) fn load_more(state: &mut AppState, side: Side) -> Vec<Command> {
@@ -145,6 +145,11 @@ pub(super) fn page(
                 panel.entries.extend(page.entries);
             }
             panel.entries.sort_by(Entry::listing_order);
+            debug_assert!(
+                panel
+                    .entries
+                    .is_sorted_by(|a, b| Entry::listing_order(a, b).is_le())
+            );
             panel.next = page.next;
             let len = panel.entries.len();
             if len > MAX_ENTRIES || (len == MAX_ENTRIES && panel.next.is_some()) {
@@ -204,7 +209,7 @@ fn move_cursor(panel: &mut PanelState, motion: Motion, extend: bool) {
         return;
     }
     let last = panel.entries.len() - 1;
-    let position = |wanted: &EntryKey| panel.entries.iter().position(|e| e.is(wanted));
+    let position = |wanted: &EntryKey| panel.find(wanted);
     let current = panel
         .cursor
         .as_ref()
@@ -238,7 +243,7 @@ fn move_cursor(panel: &mut PanelState, motion: Motion, extend: bool) {
 
 /// Selects the rows between the anchor and `key`, in display order.
 fn range(panel: &mut PanelState, key: EntryKey) {
-    let position = |wanted: &EntryKey| panel.entries.iter().position(|e| e.is(wanted));
+    let position = |wanted: &EntryKey| panel.find(wanted);
     let bounds = panel.anchor.as_ref().and_then(position).zip(position(&key));
     let Some((from, to)) = bounds else {
         panel.selection.clear();

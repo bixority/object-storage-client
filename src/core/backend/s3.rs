@@ -27,7 +27,6 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
-use url::Url;
 
 /// Why a profile refuses a global `AWS_ENDPOINT_URL`. The SDK's SSO and STS
 /// clients honour it too, so the profile's tokens would go to the storage
@@ -766,6 +765,7 @@ impl Backend for S3Backend {
             prefixes,
             objects,
             next,
+            ..ListPage::default()
         })
     }
 
@@ -903,7 +903,7 @@ impl Backend for S3Backend {
     /// (the bucket is already ours, so the call is idempotent). Every other
     /// response is an error, including `BucketAlreadyExists`: another account
     /// owns that global name.
-    async fn create_bucket(&self, _url: &Url) -> Result<()> {
+    async fn create_bucket(&self, _path: &ObjectPath) -> Result<()> {
         let region = &self.region;
         let body = if region == "us-east-1" {
             Bytes::new()
@@ -942,7 +942,7 @@ impl Backend for S3Backend {
     /// probe that avoids the `ListBucket` payload: HTTP `200` means the bucket
     /// exists and `404` that it does not. A `403` (also the answer to a wrong
     /// key or signature) or `401` is an error: existence is unknown.
-    async fn bucket_exists(&self, _url: &Url) -> Result<bool> {
+    async fn bucket_exists(&self, _path: &ObjectPath) -> Result<bool> {
         let request = self.bucket_request(Method::HEAD, Bytes::new()).await?;
         let response = send_signed(self.http.get()?, request).await?;
         bucket_exists_from_response(response, "S3").await
@@ -1020,6 +1020,7 @@ mod tests {
     use crate::backend::stub::{Reply, Request, serve, serve_cut};
     use crate::codec::Transfer;
     use object_store::ObjectStoreExt;
+    use url::Url;
 
     /// A backend for bucket `bkt` that talks to the stub at `base`.
     fn stubbed(base: &str) -> S3Backend {
@@ -1047,8 +1048,9 @@ mod tests {
 
     async fn create(status: u16, body: String) -> (Result<()>, Vec<Request>) {
         let stub = serve(vec![Reply::new(status, body)]).await;
-        let url = Url::parse("s3://bkt").expect("url");
-        let result = stubbed(&stub.base).create_bucket(&url).await;
+        let result = stubbed(&stub.base)
+            .create_bucket(&ObjectPath::default())
+            .await;
         (result, stub.requests())
     }
 
@@ -1102,8 +1104,12 @@ mod tests {
         let transport = backend.http.transport();
         assert!(transport.allow_invalid_certificates);
         assert!(transport.allow_http, "an http endpoint allows http");
-        let url = Url::parse("s3://bkt").expect("url");
-        assert!(backend.bucket_exists(&url).await.expect("exists"));
+        assert!(
+            backend
+                .bucket_exists(&ObjectPath::default())
+                .await
+                .expect("exists")
+        );
         assert_eq!(
             proxy.requests()[0].line,
             "HEAD http://bucket.invalid:9/bkt HTTP/1.1"
@@ -1970,8 +1976,10 @@ mod tests {
     async fn create_bucket_uses_the_profile_region() {
         let stub = serve(vec![Reply::new(200, "")]).await;
         let (_dir, backend) = dev_backend("dev", &[("S3_ENDPOINT", stub.base.as_str())]);
-        let url = Url::parse("s3://bkt").expect("url");
-        backend.create_bucket(&url).await.expect("create");
+        backend
+            .create_bucket(&ObjectPath::default())
+            .await
+            .expect("create");
         let requests = stub.requests();
         assert_eq!(requests.len(), 1);
         let body = String::from_utf8_lossy(&requests[0].body);

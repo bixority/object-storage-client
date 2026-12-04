@@ -1,6 +1,8 @@
+#[cfg(feature = "gui")]
+use crate::backend::DirEntry;
 use crate::backend::{Backend, body_stream};
 use crate::codec::{
-    ByteStream, CallerContext, Codec, Location, Plain, Resolved, Transfer, same_name,
+    ByteStream, CallerContext, Codec, Listing, Location, Plain, Resolved, Transfer, same_name,
 };
 #[cfg(feature = "encryption")]
 use crate::encryption::{EncryptionConfig, Envelope};
@@ -124,6 +126,17 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Runs `f` on the blocking pool. A task that panicked or was cancelled is an
+/// [`Error::Generic`] saying that the `what` task failed.
+pub(crate) async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Generic(format!("{what} task failed: {e}")))
+}
+
 /// Metadata for an object in storage.
 ///
 /// Returned by [`Client::get_object_metadata`]. For encrypted objects,
@@ -153,6 +166,33 @@ pub struct ObjectMetadata {
     pub version: Option<String>,
     /// Encryption details, or `None` for plain objects.
     pub encryption: Option<EncryptionInfo>,
+}
+
+impl ObjectMetadata {
+    /// The metadata of a HEAD answer (or of the encrypted codec's header
+    /// read): `meta` and the `Content-Type` of
+    /// `attributes`. `size_bytes` and `encryption` are the codec's, since
+    /// they differ for an encrypted object; `stored_size_bytes` is
+    /// `meta.size`.
+    pub(crate) fn from_head(
+        meta: object_store::ObjectMeta,
+        attributes: &object_store::Attributes,
+        size_bytes: u64,
+        encryption: Option<EncryptionInfo>,
+    ) -> Self {
+        Self {
+            location: meta.location.into(),
+            last_modified: meta.last_modified,
+            size_bytes,
+            stored_size_bytes: meta.size,
+            content_type: attributes
+                .get(&object_store::Attribute::ContentType)
+                .map(|v| v.as_ref().to_owned()),
+            e_tag: meta.e_tag,
+            version: meta.version,
+            encryption,
+        }
+    }
 }
 
 /// Envelope details of an encrypted object.
@@ -336,23 +376,16 @@ impl<C: Codec> Client<C> {
         }
     }
 
-    /// Resolves the prefix of a recursive delete, refusing the inputs that
-    /// would delete everything the process may delete. It never deletes.
+    /// Resolves the prefix of a recursive delete, refusing an empty URL, which
+    /// would delete everything the process may delete ([`delete_root`] refuses
+    /// the file system root). It never deletes.
     fn resolve_delete_prefix(&self, url: &str) -> Result<Resolved> {
         if url.trim().is_empty() {
             return Err(Error::InvalidInput(
                 "delete_by_prefix needs a non-empty URL".into(),
             ));
         }
-        let r = self.resolve_checked(url, Dots::Everywhere, false)?;
-        // A root (`/`, or a drive root on Windows) has no parent.
-        if r.loc.url.scheme() == "file" && crate::backend::fs_path(&r.loc.path)?.parent().is_none()
-        {
-            return Err(Error::InvalidInput(
-                "delete_by_prefix refuses the file system root".into(),
-            ));
-        }
-        Ok(r)
+        self.resolve_checked(url, Dots::Everywhere, false)
     }
 
     /// Resolves both ends of a copy or move, sharing one backend between URLs
@@ -572,7 +605,7 @@ impl<C: Codec> Client<C> {
         if r.loc.url.scheme() == "file" {
             // object_store's local listing follows symlinked directories, so a
             // link below the prefix would redirect the deletes outside it.
-            return local_delete::delete_by_prefix(r.loc.path).await;
+            return local_delete::delete_by_prefix(delete_root(&r.loc.path)?).await;
         }
         delete_listed(r.backend.store(), r.loc.path).await
     }
@@ -588,7 +621,10 @@ impl<C: Codec> Client<C> {
     /// - The scheme is unsupported.
     /// - There is an error listing objects from the store.
     pub async fn list(&self, url: &str) -> Result<Vec<String>> {
-        self.list_stream(url)?.try_collect().await
+        self.listing(url)?
+            .map_ok(|(name, _)| name)
+            .try_collect()
+            .await
     }
 
     /// Streams the names of the objects under the given URL prefix, relative
@@ -599,16 +635,23 @@ impl<C: Codec> Client<C> {
     ///
     /// Returns an error if the URL is invalid or the scheme is unsupported;
     /// listing errors come as stream items.
-    pub fn list_stream(&self, url: &str) -> Result<BoxStream<'static, Result<String>>> {
-        Ok(self.list_meta_stream(url)?.map_ok(|(name, _)| name).boxed())
+    pub fn list_stream(&self, url: &str) -> Result<Listing<String>> {
+        Ok(self.listing(url)?.map_ok(|(name, _)| name).boxed())
     }
 
     /// [`Self::list_stream`] with each object's listed size in bytes (for an
     /// encrypted object the stored size, which is not authenticated).
-    pub(crate) fn list_meta_stream(
+    #[cfg(feature = "cli")]
+    pub(crate) fn list_meta_stream(&self, url: &str) -> Result<Listing<(String, u64)>> {
+        Ok(self.listing(url)?.boxed())
+    }
+
+    /// The names and sizes under `url`, unboxed; the callers box it once or
+    /// collect it as it is.
+    fn listing(
         &self,
         url: &str,
-    ) -> Result<BoxStream<'static, Result<(String, u64)>>> {
+    ) -> Result<impl Stream<Item = Result<(String, u64)>> + Send + use<C>> {
         let r = self.resolve_prefix(url)?;
         let (store, path) = (r.backend.store(), r.loc.path);
         Ok(relative_listing(store.list(Some(&path)), path))
@@ -619,7 +662,7 @@ impl<C: Codec> Client<C> {
     /// `next` from an earlier page; stores without paged listing return one
     /// complete page, and an empty one for a token. A missing directory is an
     /// empty page. The order is the store's. For `file://`, symlinks are not
-    /// folders or objects: their names are in `links`.
+    /// folders or objects: they are `Link` entries.
     ///
     /// A provider root (`s3://`, `gs://`, `az://` and the other bucket schemes
     /// with no bucket) lists the buckets or containers of the credentials as
@@ -639,14 +682,17 @@ impl<C: Codec> Client<C> {
             if page_token.is_some() {
                 return Ok(DirPage::default());
             }
+            let buckets = self.registry.list_buckets(scheme).await?;
             return Ok(DirPage {
-                folders: self.registry.list_buckets(scheme).await?,
-                ..DirPage::default()
+                entries: buckets
+                    .into_iter()
+                    .map(|name| DirEntry::Folder { name })
+                    .collect(),
+                next: None,
             });
         }
         let r = self.resolve_url(loc)?;
         let path = r.loc.path;
-        let first = page_token.is_none();
         let listed = match r.backend.list_page(&path, max, page_token.clone()).await {
             Err(_) if self.registry.evict_for_learned_region(&r.loc.url) => {
                 // S3 named the bucket's region: retry once with a backend that
@@ -656,35 +702,30 @@ impl<C: Codec> Client<C> {
             }
             other => other?,
         };
-        let next = listed.next;
-        let links = if first && r.backend.scheme() == "file" {
-            local_links(crate::backend::fs_path(&path)?).await?
-        } else {
-            Vec::new()
-        };
-        let folders = listed
-            .prefixes
-            .iter()
-            .filter_map(|p| relative_str(p, &path).map(str::to_owned))
-            .collect();
-        let objects = listed
-            .objects
-            .into_iter()
-            .filter_map(|o| {
-                relative_str(&o.location, &path).map(|name| DirObject {
+        let mut entries =
+            Vec::with_capacity(listed.prefixes.len() + listed.objects.len() + listed.links.len());
+        entries.extend(
+            listed
+                .prefixes
+                .iter()
+                .filter_map(|p| relative_str(p, &path))
+                .map(|name| DirEntry::Folder {
                     name: name.to_owned(),
-                    size: o.size,
-                    modified: o.modified,
-                    state: o.state,
-                    class: o.class,
-                })
+                }),
+        );
+        entries.extend(listed.objects.into_iter().filter_map(|o| {
+            relative_str(&o.location, &path).map(|name| DirEntry::Object {
+                name: name.to_owned(),
+                size: o.size,
+                modified: o.modified,
+                state: o.state,
+                class: o.class,
             })
-            .collect();
+        }));
+        entries.extend(listed.links.into_iter().map(|name| DirEntry::Link { name }));
         Ok(DirPage {
-            folders,
-            objects,
-            links,
-            next,
+            entries,
+            next: listed.next,
         })
     }
 
@@ -786,7 +827,7 @@ impl<C: Codec> Client<C> {
     ///   already existing.
     pub async fn create_bucket(&self, url: &str) -> Result<()> {
         let r = self.resolve_prefix(url)?;
-        r.backend.create_bucket(&r.loc.url).await
+        r.backend.create_bucket(&r.loc.path).await
     }
 
     /// Returns whether the bucket / container identified by `url` exists.
@@ -812,7 +853,7 @@ impl<C: Codec> Client<C> {
     /// - The backend fails for a reason other than the bucket not existing.
     pub async fn bucket_exists(&self, url: &str) -> Result<bool> {
         let r = self.resolve_prefix(url)?;
-        r.backend.bucket_exists(&r.loc.url).await
+        r.backend.bucket_exists(&r.loc.path).await
     }
 
     /// Copies an object from one URL to another.
@@ -1503,69 +1544,68 @@ fn check_dot_segments(raw: &str, is_url: bool) -> Result<()> {
     Ok(())
 }
 
-/// One page of [`Client::list_dir`].
+/// One page of [`Client::list_dir`]: folders, then objects, then symlinks.
 #[cfg(feature = "gui")]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DirPage {
-    pub(crate) folders: Vec<String>,
-    pub(crate) objects: Vec<DirObject>,
-    /// The symlinks of a `file://` directory; empty for other stores.
-    pub(crate) links: Vec<String>,
+    pub(crate) entries: Vec<DirEntry>,
     /// The token for the next page; `None` on the last one.
     pub(crate) next: Option<String>,
 }
 
-/// The names of the symlinks directly in the directory `dir`, without the
-/// names a listing hides. A missing path, or one that is not a directory, has
-/// none.
-#[cfg(feature = "gui")]
-async fn local_links(dir: std::path::PathBuf) -> Result<Vec<String>> {
-    tokio::task::spawn_blocking(move || {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(Vec::new());
-            }
-            Err(e) => return Err(Error::Io(e)),
-        };
-        let mut links = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            // An entry removed since the read is skipped, as listings do.
-            match entry.file_type() {
-                Ok(kind) if kind.is_symlink() => {}
-                Ok(_) => continue,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(Error::Io(e)),
-            }
-            if let Some(name) = entry.file_name().to_str()
-                && local_delete::is_listed_name(name)
-            {
-                links.push(name.to_owned());
-            }
-        }
-        Ok(links)
-    })
-    .await
-    .map_err(|e| Error::Generic(format!("list_dir task failed: {e}")))?
+/// An object row of a [`DirPage`], borrowed, for tests.
+#[cfg(all(test, feature = "gui"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ObjectRow<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) size: u64,
+    pub(crate) state: crate::backend::ObjectState,
+    pub(crate) class: Option<&'a str>,
 }
 
-/// An object listed by [`Client::list_dir`].
-#[cfg(feature = "gui")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DirObject {
-    pub(crate) name: String,
-    pub(crate) size: u64,
-    pub(crate) modified: chrono::DateTime<chrono::Utc>,
-    /// Whether it can be read now; stores that do not report it say `Online`.
-    pub(crate) state: crate::backend::ObjectState,
-    /// The storage class or access tier, when the store reports one.
-    pub(crate) class: Option<String>,
+/// The rows of a page by kind, in page order, for tests.
+#[cfg(all(test, feature = "gui"))]
+impl DirPage {
+    pub(crate) fn folders(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter_map(|e| match e {
+                DirEntry::Folder { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn objects(&self) -> Vec<ObjectRow<'_>> {
+        self.entries
+            .iter()
+            .filter_map(|e| match e {
+                DirEntry::Object {
+                    name,
+                    size,
+                    state,
+                    class,
+                    ..
+                } => Some(ObjectRow {
+                    name,
+                    size: *size,
+                    state: *state,
+                    class: class.as_deref(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn links(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter_map(|e| match e {
+                DirEntry::Link { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// The name of `location` relative to `prefix`, or `None` when it is not
@@ -1581,20 +1621,40 @@ fn relative_str<'a>(location: &'a ObjectPath, prefix: &ObjectPath) -> Option<&'a
     (!rest.is_empty()).then_some(rest)
 }
 
+/// The directory a recursive `file://` delete starts at, refusing the file
+/// system root: a root (`/`, or a drive root on Windows) has no parent.
+fn delete_root(path: &ObjectPath) -> Result<std::path::PathBuf> {
+    let root = crate::backend::fs_path(path)?;
+    if root.parent().is_none() {
+        return Err(Error::InvalidInput(
+            "delete_by_prefix refuses the file system root".into(),
+        ));
+    }
+    Ok(root)
+}
+
 /// Maps a metadata listing to the names strictly below `prefix` and the
 /// listed sizes.
 fn relative_listing(
     listing: BoxStream<'static, object_store::Result<object_store::ObjectMeta>>,
     prefix: ObjectPath,
-) -> BoxStream<'static, Result<(String, u64)>> {
+) -> impl Stream<Item = Result<(String, u64)>> + Send + 'static {
     listing
         .try_filter_map(move |meta| {
-            std::future::ready(Ok(
-                relative_str(&meta.location, &prefix).map(|name| (name.to_owned(), meta.size))
-            ))
+            let Some(name) = relative_str(&meta.location, &prefix) else {
+                return std::future::ready(Ok(None));
+            };
+            let size = meta.size;
+            // With no prefix the name is the whole location: take its buffer.
+            // Otherwise copy, so a collected name carries no spare capacity.
+            let name = if prefix.as_ref().is_empty() {
+                String::from(meta.location)
+            } else {
+                name.to_owned()
+            };
+            std::future::ready(Ok(Some((name, size))))
         })
         .map_err(Error::from)
-        .boxed()
 }
 
 /// Refuses an http(s) URL that names a `WebDAV` collection: a delete of it
@@ -1682,10 +1742,9 @@ async fn delete_batch(
 /// Deletes the keys strictly below `prefix`. A key already gone counts as
 /// deleted; any other error stops the run.
 async fn delete_listed(store: &dyn ObjectStore, prefix: ObjectPath) -> Result<()> {
-    let owned = prefix.clone();
     let paths = store
         .list(Some(&prefix))
-        .try_filter(move |meta| std::future::ready(relative_str(&meta.location, &owned).is_some()))
+        .try_filter(move |meta| std::future::ready(relative_str(&meta.location, &prefix).is_some()))
         .map_ok(|meta| meta.location);
     let mut deleted = store.delete_stream(paths.boxed());
     while let Some(result) = deleted.next().await {
@@ -1916,11 +1975,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn blocking_reports_a_panicked_task_by_name() {
+        assert_eq!(blocking("thing", || 7).await.expect("ran"), 7);
+        let err = blocking("thing", || -> u8 { panic!("boom") })
+            .await
+            .expect_err("panicked");
+        assert!(
+            matches!(&err, Error::Generic(m) if m.starts_with("thing task failed: ")),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn delete_prefix_guard_refuses_empty_and_root_inputs() {
         let client = client();
         for bad in ["", "  ", "\t\n", "file:///", "file://localhost/", "/"] {
-            let err = client.resolve_delete_prefix(bad).err();
+            let err = client
+                .resolve_delete_prefix(bad)
+                .and_then(|r| delete_root(&r.loc.path))
+                .err();
             assert!(
                 matches!(err, Some(Error::InvalidInput(_))),
                 "{bad:?}: {err:?}"
@@ -1932,7 +2006,10 @@ mod tests {
     #[test]
     fn delete_prefix_guard_refuses_drive_roots() {
         for bad in [r"C:\", "file:///C:/", "file:///x"] {
-            let err = client().resolve_delete_prefix(bad).err();
+            let err = client()
+                .resolve_delete_prefix(bad)
+                .and_then(|r| delete_root(&r.loc.path))
+                .err();
             assert!(
                 matches!(err, Some(Error::InvalidInput(_))),
                 "{bad:?}: {err:?}"
@@ -1948,6 +2025,8 @@ mod tests {
             .resolve_delete_prefix(url.as_str())
             .expect("accepted");
         assert!(r.loc.path.as_ref().ends_with('p'), "{:?}", r.loc.path);
+        let root = delete_root(&r.loc.path).expect("accepted");
+        assert!(root.ends_with("p"), "{root:?}");
     }
 
     #[test]
@@ -2168,6 +2247,17 @@ mod tests {
             .expect("names");
         // The sizes are the listed ones: the length of the whole key.
         assert_eq!(names, [("a".to_owned(), 3), ("b".to_owned(), 3)]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_prefix_lists_whole_keys() {
+        let store = ListingStore::new(None, None);
+        let names: Vec<_> = relative_listing(store.list(None), ObjectPath::default())
+            .try_collect()
+            .await
+            .expect("names");
+        assert_eq!(names.first(), Some(&("p".to_owned(), 1)));
+        assert!(names.contains(&("q/x".to_owned(), 3)), "{names:?}");
     }
 
     fn hostile_source() -> String {
@@ -2608,7 +2698,10 @@ mod tests {
                 .with_s3_profile("dev")
                 .expect("profile");
             assert_eq!(
-                c.list_dir("s3:///", None, 10).await.expect("list").folders,
+                c.list_dir("s3:///", None, 10)
+                    .await
+                    .expect("list")
+                    .folders(),
                 ["a"]
             );
             let headers = stub.requests()[0].headers.to_ascii_lowercase();
@@ -2631,7 +2724,10 @@ mod tests {
                     ("GOOGLE_BEARER_TOKEN", "tok"),
                     ("GOOGLE_CLOUD_PROJECT", "p"),
                 ]));
-                assert_eq!(c.list_dir(root, None, 1).await.expect(root).folders, ["g"]);
+                assert_eq!(
+                    c.list_dir(root, None, 1).await.expect(root).folders(),
+                    ["g"]
+                );
             }
             let body = "<EnumerationResults><Containers><Container><Name>z</Name></Container>\
                         </Containers><NextMarker /></EnumerationResults>";
@@ -2644,7 +2740,10 @@ mod tests {
                     ("AZURE_STORAGE_ENDPOINT", &endpoint),
                     ("AZURE_ALLOW_HTTP", "true"),
                 ]));
-                assert_eq!(c.list_dir(root, None, 1).await.expect(root).folders, ["z"]);
+                assert_eq!(
+                    c.list_dir(root, None, 1).await.expect(root).folders(),
+                    ["z"]
+                );
             }
         }
 
@@ -2653,8 +2752,8 @@ mod tests {
             for root in ["s3://", "s3:///"] {
                 let (c, stub) = root_client().await;
                 let page = c.list_dir(root, None, 1).await.expect("list");
-                assert_eq!(page.folders, ["a", "b"], "{root}");
-                assert!(page.objects.is_empty() && page.links.is_empty());
+                assert_eq!(page.folders(), ["a", "b"], "{root}");
+                assert_eq!(page.entries.len(), 2);
                 assert_eq!(page.next, None);
                 assert_eq!(stub.requests().len(), 1);
                 assert_eq!(c.backend_count(), 0, "nothing is cached");
@@ -2702,11 +2801,11 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned())),
             ));
             let page = c.list_dir("s3://bkt/d/", None, 3).await.expect("list");
-            assert_eq!(page.folders, ["sub"]);
+            assert_eq!(page.folders(), ["sub"]);
             let seen: Vec<_> = page
-                .objects
+                .objects()
                 .iter()
-                .map(|o| (o.name.as_str(), o.size, o.state, o.class.as_deref()))
+                .map(|o| (o.name, o.size, o.state, o.class))
                 .collect();
             assert_eq!(
                 seen,
@@ -2759,7 +2858,7 @@ mod tests {
             ])
             .await;
             let page = c.list_dir("s3://bkt/d/", None, 10).await.expect("list");
-            assert_eq!(page.objects.len(), 1);
+            assert_eq!(page.objects().len(), 1);
             let requests = stub.requests();
             assert_eq!(requests.len(), 2);
             let auth = |i: usize| {
@@ -2880,11 +2979,11 @@ mod tests {
                 .map(|(k, v)| (k.to_owned(), v.to_owned())),
             ));
             let page = c.list_dir("az://c/d/", None, 3).await.expect("list");
-            assert_eq!(page.folders, ["sub"]);
+            assert_eq!(page.folders(), ["sub"]);
             let seen: Vec<_> = page
-                .objects
+                .objects()
                 .iter()
-                .map(|o| (o.name.as_str(), o.state, o.class.as_deref()))
+                .map(|o| (o.name, o.state, o.class))
                 .collect();
             assert_eq!(
                 seen,
@@ -2918,12 +3017,13 @@ mod tests {
                 .list_dir(&dir_url(t.path()), None, 10)
                 .await
                 .expect("list");
-            let mut folders = page.folders.clone();
-            folders.sort();
+            let mut folders = page.folders();
+            folders.sort_unstable();
             assert_eq!(folders, ["a", "b"]);
-            assert_eq!(page.objects.len(), 1, "{page:?}");
-            assert_eq!(page.objects[0].name, "c.txt");
-            assert_eq!(page.objects[0].size, 3);
+            let objects = page.objects();
+            assert_eq!(objects.len(), 1, "{page:?}");
+            assert_eq!(objects[0].name, "c.txt");
+            assert_eq!(objects[0].size, 3);
             assert_eq!(page.next, None);
         }
 
@@ -2942,12 +3042,9 @@ mod tests {
             let dir = dir_url(t.path());
             let c = client();
             let page = c.list_dir(&dir, None, 10).await.expect("list");
-            assert_eq!(page.objects.len(), names.len(), "{page:?}");
-            for o in &page.objects {
-                let got = c
-                    .get(&child_url(&dir, [o.name.as_str()]))
-                    .await
-                    .expect("get");
+            assert_eq!(page.objects().len(), names.len(), "{page:?}");
+            for o in page.objects() {
+                let got = c.get(&child_url(&dir, [o.name])).await.expect("get");
                 assert_eq!(got.as_ref(), o.name.as_bytes());
             }
         }
@@ -2965,11 +3062,11 @@ mod tests {
                 .list_dir(&dir_url(&t.path().join("top")), None, 10)
                 .await
                 .expect("list");
-            assert_eq!(page.folders, ["sub"]);
-            let objects: Vec<_> = page.objects.iter().map(|o| o.name.as_str()).collect();
+            assert_eq!(page.folders(), ["sub"]);
+            let objects: Vec<_> = page.objects().iter().map(|o| o.name).collect();
             assert_eq!(objects, ["real.txt"]);
-            let mut links = page.links.clone();
-            links.sort();
+            let mut links = page.links();
+            links.sort_unstable();
             assert_eq!(links, ["data", "f"]);
         }
 
@@ -2987,10 +3084,7 @@ mod tests {
             write(t.path(), "c.txt", b"abc");
             let url = dir_url(t.path()) + "c.txt";
             let page = client().list_dir(&url, None, 10).await.expect("ok");
-            assert!(
-                page.folders.is_empty() && page.objects.is_empty(),
-                "{page:?}"
-            );
+            assert!(page.entries.is_empty(), "{page:?}");
         }
 
         #[tokio::test]

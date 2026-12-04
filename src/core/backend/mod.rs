@@ -36,7 +36,7 @@ pub use body::body_stream;
 #[cfg(feature = "gui")]
 pub use connector::http_client;
 use connector::{BoundedConnector, BucketClient, ClientCache, SharedConnector, Transport};
-pub use local::fs_path;
+pub use local::{fs_path, is_listed_name};
 use object_store::aws::AwsCredentialProvider;
 #[cfg(feature = "azure")]
 use object_store::azure::AzureCredentialProvider;
@@ -386,7 +386,8 @@ pub trait Backend: std::any::Any + Send + Sync {
     /// and an empty one for a token; a missing directory is an empty page.
     ///
     /// The default lists through the store and reports every object
-    /// [`ObjectState::Online`]; S3 and Azure override it to report archives.
+    /// [`ObjectState::Online`]; S3 and Azure override it to report archives, and
+    /// `file://` overrides it to name its symlinks in `links` from the same walk.
     ///
     /// # Errors
     ///
@@ -419,19 +420,22 @@ pub trait Backend: std::any::Any + Send + Sync {
         Ok(false)
     }
 
-    /// Create the bucket / container identified by `url`.
+    /// Create the bucket / container this backend serves. `path` is the
+    /// resolved path of the bucket URL; only `file://` reads it, as the
+    /// directory to create.
     ///
     /// Defaults to [`Error::BucketCreationUnsupported`]; providers that support
     /// it override this.
-    async fn create_bucket(&self, _url: &Url) -> Result<()> {
+    async fn create_bucket(&self, _path: &ObjectPath) -> Result<()> {
         Err(Error::BucketCreationUnsupported(self.scheme().to_string()))
     }
 
-    /// Whether the bucket / container identified by `url` exists.
+    /// Whether the bucket / container this backend serves exists. `path` is
+    /// the resolved path of the bucket URL; only `file://` reads it.
     ///
     /// Defaults to [`Error::BucketExistenceUnsupported`]; providers that support
     /// it override this.
-    async fn bucket_exists(&self, _url: &Url) -> Result<bool> {
+    async fn bucket_exists(&self, _path: &ObjectPath) -> Result<bool> {
         Err(Error::BucketExistenceUnsupported(self.scheme().to_string()))
     }
 
@@ -782,15 +786,10 @@ pub async fn list_through_store<B: Backend + ?Sized>(
         objects: listed
             .objects
             .into_iter()
-            .map(|m| ListedObject {
-                location: m.location,
-                size: m.size,
-                modified: m.last_modified,
-                state: ObjectState::Online,
-                class: None,
-            })
+            .map(ListedObject::online)
             .collect(),
         next,
+        ..ListPage::default()
     })
 }
 
@@ -818,12 +817,54 @@ pub struct ListedObject {
     pub class: Option<String>,
 }
 
+#[cfg(feature = "gui")]
+impl ListedObject {
+    /// An object of a store that reports no state: always readable.
+    #[must_use]
+    pub fn online(meta: ObjectMeta) -> Self {
+        Self {
+            location: meta.location,
+            size: meta.size,
+            modified: meta.last_modified,
+            state: ObjectState::Online,
+            class: None,
+        }
+    }
+}
+
+/// One row of a directory listing, as [`Client::list_dir`](crate::Client) and
+/// the GUI show it. Names are raw: views format them with `display::text`.
+#[cfg(feature = "gui")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirEntry {
+    Folder {
+        name: String,
+    },
+    Object {
+        name: String,
+        size: u64,
+        modified: chrono::DateTime<chrono::Utc>,
+        /// Whether it can be read now; stores that do not report it say
+        /// `Online`.
+        state: ObjectState,
+        /// The S3 storage class or Azure access tier, when listed.
+        class: Option<String>,
+    },
+    /// A symlink of a `file://` folder, acted on as the link itself.
+    Link {
+        name: String,
+    },
+}
+
 /// One page of [`Backend::list_page`].
 #[cfg(feature = "gui")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListPage {
     pub prefixes: Vec<ObjectPath>,
     pub objects: Vec<ListedObject>,
+    /// The names of the symlinks of a `file://` directory; empty for other
+    /// stores.
+    pub links: Vec<String>,
     pub next: Option<String>,
 }
 

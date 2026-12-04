@@ -501,9 +501,15 @@ mod tests {
         let registry = StoreRegistry::with_vars(vars);
         let url = Url::parse("s3://bkt").expect("url");
         let backend = registry.backend(&url).expect("resolve");
-        let err = backend.bucket_exists(&url).await.expect_err("302");
+        let err = backend
+            .bucket_exists(&ObjectPath::default())
+            .await
+            .expect_err("302");
         assert!(err.to_string().contains("302"), "{err}");
-        let err = backend.create_bucket(&url).await.expect_err("302");
+        let err = backend
+            .create_bucket(&ObjectPath::default())
+            .await
+            .expect_err("302");
         assert!(err.to_string().contains("302"), "{err}");
         assert_eq!(first.requests().len(), 2);
         assert!(target.requests().is_empty());

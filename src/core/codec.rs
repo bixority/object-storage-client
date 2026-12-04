@@ -28,6 +28,9 @@ pub type CallerContext = BTreeMap<String, String>;
 /// A boxed stream of byte chunks.
 pub type ByteStream = BoxStream<'static, Result<Bytes>>;
 
+/// A boxed stream of listing results; see [`Client::list_stream`].
+pub(crate) type Listing<T> = BoxStream<'static, Result<T>>;
+
 pub(crate) mod sealed {
     use super::{
         Backend, ByteStream, Bytes, CallerContext, GetResult, ObjectMetadata, ObjectPath, Result,
@@ -202,22 +205,13 @@ impl sealed::CodecImpl for Plain {
         };
 
         let result = backend.store().get_opts(&loc.path, options).await?;
-        let content_type = result
-            .attributes
-            .get(&Attribute::ContentType)
-            .map(|value| value.as_ref().to_string());
-        let meta = result.meta;
-
-        Ok(ObjectMetadata {
-            location: meta.location.to_string(),
-            last_modified: meta.last_modified,
-            size_bytes: meta.size,
-            stored_size_bytes: meta.size,
-            content_type,
-            e_tag: meta.e_tag,
-            version: meta.version,
-            encryption: None,
-        })
+        let size = result.meta.size;
+        Ok(ObjectMetadata::from_head(
+            result.meta,
+            &result.attributes,
+            size,
+            None,
+        ))
     }
 
     async fn copy(&self, src: &Resolved, dst: &Resolved, how: Transfer) -> Result<()> {
@@ -574,7 +568,7 @@ async fn refuse_special_source(src: &Resolved) -> Result<()> {
     let Some(path) = src.backend.local_path(&src.loc.path)? else {
         return Ok(());
     };
-    tokio::task::spawn_blocking(move || {
+    crate::client::blocking("Local stat", move || {
         match std::fs::symlink_metadata(&path) {
             // A source that cannot be examined is left to the read to report.
             Ok(m) if !(m.is_file() || m.is_symlink()) => Err(Error::InvalidInput(format!(
@@ -584,8 +578,7 @@ async fn refuse_special_source(src: &Resolved) -> Result<()> {
             _ => Ok(()),
         }
     })
-    .await
-    .map_err(|e| Error::Generic(format!("Local stat task failed: {e}")))?
+    .await?
 }
 
 /// Whether a `file` move may be a plain `rename(2)`: the source is a regular
@@ -643,9 +636,8 @@ pub(crate) async fn server_side_copy(
             src.backend.local_path(&src.loc.path)?,
             dst.backend.local_path(&dst.loc.path)?,
         ) {
-            let plain = tokio::task::spawn_blocking(move || plain_rename(&from, &to))
-                .await
-                .map_err(|e| Error::Generic(format!("Local stat task failed: {e}")))?;
+            let plain =
+                crate::client::blocking("Local stat", move || plain_rename(&from, &to)).await?;
             if !plain {
                 return Ok(false);
             }

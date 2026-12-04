@@ -518,7 +518,7 @@ mod tests {
                 .list_dir("s3:///", None, 10)
                 .await
                 .expect("list")
-                .folders,
+                .folders(),
             ["a"]
         );
     }
@@ -568,7 +568,7 @@ mod tests {
             assert_eq!(after.connections[0].label, "AWS · clbx · keys");
             let client = after.connections[0].client().expect("client");
             let listed = client.list_dir("s3:///", None, 10).await;
-            assert_eq!(listed.expect(keys_in).folders, ["a"]);
+            assert_eq!(listed.expect(keys_in).folders(), ["a"]);
             let headers = stub.requests()[0].headers.to_ascii_lowercase();
             assert!(
                 headers.contains("credential=akidclbx/") && headers.contains("/eu-north-1/s3/"),

@@ -1,7 +1,6 @@
 //! State shared by the GUI.
 
 use super::location::Location;
-use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,26 +64,9 @@ impl Side {
 /// name. A folder and an object may share a name.
 pub(crate) type EntryKey = (bool, String);
 
-/// A listed row. Names are raw: views format them with `display::text`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Entry {
-    Folder {
-        name: String,
-    },
-    Object {
-        name: String,
-        size: u64,
-        modified: DateTime<Utc>,
-        /// Whether it can be read now.
-        state: ObjectState,
-        /// The S3 storage class or Azure access tier, when listed.
-        class: Option<String>,
-    },
-    /// A symlink of a `file://` folder, acted on as the link itself.
-    Link {
-        name: String,
-    },
-}
+/// A listed row. Names are raw: views format them with `display::text`. The
+/// enum is the one the backend's listing builds.
+pub use crate::backend::DirEntry as Entry;
 
 /// Why an object in `state` cannot be copied yet, or `None` when it is
 /// online. `class` is the S3 storage class or Azure access tier; the Azure

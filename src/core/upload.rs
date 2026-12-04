@@ -608,7 +608,7 @@ mod local {
         let (source_mode, source_path, moving) =
             (opts.source_mode, opts.source_path.clone(), opts.move_source);
         // The closure owns the guard, so a dropped future cannot leak the file.
-        let (file, mut staging, last) = tokio::task::spawn_blocking(move || {
+        let (file, mut staging, last) = crate::client::blocking("Local write", move || {
             // A regular file keeps its mode; a symlink is replaced, never
             // followed, and counts as a new file; nothing else is touched.
             let existing = match std::fs::symlink_metadata(&target) {
@@ -637,8 +637,7 @@ mod local {
             );
             create_staging(&target, create).map(|(f, s)| (f, s, last))
         })
-        .await
-        .map_err(|e| Error::Generic(format!("Local write task failed: {e}")))??;
+        .await??;
         let staged = staging.path().to_owned();
 
         // Network chunks are small (a TLS record is 16 KiB): buffer them so a
@@ -695,13 +694,12 @@ mod local {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::client::blocking("Local write", move || {
             std::fs::File::open(&parent)
                 .and_then(|dir| dir.sync_all())
                 .map_err(|e| io_err(&e, "sync directory", &parent))
         })
-        .await
-        .map_err(|e| Error::Generic(format!("Local write task failed: {e}")))?
+        .await?
     }
 
     #[cfg(not(unix))]

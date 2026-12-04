@@ -410,6 +410,7 @@ impl Backend for AzureBackend {
             prefixes,
             objects,
             next,
+            ..ListPage::default()
         })
     }
 
@@ -419,7 +420,7 @@ impl Backend for AzureBackend {
     /// HTTP 409 with the `x-ms-error-code` `ContainerAlreadyExists` means the
     /// container is already ours (success). Any other 409, such as
     /// `ContainerBeingDeleted`, is an error.
-    async fn create_bucket(&self, _url: &Url) -> Result<()> {
+    async fn create_bucket(&self, _path: &ObjectPath) -> Result<()> {
         let request = self.container_request(Method::PUT).await?;
         let response = send_signed(self.http.get()?, request).await?;
         let status = response.status();
@@ -446,7 +447,7 @@ impl Backend for AzureBackend {
     /// (`HEAD /<container>?restype=container`), signed with `object_store`'s
     /// [`AzureAuthorizer`]. This metadata-only probe avoids listing the
     /// container's blobs: HTTP `200` means it exists, `404` that it does not.
-    async fn bucket_exists(&self, _url: &Url) -> Result<bool> {
+    async fn bucket_exists(&self, _path: &ObjectPath) -> Result<bool> {
         let request = self.container_request(Method::HEAD).await?;
         let response = send_signed(self.http.get()?, request).await?;
         // Azure answers an anonymous request for a private container with 404,
@@ -811,10 +812,9 @@ mod tests {
     async fn skip_signature_sends_unsigned_container_requests() {
         let stub = serve(vec![Reply::new(200, ""), Reply::new(201, "")]).await;
         let backend = unsigned(&stub.base);
-        let url = Url::parse("az://c/").expect("url");
         let calls = async {
-            assert!(backend.bucket_exists(&url).await?);
-            backend.create_bucket(&url).await
+            assert!(backend.bucket_exists(&ObjectPath::default()).await?);
+            backend.create_bucket(&ObjectPath::default()).await
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), calls)
             .await
@@ -832,9 +832,8 @@ mod tests {
     #[tokio::test]
     async fn an_anonymous_404_is_not_a_missing_container() {
         let stub = serve(vec![Reply::new(404, "")]).await;
-        let url = Url::parse("az://c/").expect("url");
         let err = unsigned(&stub.base)
-            .bucket_exists(&url)
+            .bucket_exists(&ObjectPath::default())
             .await
             .expect_err("unknown");
         assert!(err.to_string().contains("anonymously"), "{err}");
@@ -850,8 +849,10 @@ mod tests {
             ("AZURE_STORAGE_ENDPOINT", &endpoint),
             ("AZURE_ALLOW_HTTP", "true"),
         ]);
-        let url = Url::parse("az://c/").expect("url");
-        let err = backend.create_bucket(&url).await.expect_err("403");
+        let err = backend
+            .create_bucket(&ObjectPath::default())
+            .await
+            .expect_err("403");
         assert!(matches!(err, Error::Denied(_)), "{err:?}");
     }
 
@@ -865,8 +866,7 @@ mod tests {
             ("AZURE_STORAGE_ENDPOINT", &endpoint),
             ("AZURE_ALLOW_HTTP", "true"),
         ]);
-        let url = Url::parse("az://c/").expect("url");
-        let result = backend.create_bucket(&url).await;
+        let result = backend.create_bucket(&ObjectPath::default()).await;
         assert_eq!(
             stub.requests()[0].line,
             "PUT /acct/c?restype=container HTTP/1.1"
@@ -899,9 +899,8 @@ mod tests {
             ("AZURE_STORAGE_ENDPOINT", &endpoint),
             ("AZURE_ALLOW_HTTP", "true"),
         ]);
-        let url = Url::parse("az://c/").expect("url");
         let err = backend
-            .bucket_exists(&url)
+            .bucket_exists(&ObjectPath::default())
             .await
             .expect_err("nothing listens");
         let text = format!("{err} {err:?}");

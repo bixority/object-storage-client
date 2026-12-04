@@ -8,10 +8,10 @@
 //! as in-flight upload staging files (`name#<digits>`). Directories are left
 //! in place, as `LocalFileSystem` without automatic cleanup does.
 
-use crate::backend::fs_path;
+use crate::backend::is_listed_name;
 use crate::client::{ERROR_PATH_CAP, ERROR_SOURCE_CAP, Error, Result};
 use object_store::path::Path as ObjectPath;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,15 +39,6 @@ fn check_walk(cancel: &AtomicBool, depth: usize) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Whether `object_store` would list a file with this name: it hides the
-/// `name#<digits>` staging files of in-progress uploads.
-pub fn is_listed_name(name: &str) -> bool {
-    match name.split_once('#') {
-        Some((_, suffix)) if !suffix.is_empty() => !suffix.bytes().all(|b| b.is_ascii_digit()),
-        _ => true,
-    }
 }
 
 /// Whether a file at `fs_path` is one `object_store` would list. A name it
@@ -80,16 +71,13 @@ fn is_listed_in(dir: &Path, dir_valid: &mut Option<bool>, name: &std::ffi::CStr)
     is_listed(&dir.join(std::ffi::OsStr::from_bytes(name.to_bytes())))
 }
 
-/// Deletes every listed file and symlink below the directory `prefix`, never
+/// Deletes every listed file and symlink below the directory `root`, never
 /// following a symlink. A missing prefix, or one that is not a directory, is
 /// not an error.
-pub async fn delete_by_prefix(prefix: ObjectPath) -> Result<()> {
-    let root = fs_path(&prefix)?;
+pub async fn delete_by_prefix(root: PathBuf) -> Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(Arc::clone(&cancel));
-    tokio::task::spawn_blocking(move || walk_root(&root, &cancel))
-        .await
-        .map_err(|e| Error::Generic(format!("delete_by_prefix task failed: {e}")))?
+    crate::client::blocking("delete_by_prefix", move || walk_root(&root, &cancel)).await?
 }
 
 #[cfg(unix)]

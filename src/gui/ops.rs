@@ -45,19 +45,7 @@ pub async fn list_page_with<C: Codec>(
         .list_dir(dir.as_str(), token, max)
         .await
         .map_err(|err| display::text(&err.to_string()))?;
-    let mut entries: Vec<Entry> = page
-        .folders
-        .into_iter()
-        .map(|name| Entry::Folder { name })
-        .chain(page.objects.into_iter().map(|object| Entry::Object {
-            name: object.name,
-            size: object.size,
-            modified: object.modified,
-            state: object.state,
-            class: object.class,
-        }))
-        .chain(page.links.into_iter().map(|name| Entry::Link { name }))
-        .collect();
+    let mut entries = page.entries;
     // A store without paged listing sends a whole directory as one page.
     // Sort and cap it here so the UI thread's reducer finds it ordered, and
     // keep one entry past the cap, which is how it sees the listing is cut.

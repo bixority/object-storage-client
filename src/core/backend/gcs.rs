@@ -322,7 +322,7 @@ impl Backend for GcsBackend {
     /// taken, so the project's bucket list is read with the same credential:
     /// the call succeeds only if the project lists the bucket, anything else
     /// means another project owns it. That needs `storage.buckets.list`.
-    async fn create_bucket(&self, _url: &Url) -> Result<()> {
+    async fn create_bucket(&self, _path: &ObjectPath) -> Result<()> {
         let project = self.project.as_deref().ok_or_else(|| {
             Error::Generic(
                 "GCS bucket creation requires GOOGLE_CLOUD_PROJECT (or GCS_PROJECT_ID)".into(),
@@ -360,7 +360,7 @@ impl Backend for GcsBackend {
     /// bearer token. This metadata-only probe avoids listing the bucket's
     /// objects: HTTP `200` means it exists and `404` that it does not. A `403` or
     /// `401` is an error: existence is unknown.
-    async fn bucket_exists(&self, _url: &Url) -> Result<bool> {
+    async fn bucket_exists(&self, _path: &ObjectPath) -> Result<bool> {
         let credential = self.credential().await?;
         let bearer = credential.as_deref().map(|c| c.bearer.as_str());
         let uri = format!("{}/storage/v1/b/{}", self.base_url, encode(&self.bucket));
@@ -575,8 +575,7 @@ mod tests {
             ]),
         )
         .expect("build");
-        let url = Url::parse("gs://bkt").expect("url");
-        let result = backend.create_bucket(&url).await;
+        let result = backend.create_bucket(&ObjectPath::default()).await;
         (result, stub.requests())
     }
 
@@ -650,12 +649,11 @@ mod tests {
     async fn skip_signature_never_reaches_the_credential_provider() {
         let stub = serve(vec![Reply::new(200, "{}"), Reply::new(200, "{}")]).await;
         let backend = unsigned(&stub.base);
-        let url = Url::parse("gs://bkt").expect("url");
         // The credential provider would try the GCE metadata server, which
         // cannot be redirected here, so a short limit separates the two.
         let calls = async {
-            assert!(backend.bucket_exists(&url).await?);
-            backend.create_bucket(&url).await
+            assert!(backend.bucket_exists(&ObjectPath::default()).await?);
+            backend.create_bucket(&ObjectPath::default()).await
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), calls)
             .await

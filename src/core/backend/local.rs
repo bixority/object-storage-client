@@ -4,9 +4,9 @@
 //! is-directory check on the URL path. Pre-signing is unsupported.
 
 use super::Backend;
-use crate::client::local_delete::is_listed_name;
+#[cfg(feature = "gui")]
+use super::{ListPage, ListedObject};
 use crate::client::{Error, Result};
-use crate::registry::object_path;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -122,43 +122,7 @@ impl ObjectStore for NoFollowLocal {
     ) -> object_store::Result<ListResult> {
         let prefix = prefix.cloned().unwrap_or_default();
         let root = prefix_to_fs(&prefix)?;
-        spawn_blocking(move || {
-            let walk = WalkDir::new(root)
-                .min_depth(1)
-                .max_depth(1)
-                .follow_links(false);
-            let mut common_prefixes = BTreeSet::new();
-            let mut objects = Vec::new();
-            for entry in walk {
-                let Some(entry) = walk_entry(entry)? else {
-                    continue;
-                };
-                let kind = entry.file_type();
-                if kind.is_symlink() {
-                    continue;
-                }
-                let location = fs_to_path(entry.path())?;
-                if !kind.is_dir() && !is_valid_file_path(&location) {
-                    continue;
-                }
-                let Some(name) = location.prefix_match(&prefix).and_then(|mut p| p.next()) else {
-                    continue;
-                };
-                if kind.is_dir() {
-                    // At depth one, `location` is the prefix plus this one name.
-                    debug_assert_eq!(location, prefix.clone().join(name));
-                    common_prefixes.insert(location);
-                } else if let Some(meta) = entry_meta(&entry, location)? {
-                    objects.push(meta);
-                }
-            }
-            Ok(ListResult {
-                common_prefixes: common_prefixes.into_iter().collect(),
-                objects,
-                extensions: http::Extensions::default(),
-            })
-        })
-        .await
+        spawn_blocking(move || list_dir_walk(&root, &prefix, None)).await
     }
 
     async fn copy_opts(
@@ -177,6 +141,66 @@ impl ObjectStore for NoFollowLocal {
         options: RenameOptions,
     ) -> object_store::Result<()> {
         self.0.rename_opts(from, to, options).await
+    }
+}
+
+/// One walk of the directory `root` (the file system path of `prefix`) for its
+/// immediate children: the folders and files a listing shows. A symlink is
+/// never listed or entered. With `links`, the names of the symlinks a listing
+/// would show are pushed to it, in the same pass.
+fn list_dir_walk(
+    root: &std::path::Path,
+    prefix: &ObjectPath,
+    mut links: Option<&mut Vec<String>>,
+) -> object_store::Result<ListResult> {
+    let walk = WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(1)
+        .follow_links(false);
+    let mut common_prefixes = BTreeSet::new();
+    let mut objects = Vec::new();
+    for entry in walk {
+        let Some(entry) = walk_entry(entry)? else {
+            continue;
+        };
+        let kind = entry.file_type();
+        if kind.is_symlink() {
+            if let Some(links) = links.as_deref_mut()
+                && let Some(name) = entry.file_name().to_str()
+                && is_listed_name(name)
+            {
+                links.push(name.to_owned());
+            }
+            continue;
+        }
+        let location = fs_to_path(entry.path())?;
+        if !kind.is_dir() && !is_valid_file_path(&location) {
+            continue;
+        }
+        let Some(name) = location.prefix_match(prefix).and_then(|mut p| p.next()) else {
+            continue;
+        };
+        if kind.is_dir() {
+            // At depth one, `location` is the prefix plus this one name.
+            debug_assert_eq!(location, prefix.clone().join(name));
+            common_prefixes.insert(location);
+        } else if let Some(meta) = entry_meta(&entry, location)? {
+            objects.push(meta);
+        }
+    }
+    Ok(ListResult {
+        common_prefixes: common_prefixes.into_iter().collect(),
+        objects,
+        extensions: http::Extensions::default(),
+    })
+}
+
+/// Whether `object_store` would list a file with this name: it hides the
+/// `name#<digits>` staging files of in-progress uploads.
+pub fn is_listed_name(name: &str) -> bool {
+    match name.split_once('#') {
+        Some((_, suffix)) if !suffix.is_empty() => !suffix.bytes().all(|b| b.is_ascii_digit()),
+        _ => true,
     }
 }
 
@@ -392,9 +416,41 @@ impl Backend for LocalBackend {
         "file"
     }
 
-    /// Creates the directory at the URL path (and any missing parents).
-    async fn create_bucket(&self, url: &Url) -> Result<()> {
-        let path = fs_path(&object_path(url)?)?;
+    /// One complete page: the directory is read once, and its symlinks are
+    /// named in `links`. A missing path, or one that is not a directory, is an
+    /// empty page; so is any token.
+    #[cfg(feature = "gui")]
+    async fn list_page(
+        &self,
+        dir: &ObjectPath,
+        _max: usize,
+        token: Option<String>,
+    ) -> Result<ListPage> {
+        if token.is_some() {
+            return Ok(ListPage::default());
+        }
+        let (root, prefix) = (prefix_to_fs(dir)?, dir.clone());
+        let (listed, links) = spawn_blocking(move || {
+            let mut links = Vec::new();
+            let listed = list_dir_walk(&root, &prefix, Some(&mut links))?;
+            Ok((listed, links))
+        })
+        .await?;
+        Ok(ListPage {
+            prefixes: listed.common_prefixes,
+            objects: listed
+                .objects
+                .into_iter()
+                .map(ListedObject::online)
+                .collect(),
+            links,
+            next: None,
+        })
+    }
+
+    /// Creates the directory at `path` (and any missing parents).
+    async fn create_bucket(&self, path: &ObjectPath) -> Result<()> {
+        let path = fs_path(path)?;
         tokio::fs::create_dir_all(&path).await.map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),
@@ -404,9 +460,9 @@ impl Backend for LocalBackend {
         Ok(())
     }
 
-    /// Reports whether the URL path exists and is a directory.
-    async fn bucket_exists(&self, url: &Url) -> Result<bool> {
-        let path = fs_path(&object_path(url)?)?;
+    /// Reports whether `path` exists and is a directory.
+    async fn bucket_exists(&self, path: &ObjectPath) -> Result<bool> {
+        let path = fs_path(path)?;
         match tokio::fs::metadata(&path).await {
             Ok(meta) => Ok(meta.is_dir()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -454,11 +510,43 @@ mod tests {
     #[tokio::test]
     async fn buckets_round_trip_on_a_temp_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let url = Url::from_directory_path(dir.path().join("new/bucket")).expect("url");
+        let path = ObjectPath::from_absolute_path(dir.path().join("new/bucket")).expect("path");
         let backend = LocalBackend::new();
-        assert!(!backend.bucket_exists(&url).await.expect("exists"));
-        backend.create_bucket(&url).await.expect("create");
-        assert!(backend.bucket_exists(&url).await.expect("exists"));
+        assert!(!backend.bucket_exists(&path).await.expect("exists"));
+        backend.create_bucket(&path).await.expect("create");
+        assert!(backend.bucket_exists(&path).await.expect("exists"));
+    }
+
+    /// One read of a directory gives its folders, files and link names; a
+    /// staging-named link is hidden, a token gives an empty page, and a
+    /// missing directory or a file is an empty page.
+    #[cfg(all(unix, feature = "gui"))]
+    #[tokio::test]
+    async fn list_page_names_the_links_from_one_walk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().join("top");
+        std::fs::create_dir_all(top.join("sub")).expect("mkdir");
+        std::fs::write(top.join("real.txt"), b"r").expect("write");
+        std::os::unix::fs::symlink("real.txt", top.join("link")).expect("link");
+        std::os::unix::fs::symlink("real.txt", top.join("hidden#123")).expect("link");
+        std::os::unix::fs::symlink("sub", top.join("dirlink")).expect("link");
+        let backend = LocalBackend::new();
+        let at = |p: &std::path::Path| ObjectPath::from_absolute_path(p).expect("path");
+        let page = backend.list_page(&at(&top), 10, None).await.expect("page");
+        assert_eq!(page.prefixes, [at(&top.join("sub"))]);
+        let objects: Vec<_> = page.objects.iter().map(|o| o.location.clone()).collect();
+        assert_eq!(objects, [at(&top.join("real.txt"))]);
+        let mut links = page.links.clone();
+        links.sort();
+        assert_eq!(links, ["dirlink", "link"]);
+        assert_eq!(page.next, None);
+
+        let token = backend.list_page(&at(&top), 10, Some("t".into())).await;
+        assert_eq!(token.expect("token"), ListPage::default());
+        for gone in [top.join("missing"), top.join("real.txt")] {
+            let page = backend.list_page(&at(&gone), 10, None).await;
+            assert_eq!(page.expect("empty"), ListPage::default(), "{gone:?}");
+        }
     }
 
     /// `outside/{x,y/z}` beside `top/{real.txt,sub/inner.txt,data -> ../outside,

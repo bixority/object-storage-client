@@ -7,8 +7,8 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use object_store::{
-    Attribute, Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore,
-    ObjectStoreExt, UpdateVersion,
+    Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
+    UpdateVersion,
 };
 use url::Url;
 
@@ -854,9 +854,7 @@ impl sealed::CodecImpl for Envelope {
         if data.len() <= SLICE {
             return Ok(seal_all(&header, enc, &data));
         }
-        tokio::task::spawn_blocking(move || seal_all(&header, enc, &data))
-            .await
-            .map_err(|e| Error::Generic(format!("encryption task failed: {e}")))
+        crate::client::blocking("encryption", move || seal_all(&header, enc, &data)).await
     }
 
     fn encode_stream(
@@ -893,22 +891,13 @@ impl sealed::CodecImpl for Envelope {
                 DecryptError::Format(FormatError::Malformed("stored length")),
             )
         })?;
-        Ok(ObjectMetadata {
-            location: h.meta.location.to_string(),
-            last_modified: h.meta.last_modified,
+        let encryption = encryption_info(&h.header, self.cfg.key_provider.namespace());
+        Ok(ObjectMetadata::from_head(
+            h.meta,
+            &h.attributes,
             size_bytes,
-            stored_size_bytes: h.meta.size,
-            content_type: h
-                .attributes
-                .get(&Attribute::ContentType)
-                .map(|v| v.as_ref().to_owned()),
-            e_tag: h.meta.e_tag,
-            version: h.meta.version,
-            encryption: Some(encryption_info(
-                &h.header,
-                self.cfg.key_provider.namespace(),
-            )),
-        })
+            Some(encryption),
+        ))
     }
 
     /// Copies or moves an encrypted object by decrypting the source and

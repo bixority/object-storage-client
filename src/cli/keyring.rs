@@ -242,30 +242,32 @@ pub(super) async fn run(cmd: KeyringCommand, source: Option<Source>) -> Result<(
     match cmd {
         KeyringCommand::New { prefix, force } => {
             check_terminal(force)?;
-            write_stdout(&new_keyring(&prefix, today())?).await
+            write_stdout(new_keyring(&prefix, today())?).await.map(drop)
         }
         KeyringCommand::Add { prefix, force } => {
             check_terminal(force)?;
             let input = read_keyring_stdin().await?;
             let (added, id) = add_key_with_id(&input, &prefix, today())?;
-            write_stdout(&added).await?;
+            write_stdout(added).await?;
             errln!("added inactive key {id}");
             Ok(())
         }
         KeyringCommand::Activate { id, force } => {
             check_terminal(force)?;
             let input = read_keyring_stdin().await?;
-            write_stdout(&activate_key(&input, &id)?).await
+            write_stdout(activate_key(&input, &id)?).await.map(drop)
         }
         KeyringCommand::Rotate { prefix, force } => {
             check_terminal(force)?;
             let input = read_keyring_stdin().await?;
-            write_stdout(&rotate_keyring(&input, &prefix, today())?).await
+            write_stdout(rotate_keyring(&input, &prefix, today())?)
+                .await
+                .map(drop)
         }
         KeyringCommand::Retire { id, force } => {
             check_terminal(force)?;
             let input = read_keyring_stdin().await?;
-            write_stdout(&retire_key(&input, &id)?).await
+            write_stdout(retire_key(&input, &id)?).await.map(drop)
         }
         KeyringCommand::Status {
             max_age_days,
@@ -327,7 +329,7 @@ async fn status(
         table.push_str(line.trim_end());
         table.push('\n');
     }
-    write_stdout(&table).await?;
+    write_stdout(table).await?;
     if status.active_age_days > max_age_days {
         return Err(CliError::KeyOverdue {
             id: sanitize(&status.active),

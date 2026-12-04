@@ -270,7 +270,7 @@ impl S3Backend {
         if s3_allow_http == "true"
             || endpoint
                 .as_deref()
-                .is_some_and(|ep| ep.starts_with("http://"))
+                .is_some_and(|ep| super::has_scheme(ep, "http"))
         {
             builder = builder.with_allow_http(true);
         }

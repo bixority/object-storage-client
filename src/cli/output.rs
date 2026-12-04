@@ -13,7 +13,7 @@ use std::path::Path;
 /// cancellable: a signal can drop the command while the write waits.
 pub(super) async fn out(mut line: String) -> Result<(), CliError> {
     line.push('\n');
-    write_stdout(&line).await
+    write_stdout(line).await.map(drop)
 }
 
 /// [`out`] with `println!` syntax; await the result.
@@ -32,14 +32,20 @@ macro_rules! errln {
     }};
 }
 
-/// Writes `text` to standard output exactly, without a trailing newline.
-pub(super) async fn write_stdout(text: &str) -> Result<(), CliError> {
-    use tokio::io::AsyncWriteExt;
-    let mut out = tokio::io::stdout();
-    out.write_all(text.as_bytes())
-        .await
-        .map_err(CliError::Output)?;
-    out.flush().await.map_err(CliError::Output)
+/// Writes `text` to standard output exactly, without a trailing newline, in
+/// one blocking task. The buffer is moved in and handed back, so no copy is
+/// made (a zeroizing buffer stays the only one) and the caller may reuse it.
+pub(super) async fn write_stdout<T: AsRef<[u8]> + Send + 'static>(text: T) -> Result<T, CliError> {
+    use std::io::Write as _;
+    tokio::task::spawn_blocking(move || {
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.as_ref())
+            .and_then(|()| out.flush())
+            .map(|()| text)
+    })
+    .await
+    .map_err(CliError::Task)?
+    .map_err(CliError::Output)
 }
 
 /// Escapes control characters (C0, DEL, C1) and bidirectional controls as

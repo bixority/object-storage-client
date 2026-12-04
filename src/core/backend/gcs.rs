@@ -306,10 +306,7 @@ fn with_bearer(
     base: &str,
     bearer: &str,
 ) -> reqwest::RequestBuilder {
-    let https = base
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-    if bearer.is_empty() || !https {
+    if bearer.is_empty() || !super::has_scheme(base, "https") {
         request
     } else {
         request.bearer_auth(bearer)
@@ -345,7 +342,7 @@ impl Backend for GcsBackend {
         })?;
 
         let bearer = self.bearer().await?;
-        let body = Bytes::from(format!("{{\"name\":\"{}\"}}", self.bucket));
+        let body = Bytes::from(serde_json::json!({ "name": self.bucket }).to_string());
         let uri = format!("{}/storage/v1/b?project={}", self.base_url, encode(project));
 
         let request = self
@@ -408,7 +405,6 @@ impl Backend for GcsBackend {
         let Some(source) = self.copy_source(src) else {
             return Ok(false);
         };
-        let bearer = self.bearer().await?;
         let object_uri = format!(
             "{}/storage/v1/b/{}/o/{}/rewriteTo/b/{}/o/{}",
             self.base_url,
@@ -423,6 +419,8 @@ impl Backend for GcsBackend {
         }
         let mut token: Option<String> = None;
         for _ in 0..REWRITE_CALLS_MAX {
+            // A long rewrite outlives one token, so ask the cache every call.
+            let bearer = self.bearer().await?;
             let mut pairs = query.clone();
             if let Some(token) = &token {
                 pairs.push(format!("rewriteToken={}", encode(token)));
@@ -600,6 +598,14 @@ mod tests {
 
     // Emulators end the document with a newline.
     const LISTED: &str = "{\"items\":[{\"name\":\"bkt\"}]}\n";
+
+    #[tokio::test]
+    async fn gcs_create_bucket_sends_the_name_as_json() {
+        let (result, requests) = create(vec![Reply::new(200, "{}")]).await;
+        result.expect("created");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("json");
+        assert_eq!(body, serde_json::json!({ "name": "bkt" }));
+    }
 
     #[tokio::test]
     async fn gcs_conflict_on_an_owned_bucket_succeeds() {

@@ -388,7 +388,7 @@ async fn dispatch<C: Codec>(client: &Client<C>, cmd: ObjectCommand) -> Result<()
                     }
                 }
                 if !text.is_empty() {
-                    write_stdout(&text).await?;
+                    write_stdout(text).await?;
                 }
                 if let Some(e) = failed {
                     return Err(e.into());

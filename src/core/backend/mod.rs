@@ -209,10 +209,17 @@ pub fn tls(scheme: &str, vars: &Vars) -> Option<Tls> {
     }
 }
 
+/// Whether `url` has the given scheme, compared without regard to case as a
+/// URL parser does: `HTTP://h` is the same origin as `http://h`.
+fn has_scheme(url: &str, scheme: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(s, _)| s.eq_ignore_ascii_case(scheme))
+}
+
 /// Whether `endpoint` is a plain `http://` URL, as every backend decides it.
 #[cfg(feature = "gui")]
 fn is_plain(endpoint: &str) -> bool {
-    endpoint.starts_with("http://")
+    has_scheme(endpoint, "http")
 }
 
 /// How long an object request may stay silent: the time to the response
@@ -1088,6 +1095,22 @@ impl Backend for TestBackend {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_scheme_matches_without_regard_to_case() {
+        assert!(super::has_scheme("HTTP://h", "http"));
+        assert!(super::has_scheme("Https://h", "https"));
+        assert!(!super::has_scheme("https://h", "http"));
+        assert!(!super::has_scheme("h:80", "http"));
+        assert!(!super::has_scheme("", "http"));
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn an_uppercase_http_endpoint_is_plain() {
+        assert!(super::is_plain("HTTP://h"));
+        assert!(super::is_plain("http://h"));
+        assert!(!super::is_plain("HTTPS://h"));
+    }
 
     #[test]
     fn a_scheme_of_a_missing_backend_names_the_feature() {

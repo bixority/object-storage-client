@@ -53,24 +53,28 @@ struct Capped {
     full: bool,
 }
 
+impl Capped {
+    /// Counts `c` and keeps it if it fits whole. The first char that does not
+    /// fit ends what is kept.
+    fn push(&mut self, c: char) {
+        self.total += c.len_utf8();
+        if !self.full && self.out.len() + c.len_utf8() <= self.max {
+            self.out.push(c);
+        } else {
+            self.full = true;
+        }
+    }
+}
+
 impl std::fmt::Write for Capped {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let mut piece = String::new();
-        let mut buf = [0; 4];
         for c in s.chars() {
-            let escaped: &str = if is_unsafe_char(c) {
-                piece.clear();
-                let _ = write!(piece, "\\u{{{:x}}}", u32::from(c));
-                &piece
+            if is_unsafe_char(c) {
+                // `\u{..}` with lowercase hex, all ASCII: a cut inside it is
+                // a valid boundary.
+                c.escape_unicode().for_each(|e| self.push(e));
             } else {
-                c.encode_utf8(&mut buf)
-            };
-            self.total += escaped.len();
-            if !self.full {
-                // Escapes are ASCII, so a cut inside one is a valid boundary.
-                let end = escaped.floor_char_boundary(self.max - self.out.len());
-                self.out.push_str(&escaped[..end]);
-                self.full = end < escaped.len() || self.out.len() == self.max;
+                self.push(c);
             }
         }
         Ok(())

@@ -4,12 +4,13 @@ use crate::backend::Backend;
 use crate::client::{Error, Result};
 use crate::codec::ByteStream;
 use bytes::Bytes;
-use futures::{StreamExt, stream};
+use futures::{Stream, StreamExt, stream};
 use object_store::{
     Attributes, MultipartUpload, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions,
     PutOptions, PutPayload, PutPayloadMut, PutResult, UpdateVersion, UploadPart, WriteMultipart,
     path::Path as ObjectPath,
 };
+use std::borrow::Cow;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -102,6 +103,17 @@ impl UploadOptions {
         usize::try_from(wanted).map_or(usize::MAX, |n| n.max(self.part_size))
     }
 
+    /// The attributes to send to `backend`. `LocalFileSystem` rejects
+    /// attributes, so a `file://` destination never sees them, whichever write
+    /// path it takes.
+    fn attributes_for(&self, backend: &dyn Backend) -> Cow<'_, Attributes> {
+        if backend.scheme() == "file" {
+            Cow::Owned(Attributes::new())
+        } else {
+            Cow::Borrowed(&self.attributes)
+        }
+    }
+
     /// How many parts of `part_size` bytes may be in flight: `max_concurrency`,
     /// reduced so that they fit the memory budget (at least one).
     fn parallelism(&self, part_size: usize) -> usize {
@@ -158,10 +170,11 @@ impl Guard {
     }
 }
 
-/// With a guard, a `Precondition` failure is the dedicated [`Error::Changed`].
-fn changed_or(guard: Option<&Guard>, e: object_store::Error) -> Error {
+/// With a guard (`guarded`), a `Precondition` failure is the dedicated
+/// [`Error::Changed`].
+fn changed_or(guarded: bool, e: object_store::Error) -> Error {
     match e {
-        object_store::Error::Precondition { .. } if guard.is_some() => Error::Changed,
+        object_store::Error::Precondition { .. } if guarded => Error::Changed,
         e => e.into(),
     }
 }
@@ -200,22 +213,29 @@ pub async fn put_bytes(backend: &dyn Backend, path: &ObjectPath, data: Bytes) ->
 /// [`PendingAbort`], so [`drain_pending_aborts`] also waits for an upload whose
 /// cancellation has not been processed yet; the token moves into the abort task.
 #[derive(Debug)]
-struct AbortOnDrop(
-    Option<Box<dyn MultipartUpload>>,
-    Option<Guard>,
-    Option<PendingAbort>,
-);
+struct AbortOnDrop {
+    /// The upload and the token that counts it, until it completed or was
+    /// aborted.
+    armed: Option<(Box<dyn MultipartUpload>, PendingAbort)>,
+    guard: Option<Guard>,
+}
 
 impl AbortOnDrop {
     fn new(upload: Box<dyn MultipartUpload>, guard: Option<Guard>) -> Self {
-        Self(Some(upload), guard, Some(PendingAbort::new()))
+        Self {
+            armed: Some((upload, PendingAbort::new())),
+            guard,
+        }
     }
 
     fn inner(&mut self) -> object_store::Result<&mut Box<dyn MultipartUpload>> {
-        self.0.as_mut().ok_or_else(|| object_store::Error::Generic {
-            store: "upload",
-            source: "multipart upload already finished".into(),
-        })
+        self.armed
+            .as_mut()
+            .map(|(upload, _)| upload)
+            .ok_or_else(|| object_store::Error::Generic {
+                store: "upload",
+                source: "multipart upload already finished".into(),
+            })
     }
 }
 
@@ -229,29 +249,26 @@ impl MultipartUpload for AbortOnDrop {
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        if let Some(guard) = &self.1 {
+        if let Some(guard) = &self.guard {
             guard.verify().await?;
         }
         let result = self.inner()?.complete().await?;
-        self.0 = None;
-        self.2 = None;
+        self.armed = None;
         Ok(result)
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
         let result = self.inner()?.abort().await;
-        self.0 = None;
-        self.2 = None;
+        self.armed = None;
         result
     }
 }
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some(mut upload) = self.0.take()
+        if let Some((mut upload, pending)) = self.armed.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let pending = self.2.take();
             handle.spawn(async move {
                 let _ = upload.abort().await;
                 drop(pending);
@@ -348,18 +365,6 @@ pub async fn upload_stream(
     mut data: ByteStream,
     opts: &UploadOptions,
 ) -> Result<()> {
-    // `LocalFileSystem` rejects attributes, so a `file://` destination never
-    // sees them, whichever write path it takes.
-    let cleared;
-    let opts = if backend.scheme() == "file" && !opts.attributes.is_empty() {
-        cleared = UploadOptions {
-            attributes: Attributes::new(),
-            ..opts.clone()
-        };
-        &cleared
-    } else {
-        opts
-    };
     if let Some(dest) = backend.local_path(path)? {
         let guard = Guard::new(backend, path, opts);
         return local::write(dest, data, opts, guard.as_ref()).await;
@@ -400,111 +405,95 @@ pub async fn upload_stream(
             payload.push(chunk);
         }
         if multipart && payload.content_length() >= part_size {
-            return upload_multipart(backend, path, payload.freeze(), data, part_size, opts).await;
+            let head = stream::iter(payload.freeze())
+                .map(Ok::<Bytes, Error>)
+                .chain(data);
+            return upload_multipart(backend, path, head, opts).await;
         }
     }
 
-    let payload = payload.freeze();
-    match Guard::new(backend, path, opts) {
-        None => {
-            let put = PutOptions {
-                attributes: opts.attributes.clone(),
-                ..PutOptions::default()
-            };
-            store.put_opts(path, payload, put).await?;
-            Ok(())
-        }
-        Some(guard) => put_if_unchanged(&guard, payload, &opts.attributes).await,
-    }
+    single_put(
+        store.as_ref(),
+        path,
+        payload.freeze(),
+        opts.attributes_for(backend),
+        Guard::new(backend, path, opts).as_ref(),
+    )
+    .await
 }
 
-/// The single `put` of an upload with a guard: verified first, then
-/// conditional on the version where the store supports that. A store that does
-/// not (or reports no e-tag to match) gets an unconditional put, the check
-/// before it being all there is.
-async fn put_if_unchanged(
-    guard: &Guard,
+/// The single `put` of an upload, with `attributes` cloned only at the put. With a
+/// guard it is verified first, then conditional on the version where the store
+/// supports that. A store that does not (or reports no e-tag to match) gets an
+/// unconditional put, the check before it being all there is.
+async fn single_put(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
     payload: PutPayload,
-    attributes: &Attributes,
+    attributes: Cow<'_, Attributes>,
+    guard: Option<&Guard>,
 ) -> Result<()> {
-    let guarded = Some(guard);
-    guard.verify().await.map_err(|e| changed_or(guarded, e))?;
-    if guard.expect.e_tag.is_some() {
-        let opts = PutOptions {
-            mode: PutMode::Update(guard.expect.clone()),
-            attributes: attributes.clone(),
-            ..PutOptions::default()
-        };
-        match guard
-            .store
-            .put_opts(&guard.path, payload.clone(), opts)
-            .await
-        {
-            Err(object_store::Error::NotImplemented { .. }) => {}
-            result => return result.map(drop).map_err(|e| changed_or(guarded, e)),
+    if let Some(guard) = guard {
+        guard.verify().await.map_err(|e| changed_or(true, e))?;
+        if guard.expect.e_tag.is_some() {
+            let opts = PutOptions {
+                mode: PutMode::Update(guard.expect.clone()),
+                attributes: attributes.clone().into_owned(),
+                ..PutOptions::default()
+            };
+            match store.put_opts(path, payload.clone(), opts).await {
+                Err(object_store::Error::NotImplemented { .. }) => {}
+                result => return result.map(drop).map_err(|e| changed_or(true, e)),
+            }
         }
     }
     let opts = PutOptions {
-        attributes: attributes.clone(),
+        attributes: attributes.into_owned(),
         ..PutOptions::default()
     };
-    guard.store.put_opts(&guard.path, payload, opts).await?;
+    store.put_opts(path, payload, opts).await?;
     Ok(())
 }
 
+/// Continues an upload as a multipart upload with `data`, which starts with
+/// what was read so far.
 async fn upload_multipart(
     backend: &dyn Backend,
     path: &ObjectPath,
-    head: PutPayload,
-    mut data: ByteStream,
-    part_size: usize,
+    mut data: impl Stream<Item = Result<Bytes>> + Unpin,
     opts: &UploadOptions,
 ) -> Result<()> {
+    let part_size = opts.effective_part_size();
     let multipart = PutMultipartOptions {
-        attributes: opts.attributes.clone(),
+        attributes: opts.attributes_for(backend).into_owned(),
         ..PutMultipartOptions::default()
     };
     let upload = backend.store().put_multipart_opts(path, multipart).await?;
     let guard = Guard::new(backend, path, opts);
-    let mut writer = WriteMultipart::new_with_chunk_size(
-        Box::new(AbortOnDrop::new(upload, guard.clone())),
-        part_size,
-    );
+    let guarded = guard.is_some();
+    let mut writer =
+        WriteMultipart::new_with_chunk_size(Box::new(AbortOnDrop::new(upload, guard)), part_size);
 
     let parallel = opts.parallelism(part_size);
     let fed = async {
-        for chunk in head {
-            write(&mut writer, chunk, part_size, parallel).await?;
-        }
         while let Some(chunk) = data.next().await {
             write(&mut writer, chunk?, part_size, parallel).await?;
         }
-        Ok(())
+        // `finish` queues the last, partial part without waiting, so make
+        // room for it first: no more than `parallel` parts ever run.
+        writer.wait_for_capacity(parallel).await?;
+        Ok::<(), Error>(())
     }
     .await;
-
-    match fed {
-        // `finish` consumes the writer and itself awaits `abort()` on any
-        // failure (part or `complete`) before returning the error, so no
-        // upload is left to the drop guard.
-        Ok(()) => {
-            // `finish` queues the last, partial part without waiting, so make
-            // room for it first: no more than `parallel` parts ever run.
-            if let Err(e) = writer.wait_for_capacity(parallel).await {
-                let _ = writer.abort().await;
-                return Err(changed_or(guard.as_ref(), e));
-            }
-            writer
-                .finish()
-                .await
-                .map_err(|e| changed_or(guard.as_ref(), e))?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = writer.abort().await;
-            Err(e)
-        }
+    if let Err(e) = fed {
+        let _ = writer.abort().await;
+        return Err(e);
     }
+    // `finish` consumes the writer and itself awaits `abort()` on any
+    // failure (part or `complete`) before returning the error, so no upload
+    // is left to the drop guard.
+    writer.finish().await.map_err(|e| changed_or(guarded, e))?;
+    Ok(())
 }
 
 /// Destinations whose next `file://` sync fails, for tests.
@@ -591,54 +580,54 @@ mod local {
         }
     }
 
-    /// Streams `data` into a private staging file next to `dest`, applies the
-    /// final mode and renames it over `dest`. On any error, or if the future
-    /// is dropped, the staging file is removed and `dest` is untouched.
+    /// Looks at `dest`, decides the modes and creates the staging file: the
+    /// blocking first step of [`write`]. A regular file keeps its mode; a
+    /// symlink is replaced, never followed, and counts as a new file; nothing
+    /// else is touched. Returns the file, its staging guard and the mode it gets
+    /// once complete.
     #[cfg(unix)]
-    pub(super) async fn write(
-        dest: PathBuf,
-        mut data: ByteStream,
-        opts: &UploadOptions,
-        guard: Option<&Guard>,
-    ) -> Result<()> {
+    fn open_staging(
+        dest: &Path,
+        source_mode: Option<u32>,
+        source_path: Option<&Path>,
+        moving: bool,
+    ) -> Result<(std::fs::File, Staging, Option<u32>)> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        use tokio::io::AsyncWriteExt;
+        let existing = match std::fs::symlink_metadata(dest) {
+            Ok(m) if m.is_file() => Some((m.mode(), m.uid())),
+            Ok(m) if m.is_symlink() => None,
+            Ok(_) => {
+                return Err(Error::InvalidInput(format!(
+                    "{} is not a regular file",
+                    dest.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_err(&e, "stat", dest)),
+        };
+        let source_mode = source_mode.or_else(|| {
+            let meta = std::fs::metadata(source_path?).ok()?;
+            Some(meta.permissions().mode() & 0o777)
+        });
+        let euid = rustix::process::geteuid().as_raw();
+        let (create, last) = fsmode::modes(existing, euid, source_mode, moving, || {
+            fsmode::umask_near(dest)
+        });
+        create_staging(dest, create).map(|(f, s)| (f, s, last))
+    }
 
-        let target = dest.clone();
-        let (source_mode, source_path, moving) =
-            (opts.source_mode, opts.source_path.clone(), opts.move_source);
-        // The closure owns the guard, so a dropped future cannot leak the file.
-        let (file, mut staging, last) = crate::client::blocking("Local write", move || {
-            // A regular file keeps its mode; a symlink is replaced, never
-            // followed, and counts as a new file; nothing else is touched.
-            let existing = match std::fs::symlink_metadata(&target) {
-                Ok(m) if m.is_file() => Some((m.mode(), m.uid())),
-                Ok(m) if m.is_symlink() => None,
-                Ok(_) => {
-                    return Err(Error::InvalidInput(format!(
-                        "{} is not a regular file",
-                        target.display()
-                    )));
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(io_err(&e, "stat", &target)),
-            };
-            let source_mode = source_mode.or_else(|| {
-                let meta = std::fs::metadata(source_path?).ok()?;
-                Some(meta.permissions().mode() & 0o777)
-            });
-            let euid = rustix::process::geteuid().as_raw();
-            let (create, last) = fsmode::modes(
-                existing,
-                euid,
-                source_mode,
-                moving,
-                fsmode::umask_near(&target),
-            );
-            create_staging(&target, create).map(|(f, s)| (f, s, last))
-        })
-        .await??;
-        let staged = staging.path().to_owned();
+    /// Writes `data` into `file` (the staging file at `staged`) and gives it
+    /// its final mode `last`, if there is one. Returns the file, not yet
+    /// synced.
+    #[cfg(unix)]
+    async fn fill(
+        file: std::fs::File,
+        mut data: ByteStream,
+        last: Option<u32>,
+        staged: &Path,
+    ) -> Result<tokio::fs::File> {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::AsyncWriteExt;
 
         // Network chunks are small (a TLS record is 16 KiB): buffer them so a
         // write is one blocking-pool hop per `FILE_BUF`, not per chunk.
@@ -649,19 +638,58 @@ mod local {
         while let Some(chunk) = data.next().await {
             out.write_all(&chunk?)
                 .await
-                .map_err(|e| io_err(&e, "write", &staged))?;
+                .map_err(|e| io_err(&e, "write", staged))?;
         }
         // The flush drains the buffer and the file's own; `into_inner` would
         // discard unflushed data.
-        out.flush()
-            .await
-            .map_err(|e| io_err(&e, "write", &staged))?;
+        out.flush().await.map_err(|e| io_err(&e, "write", staged))?;
         let file = out.into_inner();
         if let Some(mode) = last {
             file.set_permissions(std::fs::Permissions::from_mode(mode))
                 .await
-                .map_err(|e| io_err(&e, "set permissions of", &staged))?;
+                .map_err(|e| io_err(&e, "set permissions of", staged))?;
         }
+        Ok(file)
+    }
+
+    /// Syncs the directory that holds the file `dir` names (the current
+    /// directory when the name has no directory part), so a rename into it is
+    /// durable.
+    #[cfg(unix)]
+    async fn sync_parent(mut dir: PathBuf) -> Result<()> {
+        if !dir.pop() || dir.as_os_str().is_empty() {
+            dir = PathBuf::from(".");
+        }
+        crate::client::blocking("Local write", move || {
+            std::fs::File::open(&dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| io_err(&e, "sync directory", &dir))
+        })
+        .await?
+    }
+
+    /// Streams `data` into a private staging file next to `dest`, applies the
+    /// final mode and renames it over `dest`. On any error, or if the future
+    /// is dropped, the staging file is removed and `dest` is untouched.
+    #[cfg(unix)]
+    pub(super) async fn write(
+        dest: PathBuf,
+        data: ByteStream,
+        opts: &UploadOptions,
+        guard: Option<&Guard>,
+    ) -> Result<()> {
+        let (source_mode, source_path, moving) =
+            (opts.source_mode, opts.source_path.clone(), opts.move_source);
+        // The closure owns the guard, so a dropped future cannot leak the file.
+        // It hands `dest` back.
+        let (file, mut staging, last, dest) = crate::client::blocking("Local write", move || {
+            open_staging(&dest, source_mode, source_path.as_deref(), moving)
+                .map(|(file, staging, last)| (file, staging, last, dest))
+        })
+        .await??;
+        let staged = staging.path();
+
+        let file = fill(file, data, last, staged).await?;
         // Only a successful fsync reports a deferred write error (full disk,
         // quota, I/O error), and `drop` would discard a failing close. A
         // failure leaves the staging guard to remove the file, so the old
@@ -671,35 +699,25 @@ mod local {
             .lock()
             .is_ok_and(|set| set.contains(&dest))
         {
-            return Err(io_err(&io::Error::other("injected"), "sync", &staged));
+            return Err(io_err(&io::Error::other("injected"), "sync", staged));
         }
         file.sync_all()
             .await
-            .map_err(|e| io_err(&e, "sync", &staged))?;
+            .map_err(|e| io_err(&e, "sync", staged))?;
         drop(file);
         if let Some(guard) = guard {
             // On a mismatch the staging guard removes the file.
             guard
                 .verify()
                 .await
-                .map_err(|e| super::changed_or(Some(guard), e))?;
+                .map_err(|e| super::changed_or(true, e))?;
         }
-        tokio::fs::rename(&staged, &dest)
+        tokio::fs::rename(staged, &dest)
             .await
             .map_err(|e| io_err(&e, "rename onto", &dest))?;
         staging.disarm();
         // Make the rename durable before a move deletes its source.
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_owned();
-        crate::client::blocking("Local write", move || {
-            std::fs::File::open(&parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|e| io_err(&e, "sync directory", &parent))
-        })
-        .await?
+        sync_parent(dest).await
     }
 
     #[cfg(not(unix))]

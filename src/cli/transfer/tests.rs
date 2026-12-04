@@ -79,37 +79,37 @@ async fn large_jobs_share_the_budget() {
 fn download_modes_adopts_the_mode_only_of_a_file_we_own() {
     // Owned by us: the mode is kept, special bits dropped.
     assert_eq!(
-        download_modes(Some((0o100_666, 1000)), 1000, Some(0o022)),
+        download_modes(Some((0o100_666, 1000)), 1000, || Some(0o022)),
         (Some(0o666), Some(0o666))
     );
     assert_eq!(
-        download_modes(Some((0o106_777, 1000)), 1000, Some(0o022)),
+        download_modes(Some((0o106_777, 1000)), 1000, || Some(0o022)),
         (Some(0o777), Some(0o777))
     );
     assert_eq!(
-        download_modes(Some((0o104_600, 1000)), 1000, None),
+        download_modes(Some((0o104_600, 1000)), 1000, || None),
         (Some(0o600), Some(0o600))
     );
     // Owned by someone else: like a new file, private first and the umask
     // default at the end, whatever the foreign file allowed.
     assert_eq!(
-        download_modes(Some((0o106_666, 1001)), 1000, Some(0o027)),
+        download_modes(Some((0o106_666, 1001)), 1000, || Some(0o027)),
         (Some(0o600), Some(0o640))
     );
     assert_eq!(
-        download_modes(Some((0o101_777, 0)), 1000, Some(0o022)),
+        download_modes(Some((0o101_777, 0)), 1000, || Some(0o022)),
         (Some(0o600), Some(0o644))
     );
     assert_eq!(
-        download_modes(Some((0o100_666, 1001)), 1000, None),
+        download_modes(Some((0o100_666, 1001)), 1000, || None),
         (None, None)
     );
     // New file.
     assert_eq!(
-        download_modes(None, 1000, Some(0o077)),
+        download_modes(None, 1000, || Some(0o077)),
         (Some(0o600), Some(0o600))
     );
-    assert_eq!(download_modes(None, 1000, None), (None, None));
+    assert_eq!(download_modes(None, 1000, || None), (None, None));
 }
 
 #[test]
@@ -163,11 +163,9 @@ async fn download_temp_file_is_private_without_proc() {
         .expect("lock")
         .push(dst.clone());
     // What `get` decides for a new destination, and what it creates.
-    let (create, last) = download_modes(
-        None,
-        platform::effective_uid(),
-        crate::fsmode::umask_near(&dst),
-    );
+    let (create, last) = download_modes(None, platform::effective_uid(), || {
+        crate::fsmode::umask_near(&dst)
+    });
     assert_eq!((create, last), (Some(0o600), Some(want)));
     let tmp = w.path().join("dst.bin.osc-tmp-test");
     let (_file, guard) = create_temp_file(&tmp, create).await.expect("create");

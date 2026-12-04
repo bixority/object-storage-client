@@ -356,7 +356,8 @@ source, and gives the same permission bits.
   (including `aclose()`), or `osc ls` or the Rust `list_stream`.
 - Encrypted metadata and `inspect_encryption` read the header with one ranged
   request of 1 KiB, which holds a typical header. A larger header takes a
-  second ranged request of at most 16 KiB.
+  second ranged request of at most 16 KiB. A store that refuses ranges, as
+  some http(s) servers do, is read with a plain GET whose start is kept.
 - Object requests connect within 5 s and have no total deadline under 24 h; a
   request that goes silent for 5 minutes (no response headers, or no body
   bytes) fails with a timeout. A slow download is therefore never cut off. An

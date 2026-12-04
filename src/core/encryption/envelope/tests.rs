@@ -6,14 +6,15 @@ use async_trait::async_trait;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    CopyOptions, GetOptions, GetResultPayload, MultipartUpload, ObjectStoreExt,
+    CopyOptions, GetOptions, GetRange, GetResultPayload, MultipartUpload, ObjectStoreExt,
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 use super::*;
-use crate::backend::TestBackend;
+use crate::backend::{TestBackend, body_stream, read_prefix};
 use crate::codec::sealed::CodecImpl as _;
 use crate::encryption::keys::Keyring;
+use crate::encryption::keys::keyring::NAMESPACE;
 use crate::encryption::keys::{DataKey, EncryptedDataKey};
 
 type StoredStream = BoxStream<'static, object_store::Result<Bytes>>;
@@ -52,7 +53,7 @@ async fn encryption_info_lists_only_own_namespace_keys() {
         commitment: [0; 32],
         auth_tag: [0; 16],
     };
-    assert_eq!(encryption_info(&header, NAMESPACE).key_names, ["kek-1"]);
+    assert_eq!(encryption_info(header, NAMESPACE).key_names, ["kek-1"]);
 }
 
 /// An `InMemory` wrapper with optional faults, recording the range of every
@@ -64,6 +65,8 @@ struct TestStore {
     /// header probe (ranged) and full read disagree.
     full: Option<InMemory>,
     fail_ranged_reads: bool,
+    /// Unranged, non-HEAD reads fail.
+    fail_reads: bool,
     /// A raw OS error code the copy fails with.
     copy_error: Option<std::io::ErrorKind>,
     ranges: Mutex<Vec<Option<GetRange>>>,
@@ -122,6 +125,12 @@ forward_object_store! {
                 return Err(object_store::Error::Generic {
                     store: "faulty",
                     source: "ranged read refused".into(),
+                });
+            }
+            if options.range.is_none() && !options.head && self.fail_reads {
+                return Err(object_store::Error::Generic {
+                    store: "faulty",
+                    source: "read refused".into(),
                 });
             }
             match &self.full {
@@ -198,10 +207,19 @@ async fn header_probe_never_buffers_more_than_it_asked_for() {
         .expect("put");
     // An unranged GET stands in for a server that ignores `Range`.
     let whole = store.get(&path).await.expect("get");
-    assert_eq!(read_prefix(whole, 4096).await.expect("prefix").len(), 4096);
+    assert_eq!(
+        read_prefix(body_stream(whole), 4096)
+            .await
+            .expect("prefix")
+            .len(),
+        4096
+    );
     let short = store.get(&path).await.expect("get");
     assert_eq!(
-        read_prefix(short, 1 << 30).await.expect("prefix").len(),
+        read_prefix(body_stream(short), 1 << 30)
+            .await
+            .expect("prefix")
+            .len(),
         1 << 20
     );
 }
@@ -1063,10 +1081,38 @@ async fn describing_a_missing_object_is_not_found() {
 }
 
 #[tokio::test]
+async fn a_store_that_refuses_ranges_is_read_with_a_plain_get() {
+    // An http(s) server without range support: the header probe falls back to
+    // the start of a plain GET.
+    let (env, _, _, _) = fixture();
+    let store = Arc::new(TestStore {
+        fail_ranged_reads: true,
+        ..TestStore::default()
+    });
+    let x = resolved("same", "x", store.clone(), false);
+    store
+        .put(&x.loc.path, Bytes::from_static(b"not empty").into())
+        .await
+        .expect("put");
+    let err = env.describe(x.backend.as_ref(), &x.loc).await;
+    assert!(matches!(&err, Err(Error::NotEncrypted { .. })), "{err:?}");
+
+    put(&env, &store, &x.loc, &CallerContext::new()).await;
+    let meta = env
+        .describe(x.backend.as_ref(), &x.loc)
+        .await
+        .expect("describe");
+    assert_eq!(meta.size_bytes, 7);
+    // The last read was the unranged one.
+    assert_eq!(store.requested().last(), Some(&None));
+}
+
+#[tokio::test]
 async fn a_failed_header_read_is_the_stores_error_not_a_plain_object() {
     let (env, _, _, _) = fixture();
     let store = Arc::new(TestStore {
         fail_ranged_reads: true,
+        fail_reads: true,
         ..TestStore::default()
     });
     let x = resolved("same", "x", store.clone(), false);

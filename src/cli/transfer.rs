@@ -312,7 +312,7 @@ mod platform {
 pub(super) fn download_modes(
     existing: Option<(u32, u32)>,
     euid: u32,
-    umask: Option<u32>,
+    umask: impl FnOnce() -> Option<u32>,
 ) -> (Option<u32>, Option<u32>) {
     crate::fsmode::owned_mode(existing, euid).map_or_else(
         || crate::fsmode::modes(None, euid, None, false, umask),
@@ -416,7 +416,7 @@ pub(super) async fn get<C: Codec>(
         let (create_mode, mode) = download_modes(
             meta.as_ref().and_then(platform::mode_and_owner),
             platform::effective_uid(),
-            crate::fsmode::umask_near(dst),
+            || crate::fsmode::umask_near(dst),
         );
         final_mode = mode;
         create_temp_file(&tmp, create_mode)

@@ -3,10 +3,10 @@
 //! [`Plain`] is the identity codec. The trait is sealed: only this crate
 //! provides implementations.
 
-use crate::backend::{Backend, Family, body_stream};
+use crate::backend::{Backend, Family, body_stream, into_parts, read_prefix};
 use crate::client::{Error, ObjectMetadata, Result};
 use crate::upload::{UploadOptions, upload_stream};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::{
@@ -131,6 +131,8 @@ impl Location {
 }
 
 /// The first bytes of every envelope message: version 2 and suite `0x0478`.
+/// Only the build without the `encryption` feature compares them itself.
+#[cfg(any(test, not(feature = "encryption")))]
 const OSC_PREFIX: [u8; 3] = [0x02, 0x04, 0x78];
 
 /// Transforms object bytes on their way to and from a store. Sealed: only this
@@ -228,14 +230,12 @@ impl sealed::CodecImpl for Plain {
         }
         let from_store = src.backend.store();
         let got = from_store.get(&src.loc.path).await?;
-        let read = got.meta.clone();
+        let (read, got_attributes, body) = into_parts(got);
         let attributes = copied_attributes(
-            &got.attributes,
+            &got_attributes,
             store_kind(&src.loc.url) == store_kind(&dst.loc.url),
         );
-        let stored = body_stream(got)
-            .map(|chunk| chunk.map_err(Error::from))
-            .boxed();
+        let stored = body.map(|chunk| chunk.map_err(Error::from)).boxed();
         let options = UploadOptions {
             attributes,
             move_source: delete_source,
@@ -259,96 +259,86 @@ impl sealed::CodecImpl for Plain {
 /// # Errors
 /// [`Error::InvalidInput`] for an object bound to another name, and storage
 /// errors of the probe.
+#[cfg(feature = "encryption")]
 async fn refuse_to_unbind(src: &Resolved, dst: &Resolved) -> Result<()> {
-    // A typical header is a few hundred bytes: read 1 KiB, and the rest only
-    // when the header does not fit.
-    #[cfg(feature = "encryption")]
-    let (first, max) = (
-        1024,
-        crate::encryption::DecodeLimits::default().max_header_len,
-    );
-    #[cfg(not(feature = "encryption"))]
-    let first = OSC_PREFIX.len();
-    #[cfg_attr(not(feature = "encryption"), allow(unused_mut))]
-    let mut head = read_start(src, first as u64).await?;
-    if !head.starts_with(&OSC_PREFIX) {
-        return Ok(());
-    }
-    #[cfg(feature = "encryption")]
-    if head.len() == first
-        && max > first
-        && matches!(
-            crate::encryption::header::HeaderCodec::parse(
-                &head,
-                &crate::encryption::DecodeLimits::default()
-            ),
-            Ok(crate::encryption::header::HeaderParse::NeedMore)
-        )
-    {
-        head = read_start(src, max as u64).await?;
-    }
-    let url = redacted(&src.loc.url);
-    #[cfg(feature = "encryption")]
-    {
-        use crate::encryption::context::KEY_OBJECT;
-        use crate::encryption::header::{HeaderCodec, HeaderParse};
-        match HeaderCodec::parse(&head, &crate::encryption::DecodeLimits::default()) {
-            Ok(HeaderParse::Done { header, .. }) => {
-                if header
-                    .context
-                    .get(KEY_OBJECT)
-                    .is_none_or(|bound| bound == dst.loc.bound_key())
-                {
-                    return Ok(());
-                }
-                return Err(Error::InvalidInput(format!(
-                    "{url} is encrypted and bound to its name; copy it with the encrypted client, which re-encrypts"
-                )));
+    use crate::encryption::DecodeLimits;
+    use crate::encryption::context::KEY_OBJECT;
+    use crate::encryption::envelope::probe_header;
+    use crate::encryption::header::FormatError;
+    match probe_header(src.backend.as_ref(), &src.loc, &DecodeLimits::default()).await? {
+        Ok(stored) => {
+            if stored
+                .header
+                .context
+                .get(KEY_OBJECT)
+                .is_none_or(|bound| bound == dst.loc.bound_key())
+            {
+                Ok(())
+            } else {
+                Err(unbind_refusal(src, "is encrypted and bound to its name"))
             }
-            Ok(HeaderParse::NeedMore) | Err(_) => {}
         }
+        // Not a message of ours: plain bytes, ESDK v1 or a signed suite.
+        Err(
+            FormatError::NotOsc
+            | FormatError::UnsupportedVersion
+            | FormatError::UnsupportedSuite(_),
+        ) => Ok(()),
+        Err(_) => Err(unbind_refusal(
+            src,
+            "looks encrypted and may be bound to its name",
+        )),
     }
-    // Without the `encryption` feature the header cannot be read, so any
-    // object that starts like a message is treated as bound to its own name.
-    #[cfg(not(feature = "encryption"))]
-    if src.loc.bound_key() == dst.loc.bound_key() {
-        return Ok(());
-    }
-    Err(Error::InvalidInput(format!(
-        "{url} looks encrypted and may be bound to its name; copy it with the encrypted client, which re-encrypts"
-    )))
 }
 
-/// Up to `len` bytes from the start of an object, with one ranged GET. When
-/// the range is refused (an empty object, which stores refuse to range over,
-/// or an http(s) server without range support), the start of a plain GET is
-/// read instead and the rest of its body is dropped.
-async fn read_start(src: &Resolved, len: u64) -> Result<Bytes> {
+/// Without the `encryption` feature the header cannot be read, so any object
+/// that starts like a message is treated as bound to its own name.
+#[cfg(not(feature = "encryption"))]
+async fn refuse_to_unbind(src: &Resolved, dst: &Resolved) -> Result<()> {
+    let (_, _, head) = read_start(src.backend.as_ref(), &src.loc, OSC_PREFIX.len() as u64).await?;
+    if !head.starts_with(&OSC_PREFIX) || src.loc.bound_key() == dst.loc.bound_key() {
+        return Ok(());
+    }
+    Err(unbind_refusal(
+        src,
+        "looks encrypted and may be bound to its name",
+    ))
+}
+
+/// The refusal of [`refuse_to_unbind`]: `what` says why.
+fn unbind_refusal(src: &Resolved, what: &str) -> Error {
+    Error::InvalidInput(format!(
+        "{} {what}; copy it with the encrypted client, which re-encrypts",
+        redacted(&src.loc.url)
+    ))
+}
+
+/// Up to `len` bytes from the start of an object, with one ranged GET, and the
+/// object's metadata and attributes. When the range is refused (an empty
+/// object, which stores refuse to range over, or an http(s) server without
+/// range support), the start of a plain GET is read instead and the rest of its
+/// body is dropped.
+pub(crate) async fn read_start(
+    backend: &dyn Backend,
+    loc: &Location,
+    len: u64,
+) -> Result<(ObjectMeta, object_store::Attributes, Bytes)> {
     let options = GetOptions {
         range: Some(object_store::GetRange::Bounded(0..len)),
         ..Default::default()
     };
-    let store = src.backend.store();
-    let result = match store.get_opts(&src.loc.path, options).await {
+    let store = backend.store();
+    let result = match store.get_opts(&loc.path, options).await {
         Ok(r) => r,
         Err(e @ object_store::Error::NotFound { .. }) => return Err(e.into()),
-        Err(e) => match store.get(&src.loc.path).await {
+        Err(e) => match store.get(&loc.path).await {
             Ok(r) => r,
             Err(_) => return Err(e.into()),
         },
     };
     // A store may answer with more than was asked for: keep only `len`.
-    let len = usize::try_from(len).unwrap_or(usize::MAX);
-    let mut buf = BytesMut::new();
-    let mut body = body_stream(result);
-    while buf.len() < len
-        && let Some(chunk) = body.next().await
-    {
-        let chunk = chunk?;
-        let take = chunk.len().min(len - buf.len());
-        buf.extend_from_slice(&chunk[..take]);
-    }
-    Ok(buf.freeze())
+    let (meta, attributes, body) = into_parts(result);
+    Ok((meta, attributes, read_prefix(body, len).await?))
 }
 
 /// The attributes a streamed copy keeps: the content headers always, user
@@ -401,12 +391,9 @@ pub(crate) async fn delete_unchanged_source(src: &Resolved, read: &ObjectMeta) -
         Err(object_store::Error::NotFound { .. }) => return Ok(()),
         Err(e) => return Err(e.into()),
     }
-    match crate::backend::delete_if_unchanged(src.backend.as_ref(), &src.loc.path, read).await {
-        Err(Error::SourceChanged { .. }) => Err(Error::SourceChanged {
-            url: redacted(&src.loc.url),
-        }),
-        done => done,
-    }
+    crate::backend::delete_if_unchanged(src.backend.as_ref(), &src.loc.path, read)
+        .await
+        .map_err(|e| with_source_url(e, src))
 }
 
 /// A URL for messages: no userinfo, query or fragment.
@@ -626,80 +613,33 @@ pub(crate) async fn server_side_copy(
     if !same_backend && !dst.backend.copies_from(src.backend.as_ref()) {
         return Ok(false);
     }
-    let store = src.backend.store();
     let scheme = src.loc.url.scheme();
     if scheme == "file" {
-        if !delete_source {
-            return Ok(false);
-        }
-        if let (Some(from), Some(to)) = (
-            src.backend.local_path(&src.loc.path)?,
-            dst.backend.local_path(&dst.loc.path)?,
-        ) {
-            let plain =
-                crate::client::blocking("Local stat", move || plain_rename(&from, &to)).await?;
-            if !plain {
-                return Ok(false);
-            }
-        }
-        return match store.rename(&src.loc.path, &dst.loc.path).await {
-            Ok(()) => Ok(true),
-            Err(e) if crosses_devices(&e) => Ok(false),
-            Err(e) => Err(e.into()),
+        return if delete_source {
+            rename_file(src, dst).await
+        } else {
+            Ok(false)
         };
     }
-    let before = if delete_source {
-        Some(store.head(&src.loc.path).await?)
+    // One HEAD serves the delete guard of a move and the S3 size check.
+    let s3 = scheme == "s3";
+    let head = if delete_source || (s3 && size.is_none()) {
+        Some(src.backend.store().head(&src.loc.path).await?)
     } else {
         None
     };
-    let mut looked_up = None;
-    if scheme == "s3" {
-        let known = match (size, &before) {
-            (Some(size), _) => size,
-            (None, Some(meta)) => meta.size,
-            (None, None) => {
-                let meta = store.head(&src.loc.path).await?;
-                let size = meta.size;
-                looked_up = Some(meta);
-                size
-            }
-        };
-        if known > S3_MAX_COPY_SOURCE {
-            return Ok(false);
-        }
+    if s3
+        && size
+            .or_else(|| head.as_ref().map(|meta| meta.size))
+            .is_some_and(|known| known > S3_MAX_COPY_SOURCE)
+    {
+        return Ok(false);
     }
-    if !same_backend {
-        let known = before.as_ref().or(looked_up.as_ref());
-        let copied = dst
-            .backend
-            .copy_from(src.backend.as_ref(), &src.loc.path, &dst.loc.path, known)
-            .await;
-        match copied {
-            Ok(true) => {}
-            Ok(false) => return Ok(false),
-            Err(Error::SourceChanged { .. }) => {
-                return Err(Error::SourceChanged {
-                    url: redacted(&src.loc.url),
-                });
-            }
-            Err(e) => return Err(e),
-        }
-    } else if matches!(scheme, "http" | "https") {
-        // A WebDAV COPY without `Overwrite: F` replaces the destination,
-        // and a collection there is deleted with all its members. Overwriting
-        // an existing file is left to a streamed PUT, which a server refuses
-        // on a collection.
-        match store.copy_if_not_exists(&src.loc.path, &dst.loc.path).await {
-            Ok(()) => {}
-            Err(object_store::Error::AlreadyExists { .. }) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        store.copy(&src.loc.path, &dst.loc.path).await?;
+    if !copy_inside(src, dst, same_backend, head.as_ref()).await? {
+        return Ok(false);
     }
     dst.backend.finish_copy(&dst.loc.path).await?;
-    if let Some(before) = before {
+    if let Some(before) = head.filter(|_| delete_source) {
         if !same_backend {
             // A second guard before the source goes: the destination must
             // exist and be as large as the source that was read.
@@ -716,6 +656,74 @@ pub(crate) async fn server_side_copy(
         delete_unchanged_source(src, &before).await?;
     }
     Ok(true)
+}
+
+/// Renames a `file` source onto `dst`: the move of [`server_side_copy`]. Returns
+/// `false` when the caller must stream instead (see [`plain_rename`]; a rename
+/// across devices).
+async fn rename_file(src: &Resolved, dst: &Resolved) -> Result<bool> {
+    if let (Some(from), Some(to)) = (
+        src.backend.local_path(&src.loc.path)?,
+        dst.backend.local_path(&dst.loc.path)?,
+    ) {
+        let plain = crate::client::blocking("Local stat", move || plain_rename(&from, &to)).await?;
+        if !plain {
+            return Ok(false);
+        }
+    }
+    match src
+        .backend
+        .store()
+        .rename(&src.loc.path, &dst.loc.path)
+        .await
+    {
+        Ok(()) => Ok(true),
+        Err(e) if crosses_devices(&e) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The copy of [`server_side_copy`] inside one store or between two backends
+/// of one provider. `known` is the source's metadata when it was looked up.
+/// Returns `false` when the caller must stream instead.
+async fn copy_inside(
+    src: &Resolved,
+    dst: &Resolved,
+    same_backend: bool,
+    known: Option<&ObjectMeta>,
+) -> Result<bool> {
+    if !same_backend {
+        return dst
+            .backend
+            .copy_from(src.backend.as_ref(), &src.loc.path, &dst.loc.path, known)
+            .await
+            .map_err(|e| with_source_url(e, src));
+    }
+    let store = src.backend.store();
+    if matches!(src.loc.url.scheme(), "http" | "https") {
+        // A WebDAV COPY without `Overwrite: F` replaces the destination,
+        // and a collection there is deleted with all its members. Overwriting
+        // an existing file is left to a streamed PUT, which a server refuses
+        // on a collection.
+        return match store.copy_if_not_exists(&src.loc.path, &dst.loc.path).await {
+            Ok(()) => Ok(true),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        };
+    }
+    store.copy(&src.loc.path, &dst.loc.path).await?;
+    Ok(true)
+}
+
+/// `e`, with the source URL filled in when it is [`Error::SourceChanged`]: the
+/// backends do not know the URL.
+fn with_source_url(e: Error, src: &Resolved) -> Error {
+    match e {
+        Error::SourceChanged { .. } => Error::SourceChanged {
+            url: redacted(&src.loc.url),
+        },
+        e => e,
+    }
 }
 
 /// Whether an I/O error of kind `CrossesDevices` (EXDEV) is anywhere in the
@@ -1498,6 +1506,22 @@ mod tests {
         let (spy, backend) = spy_with(Bytes::new()).await;
         for result in plain_copies(&spy, &backend).await {
             result.expect("copied");
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[tokio::test]
+    async fn other_message_versions_and_suites_copy_server_side() {
+        // ESDK v1 and a signed suite are not ours: they pass as plain.
+        for bytes in [
+            &[0x01, 0x80, 0, 0, 1, 2, 3][..],
+            &[0x02, 0x05, 0x78, 0, 1, 2, 3][..],
+        ] {
+            let (spy, backend) = spy_with(Bytes::from_static(bytes)).await;
+            for result in plain_copies(&spy, &backend).await {
+                result.expect("copied");
+            }
+            assert_eq!(Spy::count(&spy.copies), 2);
         }
     }
 

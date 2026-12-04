@@ -159,12 +159,15 @@ pub fn owned_mode(existing: Option<(u32, u32)>, euid: u32) -> Option<u32> {
 /// setuid, setgid or sticky) and the kernel applies the real umask, so a copy
 /// is never more permissive than its source and a private source is staged
 /// privately; with no source nothing changes (`None, None`).
+///
+/// `umask` is asked only when the result depends on it: never for a move with
+/// a known source or a file we own. Learning it costs a few syscalls.
 pub fn modes(
     existing: Option<(u32, u32)>,
     euid: u32,
     source: Option<u32>,
     moving: bool,
-    umask: Option<u32>,
+    umask: impl FnOnce() -> Option<u32>,
 ) -> (Option<u32>, Option<u32>) {
     if moving && let Some(s) = source {
         return (Some(0o600), Some(s & 0o777));
@@ -172,7 +175,7 @@ pub fn modes(
     if let Some(mode) = owned_mode(existing, euid) {
         return (Some(0o600), Some(mode));
     }
-    umask.map_or_else(
+    umask().map_or_else(
         || (source.map(|s| s & 0o777), None),
         |m| {
             let base = source.map_or(0o666, |s| s & 0o777);
@@ -188,11 +191,11 @@ mod tests {
     #[test]
     fn new_file_gets_default_less_umask_after_private_staging() {
         assert_eq!(
-            modes(None, 1000, None, false, Some(0o022)),
+            modes(None, 1000, None, false, || Some(0o022)),
             (Some(0o600), Some(0o644))
         );
         assert_eq!(
-            modes(None, 1000, None, false, Some(0o077)),
+            modes(None, 1000, None, false, || Some(0o077)),
             (Some(0o600), Some(0o600))
         );
     }
@@ -234,33 +237,25 @@ mod tests {
         // A cross-device move gives what a rename gives: the source's bits,
         // without setuid, setgid and sticky, whatever it replaces.
         assert_eq!(
-            modes(
-                Some((0o100_644, 1000)),
-                1000,
-                Some(0o104_600),
-                true,
+            modes(Some((0o100_644, 1000)), 1000, Some(0o104_600), true, || {
                 Some(0o022)
-            ),
+            }),
             (Some(0o600), Some(0o600))
         );
         assert_eq!(
-            modes(None, 1000, Some(0o100_666), true, Some(0o077)),
+            modes(None, 1000, Some(0o100_666), true, || Some(0o077)),
             (Some(0o600), Some(0o666))
         );
         // The same copy keeps the destination's bits.
         assert_eq!(
-            modes(
-                Some((0o100_644, 1000)),
-                1000,
-                Some(0o600),
-                false,
-                Some(0o022)
-            ),
+            modes(Some((0o100_644, 1000)), 1000, Some(0o600), false, || Some(
+                0o022
+            )),
             (Some(0o600), Some(0o644))
         );
         // Without a known source a move is not special.
         assert_eq!(
-            modes(Some((0o100_644, 1000)), 1000, None, true, Some(0o022)),
+            modes(Some((0o100_644, 1000)), 1000, None, true, || Some(0o022)),
             (Some(0o600), Some(0o644))
         );
     }
@@ -298,7 +293,7 @@ mod tests {
 
         assert_eq!(umask, None);
         assert_eq!(
-            modes(None, 1000, Some(0o600), false, umask),
+            modes(None, 1000, Some(0o600), false, || umask),
             (Some(0o600), None)
         );
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0);
@@ -307,30 +302,26 @@ mod tests {
     #[test]
     fn an_unknown_umask_creates_with_the_source_bits() {
         assert_eq!(
-            modes(None, 1000, Some(0o600), false, None),
+            modes(None, 1000, Some(0o600), false, || None),
             (Some(0o600), None)
         );
         assert_eq!(
-            modes(None, 1000, Some(0o104_755), false, None),
+            modes(None, 1000, Some(0o104_755), false, || None),
             (Some(0o755), None)
         );
-        assert_eq!(modes(None, 1000, None, false, None), (None, None));
+        assert_eq!(modes(None, 1000, None, false, || None), (None, None));
     }
 
     #[test]
     fn own_destination_keeps_its_mode_without_special_bits() {
         assert_eq!(
-            modes(Some((0o104_600, 1000)), 1000, None, false, None),
+            modes(Some((0o104_600, 1000)), 1000, None, false, || None),
             (Some(0o600), Some(0o600))
         );
         assert_eq!(
-            modes(
-                Some((0o100_640, 1000)),
-                1000,
-                Some(0o600),
-                false,
-                Some(0o022)
-            ),
+            modes(Some((0o100_640, 1000)), 1000, Some(0o600), false, || Some(
+                0o022
+            )),
             (Some(0o600), Some(0o640))
         );
     }
@@ -338,7 +329,7 @@ mod tests {
     #[test]
     fn foreign_destination_is_treated_as_new() {
         assert_eq!(
-            modes(Some((0o100_666, 0)), 1000, None, false, Some(0o022)),
+            modes(Some((0o100_666, 0)), 1000, None, false, || Some(0o022)),
             (Some(0o600), Some(0o644))
         );
     }
@@ -346,12 +337,33 @@ mod tests {
     #[test]
     fn copy_takes_source_mode_less_umask() {
         assert_eq!(
-            modes(None, 1000, Some(0o104_755), false, Some(0o022)),
+            modes(None, 1000, Some(0o104_755), false, || Some(0o022)),
             (Some(0o600), Some(0o755))
         );
         assert_eq!(
-            modes(None, 1000, Some(0o600), false, Some(0o022)),
+            modes(None, 1000, Some(0o600), false, || Some(0o022)),
             (Some(0o600), Some(0o600))
         );
+    }
+
+    #[test]
+    fn the_umask_is_learned_only_when_the_result_depends_on_it() {
+        let never = || -> Option<u32> { panic!("the umask is not needed") };
+        // A move with a known source, and a file we own, ignore the umask.
+        assert_eq!(
+            modes(None, 1000, Some(0o640), true, never),
+            (Some(0o600), Some(0o640))
+        );
+        assert_eq!(
+            modes(Some((0o100_644, 1000)), 1000, None, false, never),
+            (Some(0o600), Some(0o644))
+        );
+        // A new file needs it, once.
+        let mut calls = 0;
+        let _ = modes(None, 1000, None, false, || {
+            calls += 1;
+            Some(0o022)
+        });
+        assert_eq!(calls, 1);
     }
 }

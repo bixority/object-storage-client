@@ -7,23 +7,21 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use object_store::{
-    Attributes, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
-    UpdateVersion,
+    Attributes, GetOptions, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt, UpdateVersion,
 };
 use url::Url;
 
 use super::context::{EncryptionContext, KEY_OBJECT, is_reserved};
 use super::frame::{Decryptor, Encryptor, FrameLayout, Progress};
 use super::header::{CLASSIFY_LEN, DecodeLimits, FormatError, Header, HeaderCodec, HeaderParse};
-use super::keys::keyring::NAMESPACE;
 use super::keys::raw_aes::key_name_in;
 use super::keys::{KeyError, KeyProvider, Keyring};
 use super::suite::{DecryptError, fresh_message_material};
-use crate::backend::{Backend, body_stream};
+use crate::backend::{Backend, body_stream, into_parts};
 use crate::client::{EncryptionInfo, Error, ObjectMetadata, ReencryptOptions, Reencrypted, Result};
 use crate::codec::{
     ByteStream, CallerContext, Codec, Location, MAX_PREALLOC, Resolved, Transfer,
-    delete_unchanged_source, redacted, same_object, sealed,
+    delete_unchanged_source, read_start, redacted, same_object, sealed,
 };
 use crate::hex;
 use crate::upload::{UploadOptions, upload_stream};
@@ -47,7 +45,7 @@ pub(crate) struct StoredHeader {
 }
 
 /// `namespace` is the provider ID whose EDKs name the keys listed.
-pub(crate) fn encryption_info(h: &Header, namespace: &str) -> EncryptionInfo {
+pub(crate) fn encryption_info(h: Header, namespace: &str) -> EncryptionInfo {
     EncryptionInfo {
         format: FORMAT_NAME.to_owned(),
         message_id: hex::encode(&h.message_id),
@@ -57,7 +55,7 @@ pub(crate) fn encryption_info(h: &Header, namespace: &str) -> EncryptionInfo {
             .filter_map(|e| key_name_in(e, namespace).map(str::to_owned))
             .collect(),
         frame_length: h.frame_length,
-        context: h.context.0.clone(),
+        context: h.context.0,
     }
 }
 
@@ -149,102 +147,57 @@ fn read_err(url: &Url, e: DecryptError) -> Error {
     }
 }
 
-/// Collects at most `limit` bytes of `result` and drops the rest of the body
-/// unread, so a store that answers a range request with more than was asked
-/// for cannot make a header probe buffer a whole object.
-async fn read_prefix(result: GetResult, limit: u64) -> Result<Bytes> {
-    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut buf = BytesMut::new();
-    let mut body = body_stream(result);
-    while buf.len() < limit
-        && let Some(chunk) = body.next().await
-    {
-        let chunk = chunk?;
-        let take = chunk.len().min(limit - buf.len());
-        buf.extend_from_slice(&chunk[..take]);
-    }
-    Ok(buf.freeze())
-}
-
 /// Bytes of the first header read. A typical header is a few hundred bytes.
 const FIRST_HEADER_READ: usize = 1024;
 
-/// One ranged GET of the first `end` bytes of an object, with its metadata.
-async fn read_head(
-    backend: &dyn Backend,
-    loc: &Location,
-    end: u64,
-) -> Result<(ObjectMeta, Attributes, Bytes)> {
-    let options = GetOptions {
-        range: Some(GetRange::Bounded(0..end)),
-        ..Default::default()
-    };
-    let result = match backend.store().get_opts(&loc.path, options).await {
-        Ok(r) => r,
-        Err(e) => return Err(empty_or(backend, loc, e).await),
-    };
-    let (meta, attributes) = (result.meta.clone(), result.attributes.clone());
-    let buf = read_prefix(result, end).await?;
-    Ok((meta, attributes, buf))
-}
-
 /// Reads and parses a message header with a ranged GET of the first 1 KiB.
 /// A header that does not fit there is read again with one GET of up to
-/// `max_header_len` bytes, which covers any header the limits accept. Needs
-/// no keys.
+/// `max_header_len` bytes, which covers any header the limits accept. A store
+/// that refuses the range, as some http(s) servers do, is read with a plain
+/// GET instead (see `read_start`): the start is kept and the rest dropped.
+/// Needs no keys.
 async fn read_header(
     backend: &dyn Backend,
     loc: &Location,
     limits: &DecodeLimits,
 ) -> Result<StoredHeader> {
+    probe_header(backend, loc, limits)
+        .await?
+        .map_err(|e| read_err(&loc.url, DecryptError::Format(e)))
+}
+
+/// [`read_header`] without turning the classification into an error: the
+/// outer result carries the storage errors, the inner one what the bytes
+/// are (an object that is not a message, one that is cut short or damaged).
+/// Nothing is allocated for the inner error.
+pub(crate) async fn probe_header(
+    backend: &dyn Backend,
+    loc: &Location,
+    limits: &DecodeLimits,
+) -> Result<std::result::Result<StoredHeader, FormatError>> {
     let max = limits.max_header_len as u64;
     let mut end = max.min(FIRST_HEADER_READ as u64);
     loop {
-        let (meta, attributes, buf) = read_head(backend, loc, end).await?;
+        let (meta, attributes, buf) = read_start(backend, loc, end).await?;
         if buf.len() < CLASSIFY_LEN {
-            return Err(read_err(
-                &loc.url,
-                DecryptError::Format(FormatError::NotOsc),
-            ));
+            return Ok(Err(FormatError::NotOsc));
         }
-        let parsed = HeaderCodec::parse(&buf, limits)
-            .map_err(|e| read_err(&loc.url, DecryptError::Format(e)))?;
-        match parsed {
-            HeaderParse::Done {
+        match HeaderCodec::parse(&buf, limits) {
+            Err(e) => return Ok(Err(e)),
+            Ok(HeaderParse::Done {
                 header, header_len, ..
-            } => {
-                return Ok(StoredHeader {
+            }) => {
+                return Ok(Ok(StoredHeader {
                     header,
                     header_len,
                     meta,
                     attributes,
-                });
+                }));
             }
             // The object may hold more than was read: ask for the rest once.
-            HeaderParse::NeedMore if end < max && buf.len() as u64 == end => end = max,
-            HeaderParse::NeedMore => {
-                return Err(read_err(
-                    &loc.url,
-                    DecryptError::Format(FormatError::Truncated),
-                ));
-            }
+            Ok(HeaderParse::NeedMore) if end < max && buf.len() as u64 == end => end = max,
+            Ok(HeaderParse::NeedMore) => return Ok(Err(FormatError::Truncated)),
         }
-    }
-}
-
-/// Stores reject a range over an empty object; that is a plain empty object,
-/// not an error of the store. Any other failure is returned as is.
-async fn empty_or(backend: &dyn Backend, loc: &Location, e: object_store::Error) -> Error {
-    if matches!(e, object_store::Error::NotFound { .. }) {
-        return e.into();
-    }
-    let head = GetOptions {
-        head: true,
-        ..Default::default()
-    };
-    match backend.store().get_opts(&loc.path, head).await {
-        Ok(r) if r.meta.size == 0 => read_err(&loc.url, DecryptError::Format(FormatError::NotOsc)),
-        _ => e.into(),
     }
 }
 
@@ -255,14 +208,15 @@ async fn empty_or(backend: &dyn Backend, loc: &Location, e: object_store::Error)
 /// # Errors
 /// [`Error::NotEncrypted`] for objects that are not envelope messages,
 /// [`Error::Decryption`] for malformed headers, and storage errors.
-#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+#[cfg(feature = "cli")]
 pub(crate) async fn inspect_encryption_raw(
     client: &crate::ObjectStorageClient,
     url: &str,
 ) -> Result<EncryptionInfo> {
+    use super::keys::keyring::NAMESPACE;
     let r = client.resolve(url)?;
     let h = read_header(r.backend.as_ref(), &r.loc, &DecodeLimits::default()).await?;
-    Ok(encryption_info(&h.header, NAMESPACE))
+    Ok(encryption_info(h.header, NAMESPACE))
 }
 
 impl Envelope {
@@ -287,7 +241,7 @@ impl Envelope {
         loc: &Location,
     ) -> Result<EncryptionInfo> {
         Ok(encryption_info(
-            &self.read_header(backend, loc).await?.header,
+            self.read_header(backend, loc).await?.header,
             self.cfg.key_provider.namespace(),
         ))
     }
@@ -511,8 +465,8 @@ impl Envelope {
 
         // The body is pinned to the version whose header was just read.
         let version = UpdateVersion {
-            e_tag: stored.meta.e_tag.clone(),
-            version: stored.meta.version.clone(),
+            e_tag: stored.meta.e_tag,
+            version: stored.meta.version,
         };
         let get = GetOptions {
             if_match: version.e_tag.clone(),
@@ -891,7 +845,7 @@ impl sealed::CodecImpl for Envelope {
                 DecryptError::Format(FormatError::Malformed("stored length")),
             )
         })?;
-        let encryption = encryption_info(&h.header, self.cfg.key_provider.namespace());
+        let encryption = encryption_info(h.header, self.cfg.key_provider.namespace());
         Ok(ObjectMetadata::from_head(
             h.meta,
             &h.attributes,
@@ -922,11 +876,11 @@ impl sealed::CodecImpl for Envelope {
         )
         .map_err(|e| write_err(&e))?;
         let got = src.backend.store().get(&src.loc.path).await?;
-        let read = got.meta.clone();
+        let (read, _, body) = into_parts(got);
         let slot = Arc::new(OnceLock::new());
         let plain = self.decode_stream(
             src.loc.url.clone(),
-            body_stream(got),
+            body,
             self.bound_key(&src.loc),
             Some(OnHeader::Fill(Arc::clone(&slot))),
         );

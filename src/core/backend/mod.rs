@@ -32,7 +32,7 @@ pub use aws_profile::AwsProfile;
 #[cfg(feature = "gui")]
 pub use aws_profile::{files_at as profile_files_at, settings as profile_settings};
 pub use body::FILE_BUF;
-pub use body::body_stream;
+pub use body::{body_stream, into_parts, read_prefix};
 #[cfg(feature = "gui")]
 pub use connector::http_client;
 use connector::{BoundedConnector, BucketClient, ClientCache, SharedConnector, Transport};

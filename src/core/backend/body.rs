@@ -1,9 +1,9 @@
 //! Reading the body of a `GetResult`.
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
-use object_store::{GetResult, GetResultPayload};
+use object_store::{Attributes, GetResult, GetResultPayload, ObjectMeta};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -24,13 +24,51 @@ const FILE_CHUNK: u64 = FILE_BUF as u64;
 /// plain reader could not tell from a complete one. Any other payload is
 /// `object_store`'s own stream.
 pub fn body_stream(result: GetResult) -> BoxStream<'static, object_store::Result<Bytes>> {
-    let range = result.range.clone();
-    match result.payload {
+    into_parts(result).2
+}
+
+/// Splits `result` into the metadata and attributes it carries and its body
+/// (see [`body_stream`]), moving them out instead of cloning.
+pub fn into_parts(
+    result: GetResult,
+) -> (
+    ObjectMeta,
+    Attributes,
+    BoxStream<'static, object_store::Result<Bytes>>,
+) {
+    let GetResult {
+        payload,
+        meta,
+        range,
+        attributes,
+        ..
+    } = result;
+    let body = match payload {
         GetResultPayload::File(file, path) => {
             file_stream(file, path, range.start, range.end - range.start)
         }
         GetResultPayload::Stream(stream) => stream,
+    };
+    (meta, attributes, body)
+}
+
+/// Collects at most `limit` bytes of `body` and drops the rest unread, so a
+/// store that answers a range request with more than was asked for cannot
+/// make a header probe buffer a whole object.
+pub async fn read_prefix(
+    mut body: BoxStream<'static, object_store::Result<Bytes>>,
+    limit: u64,
+) -> object_store::Result<Bytes> {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut buf = BytesMut::new();
+    while buf.len() < limit
+        && let Some(chunk) = body.next().await
+    {
+        let chunk = chunk?;
+        let take = chunk.len().min(limit - buf.len());
+        buf.extend_from_slice(&chunk[..take]);
     }
+    Ok(buf.freeze())
 }
 
 fn read_error(source: std::io::Error) -> object_store::Error {
@@ -207,5 +245,33 @@ mod tests {
             .set_len(10)
             .unwrap();
         assert!(body_stream(got).try_collect::<Vec<_>>().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn into_parts_moves_the_metadata_out_with_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let path = ObjectPath::from("f");
+        store.put(&path, data(1000).into()).await.unwrap();
+
+        let got = store.get(&path).await.unwrap();
+        let want = got.meta.clone();
+        let (meta, attributes, body) = into_parts(got);
+        assert_eq!(meta, want);
+        assert!(attributes.is_empty());
+        let body: Vec<Bytes> = body.try_collect().await.unwrap();
+        assert_eq!(body.concat(), data(1000));
+    }
+
+    #[tokio::test]
+    async fn a_prefix_is_cut_at_the_limit_and_a_short_body_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let path = ObjectPath::from("f");
+        store.put(&path, data(1000).into()).await.unwrap();
+        let body = body_stream(store.get(&path).await.unwrap());
+        assert_eq!(read_prefix(body, 10).await.unwrap(), data(1000)[..10]);
+        let body = body_stream(store.get(&path).await.unwrap());
+        assert_eq!(read_prefix(body, 5000).await.unwrap().len(), 1000);
     }
 }

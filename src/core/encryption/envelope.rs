@@ -612,11 +612,10 @@ fn caller_context(header: &Header) -> CallerContext {
         .collect()
 }
 
-fn seal_all(header: &Bytes, mut enc: Encryptor, data: &[u8]) -> Bytes {
+fn seal_all(header: &Bytes, enc: Encryptor, data: &[u8]) -> Bytes {
     let mut out = BytesMut::with_capacity(header.len() + enc.sealed_len_bound(data.len()));
     out.extend_from_slice(header);
-    enc.update(data, &mut out);
-    enc.finish(&mut out);
+    enc.seal_whole(data, &mut out);
     out.freeze()
 }
 

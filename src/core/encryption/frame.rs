@@ -191,7 +191,8 @@ impl Encryptor {
                 message_id,
                 frame_length,
                 next_seq: 1,
-                pending: Vec::with_capacity(frame_length.min(1 << 20)),
+                // Allocated on the first partial frame, see `update`.
+                pending: Vec::new(),
             },
         ))
     }
@@ -242,7 +243,32 @@ impl Encryptor {
             seal_frame(&self.keys, &self.message_id, seq, false, &data[..f], out);
             data = &data[f..];
         }
+        if self.pending.capacity() == 0 && !data.is_empty() {
+            self.pending.reserve_exact(f.min(1 << 20));
+        }
         self.pending.extend_from_slice(data);
+    }
+
+    /// Seals a whole message of `data` in one call: the same bytes as `update`
+    /// of `data` followed by `finish`, without buffering the trailing partial
+    /// frame.
+    ///
+    /// # Panics
+    /// If the message would exceed 2^32 - 2 frames.
+    pub fn seal_whole(mut self, data: &[u8], out: &mut BytesMut) {
+        let mut frames = data.chunks_exact(self.frame_length);
+        for f in &mut frames {
+            let seq = self.take_seq();
+            seal_frame(&self.keys, &self.message_id, seq, false, f, out);
+        }
+        seal_frame(
+            &self.keys,
+            &self.message_id,
+            self.next_seq,
+            true,
+            frames.remainder(),
+            out,
+        );
     }
 
     /// Emits the final frame, which may be empty.
@@ -918,6 +944,44 @@ mod tests {
 
     fn sizes() -> Vec<usize> {
         vec![0, 1, FU - 1, FU, FU + 1, 3 * FU, 3 * FU + 7]
+    }
+
+    #[test]
+    fn seal_whole_equals_update_and_finish() {
+        let limits = DecodeLimits::default();
+        let new = || {
+            Encryptor::with_limits(
+                &dek(0x42),
+                [9; 32],
+                EncryptionContext::new_reserved(Some("obj/key")),
+                vec![edk()],
+                F,
+                &limits,
+            )
+            .expect("encryptor")
+            .1
+        };
+        for n in [
+            0,
+            1,
+            FU - 1,
+            FU,
+            FU + 1,
+            2 * FU - 1,
+            2 * FU,
+            2 * FU + 1,
+            5 * FU - 1,
+            5 * FU,
+            5 * FU + 1,
+        ] {
+            let data = plain(n, 0);
+            let (mut a, mut b) = (BytesMut::new(), BytesMut::new());
+            new().seal_whole(&data, &mut a);
+            let mut enc = new();
+            enc.update(&data, &mut b);
+            enc.finish(&mut b);
+            assert_eq!(a, b, "{n}");
+        }
     }
 
     #[test]

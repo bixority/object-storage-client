@@ -16,6 +16,10 @@ pub const FILE_BUF: usize = 512 * 1024;
 /// [`FILE_BUF`] as a length.
 const FILE_CHUNK: u64 = FILE_BUF as u64;
 
+/// The most memory reserved up front for a body whose size the provider
+/// declared. Buffers grow as data arrives, so a hostile length costs nothing.
+pub const MAX_PREALLOC: usize = 16 << 20;
+
 /// The body of `result` as a stream of chunks.
 ///
 /// A local file is read in [`FILE_CHUNK`] pieces: one seek to the start of the

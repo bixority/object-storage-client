@@ -38,6 +38,7 @@ pub use aws_profile::{
     files_at as profile_files_at, profile_chain, settings_of as profile_settings_of,
 };
 pub use body::FILE_BUF;
+pub use body::MAX_PREALLOC;
 pub use body::{body_stream, into_parts, read_prefix};
 use connector::{BoundedConnector, ClientCache, SharedConnector};
 #[cfg(feature = "gui")]

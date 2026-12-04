@@ -7,8 +7,8 @@
 //! that every response is safe to collect: successful bodies report a
 //! size hint that is capped, and error bodies are cut to a few KiB.
 
+use super::MAX_PREALLOC;
 use super::Transport;
-use crate::codec::MAX_PREALLOC;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;

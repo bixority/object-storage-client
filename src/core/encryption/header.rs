@@ -1,7 +1,5 @@
 //! ESDK message format v2 header (suite `0x0478`, framed) with decode limits.
 
-use std::ops::Range;
-
 use super::context::{EncryptionContext, FORMAT_V1, KEY_FORMAT, put_len};
 
 const VERSION_2: u8 = 0x02;
@@ -179,8 +177,6 @@ pub enum HeaderParse {
         header: Header,
         /// Total header length including the auth tag.
         header_len: usize,
-        /// Bytes covered by the header tag (`0..header_len - 16`).
-        authenticated_bytes: Range<usize>,
     },
 }
 
@@ -348,7 +344,6 @@ impl HeaderCodec {
                 auth_tag,
             },
             header_len,
-            authenticated_bytes: 0..header_len - 16,
         })
     }
 
@@ -414,6 +409,7 @@ mod tests {
     use crate::hex;
     use std::collections::BTreeMap;
 
+    use std::ops::Range;
     #[test]
     fn unknown_format_is_truncated_in_debug_too() {
         let d = format!("{:?}", FormatError::UnknownFormat("x".repeat(10_000)));
@@ -465,11 +461,9 @@ mod tests {
 
     fn parse_ok(bytes: &[u8]) -> (Header, usize, Range<usize>) {
         match HeaderCodec::parse(bytes, &DecodeLimits::default()) {
-            Ok(HeaderParse::Done {
-                header,
-                header_len,
-                authenticated_bytes,
-            }) => (header, header_len, authenticated_bytes),
+            Ok(HeaderParse::Done { header, header_len }) => {
+                (header, header_len, 0..header_len - 16)
+            }
             other => panic!("expected Done, got {other:?}"),
         }
     }

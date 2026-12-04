@@ -382,11 +382,8 @@ mod tests {
         let provider = esdk_provider();
         for v in &ESDK.vectors {
             let (file, bytes) = (&v.file, &v.bytes);
-            let HeaderParse::Done {
-                header,
-                header_len,
-                authenticated_bytes,
-            } = HeaderCodec::parse(bytes, &DecodeLimits::default()).expect("parse")
+            let HeaderParse::Done { header, header_len } =
+                HeaderCodec::parse(bytes, &DecodeLimits::default()).expect("parse")
             else {
                 panic!("{file}: incomplete header");
             };
@@ -395,6 +392,7 @@ mod tests {
             let keys = derive(&dek, &header.message_id);
             assert_eq!(keys.commitment, header.commitment, "{file}");
 
+            let authenticated_bytes = 0..header_len - 16;
             let auth = &bytes[authenticated_bytes.clone()];
             assert_eq!(auth[auth.len() - 32..], header.commitment, "{file}");
             verify_header(&keys, auth, &header.auth_tag).expect(file);

@@ -354,8 +354,9 @@ pub struct Decryptor {
     required: CallerContext,
     buf: BytesMut,
     header: Option<Header>,
-    /// Header bytes covered by the auth tag.
-    header_raw: Vec<u8>,
+    /// Length of the header (tag included) at the front of `buf` while the
+    /// key is awaited. The header stays in `buf` so it can be verified in place.
+    header_len: usize,
     keys: Option<MessageKeys>,
     next_seq: u32,
     /// Buffer length below which re-parsing the incomplete header cannot
@@ -383,7 +384,7 @@ impl Decryptor {
             required: CallerContext::new(),
             buf: BytesMut::new(),
             header: None,
-            header_raw: Vec::new(),
+            header_len: 0,
             keys: None,
             next_seq: 1,
             header_min_len: 0,
@@ -480,11 +481,13 @@ impl Decryptor {
             "header missing while awaiting key",
         ))?;
         let keys = derive(dek, &header.message_id);
-        verify_header(
-            &keys,
-            &std::mem::take(&mut self.header_raw),
-            &header.auth_tag,
-        )?;
+        let authenticated = self
+            .buf
+            .get(..self.header_len - TAG_LEN)
+            .ok_or(DecryptError::InvalidState("header missing from buffer"))?;
+        verify_header(&keys, authenticated, &header.auth_tag)?;
+        self.buf.advance(self.header_len);
+        self.header_len = 0;
         self.keys = Some(keys);
         self.state = State::Frames;
         self.drain_frames()
@@ -587,11 +590,7 @@ impl Decryptor {
                 self.header_min_len = min_len;
                 Ok(Progress::NeedMore)
             }
-            HeaderParse::Done {
-                header,
-                header_len,
-                authenticated_bytes,
-            } => {
+            HeaderParse::Done { header, header_len } => {
                 if let Some(expected) = &self.expected_key {
                     let found = header.context.get(super::context::KEY_OBJECT);
                     if found != Some(expected.as_str()) {
@@ -606,8 +605,7 @@ impl Decryptor {
                         return Err(DecryptError::ContextMismatch { key: key.clone() });
                     }
                 }
-                self.header_raw = self.buf[authenticated_bytes].to_vec();
-                self.buf.advance(header_len);
+                self.header_len = header_len;
                 self.header = Some(header);
                 self.state = State::AwaitKey;
                 Ok(Progress::NeedKey)

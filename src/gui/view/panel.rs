@@ -11,7 +11,7 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 /// Height of one table row.
-const ROW_HEIGHT: f32 = 20.0;
+pub(super) const ROW_HEIGHT: f32 = 20.0;
 /// Width of a panel's border, active or not: switching panels moves nothing.
 const BORDER_WIDTH: f32 = 2.0;
 /// Rows a page moves before the table was first drawn.
@@ -81,16 +81,13 @@ pub(super) fn draw(ui: &mut egui::Ui, state: &AppState, side: Side, actions: &mu
                     // Always the same widget tree, whichever panel is active: a
                     // click that activates a panel must still reach its row on
                     // release, which needs the row to keep its id.
-                    ui.scope(|ui| {
-                        if !active {
-                            // The selection of an inactive panel is greyed out.
-                            let visuals = ui.visuals_mut();
-                            visuals.selection.bg_fill = desaturate(visuals.selection.bg_fill);
-                            visuals.selection.stroke.color =
-                                desaturate(visuals.selection.stroke.color);
-                        }
-                        table(ui, panel, side, height, actions);
-                    });
+                    if !active {
+                        // The selection of an inactive panel is greyed out.
+                        let visuals = ui.visuals_mut();
+                        visuals.selection.bg_fill = desaturate(visuals.selection.bg_fill);
+                        visuals.selection.stroke.color = desaturate(visuals.selection.stroke.color);
+                    }
+                    table(ui, panel, side, height, actions);
                 });
             });
             footer_row(ui, panel, side, actions);
@@ -233,13 +230,9 @@ fn table(
             });
         });
     let body = output.inner_rect;
-    highlight::draw_cursor_band(
-        ui,
-        cursor_at.map(|at| at + offset),
-        (body, output.state.clamped_offset().y),
-        ROW_HEIGHT,
-        ui.visuals().selection.stroke.color,
-    );
+    if let Some(at) = cursor_at {
+        highlight::draw_cursor_band(ui, at + offset, body, output.state.clamped_offset().y);
+    }
     let rows = (body.height() / (ROW_HEIGHT + spacing)).floor();
     // Truncation is the point: whole rows only, at least one.
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

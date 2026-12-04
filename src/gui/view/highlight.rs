@@ -1,6 +1,7 @@
 //! Highlights of the panels: the band of the cursor row and the fill of
 //! selected rows.
 
+use super::panel::ROW_HEIGHT;
 use eframe::egui;
 
 /// Alpha of the band behind the cursor row, over the full width of the table.
@@ -15,15 +16,9 @@ pub(super) fn row_top(row: usize, row_height: f32, spacing: f32) -> f32 {
 /// Draws the band over the full width of the cursor row `row` of a table whose
 /// scrolled body is `body` and whose content is scrolled by `scroll`. Paints
 /// only; takes no input.
-pub(super) fn draw_cursor_band(
-    ui: &egui::Ui,
-    row: Option<usize>,
-    geometry: (egui::Rect, f32),
-    row_height: f32,
-    color: egui::Color32,
-) {
-    let Some(row) = row else { return };
-    let (body, scroll) = geometry;
+pub(super) fn draw_cursor_band(ui: &egui::Ui, row: usize, body: egui::Rect, scroll: f32) {
+    let row_height = ROW_HEIGHT;
+    let color = ui.visuals().selection.stroke.color;
     let spacing = ui.spacing().item_spacing.y;
     let y = body.top() + row_top(row, row_height, spacing) - scroll;
     let band = egui::Rect::from_min_size(

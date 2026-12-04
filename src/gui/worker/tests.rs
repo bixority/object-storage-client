@@ -42,6 +42,11 @@ fn start_with(factory: Factory<crate::codec::Plain>) -> (WorkerHandle, Arc<Atomi
     (handle, repaints)
 }
 
+/// A test URL as the `Location` the commands carry.
+fn loc(url: &str) -> Location {
+    Location::parse(url).expect("test url parses")
+}
+
 fn dir_url(dir: &std::path::Path) -> String {
     let url = url::Url::from_directory_path(dir).expect("directory URL");
     url.to_string()
@@ -106,7 +111,7 @@ async fn list_sends_page_and_repaints() {
             conn: local(),
             side: Side::Left,
             seq: 1,
-            url,
+            dir: loc(&url),
             token: None,
         },
     )
@@ -147,7 +152,7 @@ async fn list_names(handle: &mut WorkerHandle, conn: &Arc<Connection>, seq: u64)
         side: Side::Left,
         seq,
         conn: Arc::clone(conn),
-        url: "s3://b/".to_owned(),
+        dir: loc("s3://b/"),
         token: None,
     };
     send(handle, command).await;
@@ -306,7 +311,7 @@ async fn a_client_build_error_is_the_error_of_the_command() {
         side: Side::Right,
         seq: 5,
         conn: Arc::clone(&conn),
-        url: "s3://b/".to_owned(),
+        dir: loc("s3://b/"),
         token: None,
     };
     send(&handle, list).await;
@@ -403,7 +408,7 @@ async fn new_listing_aborts_previous() {
             conn: local(),
             side: Side::Left,
             seq: 1,
-            url: stalled().await,
+            dir: loc(&stalled().await),
             token: None,
         },
     )
@@ -414,7 +419,7 @@ async fn new_listing_aborts_previous() {
             conn: local(),
             side: Side::Left,
             seq: 2,
-            url: dir_url(dir.path()),
+            dir: loc(&dir_url(dir.path())),
             token: None,
         },
     )
@@ -472,8 +477,9 @@ async fn execute_reports_progress_and_finishes() {
             other => panic!("unexpected {other:?}"),
         }
     };
+    // Progress is throttled, but the final count always gets through.
     progress.sort_unstable();
-    assert_eq!(progress, [(1, 2), (2, 2)]);
+    assert_eq!(progress.last(), Some(&(2, 2)));
     assert_eq!(outcome.done, 2);
     assert!(!outcome.cancelled);
     assert!(dst.path().join("a").exists() && dst.path().join("b").exists());
@@ -571,19 +577,19 @@ async fn make_folder_creates_nested_and_reports_an_existing_one() {
             &handle,
             Command::MakeFolder {
                 side: Side::Right,
-                url: url.clone(),
+                dir: loc(&url),
             },
         )
         .await;
         let Event::FolderMade {
             side,
-            url: made,
+            dir: made,
             result,
         } = next(&mut handle).await
         else {
             panic!("expected FolderMade");
         };
-        assert_eq!((side, made.as_str()), (Side::Right, url.as_str()));
+        assert_eq!((side, made), (Side::Right, loc(&url)));
         assert_eq!(result, Ok(expected));
     }
     assert!(dir.path().join("a/b/c").is_dir());
@@ -599,7 +605,7 @@ async fn make_folder_through_a_file_fails() {
         &handle,
         Command::MakeFolder {
             side: Side::Left,
-            url,
+            dir: loc(&url),
         },
     )
     .await;
@@ -619,7 +625,7 @@ async fn make_folder_onto_a_file_is_an_error_not_an_existing_folder() {
         &handle,
         Command::MakeFolder {
             side: Side::Left,
-            url,
+            dir: loc(&url),
         },
     )
     .await;
@@ -627,4 +633,20 @@ async fn make_folder_onto_a_file_is_an_error_not_an_existing_folder() {
         panic!("expected FolderMade");
     };
     assert!(result.is_err(), "{result:?}");
+}
+
+#[test]
+fn throttle_lets_the_first_and_the_last_event_through_and_holds_back_the_rest() {
+    let throttle = Throttle::new(Duration::from_secs(3600));
+    assert!(throttle.due(false));
+    assert!(!throttle.due(false));
+    assert!(!throttle.due(false));
+    assert!(throttle.due(true));
+}
+
+#[test]
+fn throttle_lets_an_event_through_once_the_interval_has_passed() {
+    let throttle = Throttle::new(Duration::ZERO);
+    assert!(throttle.due(false));
+    assert!(throttle.due(false));
 }

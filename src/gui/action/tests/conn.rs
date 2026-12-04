@@ -71,7 +71,7 @@ fn selecting_a_connection_shows_its_root() {
                 side: Side::Left,
                 seq: panel.seq,
                 conn: Arc::clone(&panel.connection),
-                url: url.to_owned(),
+                dir: loc(url),
                 token: None,
             }]
         );

@@ -1,10 +1,11 @@
 //! The modal dialogs. Enter takes the answer that cannot lose data; Esc cancels.
 
-use super::{count, doing, verb};
+use super::count;
 use crate::gui::action::{Action, Answer};
 use crate::gui::display;
 use crate::gui::model::{AppState, Dialog, OpKind, Outcome};
 use eframe::egui;
+use std::fmt::Write as _;
 
 /// Height of one line of the failure list.
 const LINE_HEIGHT: f32 = 18.0;
@@ -87,8 +88,26 @@ fn body(
     match dialog {
         Dialog::Rename {
             from, to, error, ..
-        } => rename(ui, from, to, *error, actions),
-        Dialog::NewFolder { name, error, .. } => new_folder(ui, name, *error, actions),
+        } => name_dialog(
+            ui,
+            (
+                "Rename",
+                &format!("New name for {}:", display::text(from)),
+                "Rename",
+            ),
+            (to, *error),
+            actions,
+        ),
+        Dialog::NewFolder { name, error, .. } => name_dialog(
+            ui,
+            (
+                "New folder",
+                "Name of the folder; use / for nested folders:",
+                "Create",
+            ),
+            (name, *error),
+            actions,
+        ),
         Dialog::Overwrite {
             kind,
             existing,
@@ -107,13 +126,13 @@ fn body(
             )
         }
         Dialog::Unchecked { kind, total, dst } => {
-            ui.heading(format!("{} {}?", verb(*kind), count(*total, "item")));
+            ui.heading(format!("{} {}?", kind.verb(), count(*total, "item")));
             ui.label(format!(
                 "There are too many items to check for existing ones. Anything with the same name in {dst} will be overwritten."
             ));
             buttons(
                 ui,
-                &[(verb(*kind), Answer::Proceed), ("Cancel", Answer::Cancel)],
+                &[(kind.verb(), Answer::Proceed), ("Cancel", Answer::Cancel)],
             )
         }
         Dialog::ConfirmMove { total, dst } => {
@@ -132,25 +151,28 @@ fn body(
         Dialog::Login {
             label, code, error, ..
         } => login(ui, label, code.as_ref(), error.as_deref()),
-        Dialog::Quit => {
-            if let Some(job) = &state.job {
-                // The job keeps running behind the question: show its live count.
-                ui.heading(format!("Quit while {}?", doing(job.kind)));
-                ui.label(format!(
-                    "{} of {} done. Quitting stops the job; finished items stay done.",
-                    job.done,
-                    count(job.total, "item")
-                ));
-                buttons(
-                    ui,
-                    &[("Quit", Answer::Proceed), ("Keep running", Answer::Cancel)],
-                )
-            } else {
-                ui.heading("The job has ended.");
-                ui.label("Quit now?");
-                buttons(ui, &[("Quit", Answer::Proceed), ("Stay", Answer::Cancel)])
-            }
-        }
+        Dialog::Quit => quit(ui, state),
+    }
+}
+
+/// The question before quitting, with the live count of a running job.
+fn quit(ui: &mut egui::Ui, state: &AppState) -> Option<Answer> {
+    if let Some(job) = &state.job {
+        // The job keeps running behind the question: show its live count.
+        ui.heading(format!("Quit while {}?", job.kind.doing()));
+        ui.label(format!(
+            "{} of {} done. Quitting stops the job; finished items stay done.",
+            job.done,
+            count(job.total, "item")
+        ));
+        buttons(
+            ui,
+            &[("Quit", Answer::Proceed), ("Keep running", Answer::Cancel)],
+        )
+    } else {
+        ui.heading("The job has ended.");
+        ui.label("Quit now?");
+        buttons(ui, &[("Quit", Answer::Proceed), ("Stay", Answer::Cancel)])
     }
 }
 
@@ -163,7 +185,7 @@ pub(super) fn overwrite_text(kind: OpKind, existing: usize, total: usize, dst: &
     };
     let mut text = format!(
         "{} {} to {dst}? {already}",
-        verb(kind),
+        kind.verb(),
         count(total, "item")
     );
     if kind == OpKind::Move {
@@ -198,40 +220,23 @@ fn dialog_field(ui: &mut egui::Ui, value: &str, actions: &mut Vec<Action>) {
     }
 }
 
-fn rename(
+/// A dialog asking for a name: the heading, the prompt and the label of the
+/// button that proceeds, then the text typed so far and the error to show.
+fn name_dialog(
     ui: &mut egui::Ui,
-    from: &str,
-    to: &str,
-    error: Option<&str>,
+    (heading, prompt, proceed): (&str, &str, &str),
+    (value, error): (&str, Option<&str>),
     actions: &mut Vec<Action>,
 ) -> Option<Answer> {
-    ui.heading("Rename");
-    ui.label(format!("New name for {}:", display::text(from)));
-    dialog_field(ui, to, actions);
+    ui.heading(heading);
+    ui.label(prompt);
+    dialog_field(ui, value, actions);
     if let Some(error) = error {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
     buttons(
         ui,
-        &[("Rename", Answer::Proceed), ("Cancel", Answer::Cancel)],
-    )
-}
-
-fn new_folder(
-    ui: &mut egui::Ui,
-    name: &str,
-    error: Option<&str>,
-    actions: &mut Vec<Action>,
-) -> Option<Answer> {
-    ui.heading("New folder");
-    ui.label("Name of the folder; use / for nested folders:");
-    dialog_field(ui, name, actions);
-    if let Some(error) = error {
-        ui.colored_label(ui.visuals().error_fg_color, error);
-    }
-    buttons(
-        ui,
-        &[("Create", Answer::Proceed), ("Cancel", Answer::Cancel)],
+        &[(proceed, Answer::Proceed), ("Cancel", Answer::Cancel)],
     )
 }
 
@@ -254,9 +259,9 @@ fn delete_text(ui: &mut egui::Ui, n: usize, folders: usize) {
 fn failures(ui: &mut egui::Ui, kind: OpKind, outcome: &Outcome) -> Option<Answer> {
     let failed = count(outcome.failures.len(), "item");
     if outcome.cancelled {
-        ui.heading(format!("{} cancelled; {failed} failed", verb(kind)));
+        ui.heading(format!("{} cancelled; {failed} failed", kind.verb()));
     } else {
-        ui.heading(format!("{} finished; {failed} failed", verb(kind)));
+        ui.heading(format!("{} finished; {failed} failed", kind.verb()));
     }
     ui.label(format!("{} done.", count(outcome.done, "item")));
     // Every line is display text already (redacted and escaped by `ops`).
@@ -277,8 +282,12 @@ fn failures(ui: &mut egui::Ui, kind: OpKind, outcome: &Outcome) -> Option<Answer
     let mut picked = None;
     ui.horizontal(|ui| {
         if ui.button("Copy list").clicked() {
-            let list: Vec<String> = (0..outcome.failures.len()).map(line).collect();
-            ui.ctx().copy_text(list.join("\n"));
+            let mut list = String::new();
+            for failure in &outcome.failures {
+                let _ = writeln!(list, "{}: {}", failure.name, failure.error);
+            }
+            list.pop();
+            ui.ctx().copy_text(list);
         }
         if ui.button("Close").clicked() {
             picked = Some(Answer::Proceed);

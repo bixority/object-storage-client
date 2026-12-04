@@ -9,7 +9,7 @@ use crate::gui::connection::sso::SsoLogin;
 use crate::gui::connection::{Connection, Login, Provider, Source};
 use crate::gui::location::Location;
 use crate::gui::model::{
-    Closing, Dialog, Encryption, Entry, Failure, Job, JobId, JobPhase, Outcome, Page, Plan,
+    Closing, Dialog, Encryption, Entry, Failure, Job, JobId, JobPhase, OpKind, Outcome, Page, Plan,
 };
 use chrono::DateTime;
 use std::sync::Arc;

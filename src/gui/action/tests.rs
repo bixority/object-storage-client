@@ -108,7 +108,7 @@ fn new_state_starts_both_panels_on_local_and_scans() {
         side,
         seq: 1,
         conn: local(),
-        url: here.as_str().to_owned(),
+        dir: here.clone(),
         token: None,
     };
     assert_eq!(
@@ -138,7 +138,7 @@ fn navigate_bumps_seq_and_lists() {
             conn: s3("aws"),
             side: Side::Left,
             seq: 2,
-            url: "s3://b/p/".to_owned(),
+            dir: loc("s3://b/p/"),
             token: None
         }]
     );
@@ -190,7 +190,7 @@ fn load_more_appends_and_keeps_selection() {
             conn: local(),
             side: Side::Left,
             seq: 1,
-            url: "file:///l/".to_owned(),
+            dir: loc("file:///l/"),
             token: Some("t".to_owned())
         }]
     );

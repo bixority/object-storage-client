@@ -227,6 +227,48 @@ pub enum OpKind {
     Delete,
 }
 
+impl OpKind {
+    /// The verb, capitalised: "Copy".
+    pub(crate) const fn verb(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy",
+            Self::Move => "Move",
+            Self::Rename => "Rename",
+            Self::Delete => "Delete",
+        }
+    }
+
+    /// The present participle: "copying".
+    pub(crate) const fn doing(self) -> &'static str {
+        match self {
+            Self::Copy => "copying",
+            Self::Move => "moving",
+            Self::Rename => "renaming",
+            Self::Delete => "deleting",
+        }
+    }
+
+    /// The present participle, capitalised: "Copying".
+    pub(crate) const fn doing_title(self) -> &'static str {
+        match self {
+            Self::Copy => "Copying",
+            Self::Move => "Moving",
+            Self::Rename => "Renaming",
+            Self::Delete => "Deleting",
+        }
+    }
+
+    /// The past participle: "copied".
+    pub(crate) const fn done(self) -> &'static str {
+        match self {
+            Self::Copy => "copied",
+            Self::Move => "moved",
+            Self::Rename => "renamed",
+            Self::Delete => "deleted",
+        }
+    }
+}
+
 /// The entries one operation starts from, as the worker plans them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Batch {

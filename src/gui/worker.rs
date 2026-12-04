@@ -17,6 +17,8 @@ use crate::{Client, Codec};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -87,6 +89,48 @@ impl Sink {
     }
 }
 
+/// The least time between two progress events of a job, the last one aside.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Lets one event through per interval, so a job of a million items does not
+/// queue a million progress events. Shared by the concurrent items of a job.
+struct Throttle {
+    start: Instant,
+    interval: Duration,
+    /// Milliseconds after `start` of the last event let through; `NEVER`
+    /// before the first.
+    last: AtomicU64,
+}
+
+impl Throttle {
+    const NEVER: u64 = u64::MAX;
+
+    fn new(interval: Duration) -> Self {
+        Self {
+            start: Instant::now(),
+            interval,
+            last: AtomicU64::new(Self::NEVER),
+        }
+    }
+
+    /// Whether to send an event now. `last_one` (the final count) always is.
+    fn due(&self, last_one: bool) -> bool {
+        let now = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        let before = self.last.load(Ordering::Relaxed);
+        let interval = u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX);
+        let elapsed = before == Self::NEVER || now.saturating_sub(before) >= interval;
+        if last_one {
+            self.last.store(now, Ordering::Relaxed);
+            return true;
+        }
+        elapsed
+            && self
+                .last
+                .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+}
+
 /// A running job: its task, and the supervisor that reports its end.
 struct Running {
     task: AbortHandle,
@@ -143,9 +187,9 @@ impl<C: Codec> Worker<C> {
                 side,
                 seq,
                 conn,
-                url,
+                dir,
                 token,
-            } => self.list(side, seq, &conn, url, token),
+            } => self.list(side, seq, &conn, dir, token),
             Command::Plan {
                 job,
                 batch,
@@ -186,13 +230,16 @@ impl<C: Codec> Worker<C> {
                 let counters = Arc::clone(&progress);
                 let sink = self.sink.clone();
                 self.start(job, Some(progress), async move {
+                    let throttle = Throttle::new(PROGRESS_INTERVAL);
                     let notify = move |done: usize, total: usize, current: &str| {
-                        sink.send(Event::Progress {
-                            job,
-                            done,
-                            total,
-                            current: current.to_owned(),
-                        });
+                        if throttle.due(done == total) {
+                            sink.send(Event::Progress {
+                                job,
+                                done,
+                                total,
+                                current: display::text(current),
+                            });
+                        }
                     };
                     let outcome =
                         ops::execute(&src, &dst, plan, on_existing, &counters, &notify).await;
@@ -204,11 +251,11 @@ impl<C: Codec> Worker<C> {
                     running.task.abort();
                 }
             }
-            Command::MakeFolder { side, url } => {
+            Command::MakeFolder { side, dir } => {
                 let sink = self.sink.clone();
                 tokio::spawn(async move {
-                    let result = ops::make_folder(&url).await;
-                    sink.send(Event::FolderMade { side, url, result });
+                    let result = ops::make_folder(dir.as_str()).await;
+                    sink.send(Event::FolderMade { side, dir, result });
                 });
             }
             Command::Discover => self.discover(),
@@ -246,7 +293,7 @@ impl<C: Codec> Worker<C> {
         side: Side,
         seq: u64,
         conn: &Connection,
-        url: String,
+        dir: Location,
         token: Option<String>,
     ) {
         if let Some(previous) = self.listings[side.index()].take() {
@@ -256,9 +303,9 @@ impl<C: Codec> Worker<C> {
         let client = self.client(conn);
         let sink = self.sink.clone();
         let task = tokio::spawn(async move {
-            let result = match (client, Location::parse(&url)) {
-                (Ok(client), Ok(dir)) => ops::list_page(&client, &dir, token).await,
-                (Err(err), _) | (_, Err(err)) => Err(err),
+            let result = match client {
+                Ok(client) => ops::list_page(&client, &dir, token).await,
+                Err(err) => Err(err),
             };
             sink.send(Event::Page {
                 side,

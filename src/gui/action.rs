@@ -98,7 +98,7 @@ pub(super) enum Command {
         side: Side,
         seq: u64,
         conn: Arc<Connection>,
-        url: String,
+        dir: Location,
         token: Option<String>,
     },
     Plan {
@@ -115,11 +115,11 @@ pub(super) enum Command {
         on_existing: OnExisting,
     },
     Abort(JobId),
-    /// Create the local folder `url` and its missing parents; reported by
+    /// Create the local folder `dir` and its missing parents; reported by
     /// `Event::FolderMade`.
     MakeFolder {
         side: Side,
-        url: String,
+        dir: Location,
     },
     /// Search for connections; reported by `Event::Connections`.
     Discover,
@@ -154,11 +154,11 @@ pub(super) enum Event {
         job: JobId,
         outcome: Outcome,
     },
-    /// The result of `Command::MakeFolder` for `url`: `Ok(true)` when it was
+    /// The result of `Command::MakeFolder` for `dir`: `Ok(true)` when it was
     /// created, `Ok(false)` when it already existed.
     FolderMade {
         side: Side,
-        url: String,
+        dir: Location,
         result: Result<bool, String>,
     },
     /// What a scan found: first the local result, then (`done`) the final one
@@ -296,8 +296,8 @@ pub(super) fn update(state: &mut AppState, msg: Msg) -> Vec<Command> {
             current,
         }) => job::progress(state, job, done, total, current),
         Msg::Event(Event::Finished { job, outcome }) => job::finished(state, job, outcome),
-        Msg::Event(Event::FolderMade { side, url, result }) => {
-            job::folder_made(state, side, &url, result)
+        Msg::Event(Event::FolderMade { side, dir, result }) => {
+            job::folder_made(state, side, dir, result)
         }
         Msg::Event(Event::Connections { discovery, done }) => {
             conn::connections(state, discovery, done)

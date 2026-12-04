@@ -541,7 +541,7 @@ fn finished_refreshes_and_reports_failures() {
             conn: local(),
             side: Side::Right,
             seq: 2,
-            url: "file:///r/".to_owned(),
+            dir: loc("file:///r/"),
             token: None,
         }]
     );
@@ -869,7 +869,7 @@ fn new_folder_allows_nested_new_and_existing_parents() {
             commands,
             vec![Command::MakeFolder {
                 side: Side::Left,
-                url: format!("file:///l/{name}/"),
+                dir: loc(&format!("file:///l/{name}/")),
             }],
             "{name:?}"
         );
@@ -884,14 +884,14 @@ fn local_new_folder_opens_the_deepest_folder_when_made() {
     let made = |result| {
         Msg::Event(Event::FolderMade {
             side: Side::Left,
-            url: url.to_owned(),
+            dir: loc(url),
             result,
         })
     };
     let commands = update(&mut s, made(Ok(true)));
     assert!(matches!(
         commands.as_slice(),
-        [Command::List { side: Side::Left, url: listed, .. }] if listed == url
+        [Command::List { side: Side::Left, dir: listed, .. }] if *listed == loc(url)
     ));
     assert_eq!(s.panels[0].location, loc(url));
     // Already there: reported, the panel stays.
@@ -913,7 +913,7 @@ fn late_folder_made_does_not_move_a_panel_that_left() {
     let made = |url: &str| {
         Msg::Event(Event::FolderMade {
             side: Side::Left,
-            url: url.to_owned(),
+            dir: loc(url),
             result: Ok(true),
         })
     };
@@ -948,7 +948,7 @@ fn object_store_new_folder_opens_a_virtual_folder_and_writes_nothing() {
     assert!(
         matches!(
             commands.as_slice(),
-            [Command::List { side: Side::Left, url, .. }] if url == "s3://b/p/x/y/"
+            [Command::List { side: Side::Left, dir, .. }] if *dir == loc("s3://b/p/x/y/")
         ),
         "{commands:?}"
     );

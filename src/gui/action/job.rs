@@ -351,20 +351,17 @@ fn new_folder(state: &mut AppState) -> Vec<Command> {
     state.dialog = None;
     if target.scheme() == "file" {
         "Creating folder…".clone_into(&mut state.status);
-        return vec![Command::MakeFolder {
-            side,
-            url: target.as_str().to_owned(),
-        }];
+        return vec![Command::MakeFolder { side, dir: target }];
     }
     "Empty folder: it exists once something is copied into it".clone_into(&mut state.status);
     nav::go(state, side, target)
 }
 
-/// The worker made (or found) the local folder `url`: open it.
+/// The worker made (or found) the local folder `dir`: open it.
 pub(super) fn folder_made(
     state: &mut AppState,
     side: Side,
-    url: &str,
+    dir: Location,
     result: Result<bool, String>,
 ) -> Vec<Command> {
     // Closing: the drain owns the status.
@@ -372,19 +369,14 @@ pub(super) fn folder_made(
         return Vec::new();
     }
     match result {
-        Ok(true) => match Location::parse(url) {
-            Ok(target) => {
-                "Folder created".clone_into(&mut state.status);
-                let panel = &state.panels[side.index()];
-                // The user may have moved or switched connection meanwhile.
-                if panel.connection.provider.serves(target.scheme())
-                    && target.as_str().starts_with(panel.location.as_str())
-                {
-                    return nav::go(state, side, target);
-                }
+        Ok(true) => {
+            "Folder created".clone_into(&mut state.status);
+            let panel = &state.panels[side.index()];
+            // The user may have moved or switched connection meanwhile.
+            if panel.connection.provider.serves(dir.scheme()) && panel.location.contains(&dir) {
+                return nav::go(state, side, dir);
             }
-            Err(err) => state.status = err,
-        },
+        }
         Ok(false) => "That folder already exists".clone_into(&mut state.status),
         Err(err) => state.status = format!("Cannot create folder: {err}"),
     }
@@ -591,13 +583,7 @@ pub(super) fn finished(state: &mut AppState, id: JobId, outcome: Outcome) -> Vec
     let mut status = if outcome.cancelled {
         format!("Cancelled after {} of {total}", outcome.done)
     } else {
-        let verb = match kind {
-            OpKind::Copy => "copied",
-            OpKind::Move => "moved",
-            OpKind::Rename => "renamed",
-            OpKind::Delete => "deleted",
-        };
-        format!("{} {verb}", outcome.done)
+        format!("{} {}", outcome.done, kind.done())
     };
     if !outcome.failures.is_empty() {
         status = format!("{status}; {} failed", outcome.failures.len());

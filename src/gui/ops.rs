@@ -413,9 +413,9 @@ impl Progress {
 /// partly applied.
 ///
 /// `notify(processed, total, current)` is called after each item, where
-/// `current` is the item's display name. The returned `done` counts the
-/// items that succeeded; the failures are those `progress` was seeded with
-/// (the plan's), then the run's.
+/// `current` is the item's name as listed, not yet escaped for display. The
+/// returned `done` counts the items that succeeded; the failures are those
+/// `progress` was seeded with (the plan's), then the run's.
 pub async fn execute<C: Codec>(
     src: &Client<C>,
     dst: &Client<C>,
@@ -480,7 +480,6 @@ fn record(
     rel: &str,
     result: Result<(), RunError>,
 ) {
-    let shown = display::text(rel);
     match result {
         Ok(()) => {
             progress.succeeded.fetch_add(1, Ordering::SeqCst);
@@ -492,12 +491,12 @@ fn record(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(Failure {
-                name: shown.clone(),
+                name: display::text(rel),
                 error: display::text(&err.to_string()),
             }),
     }
     let processed = progress.done.fetch_add(1, Ordering::SeqCst) + 1;
-    notify(processed, total, &shown);
+    notify(processed, total, rel);
 }
 
 /// Whether a selected object is deleted with the store's batched delete. A

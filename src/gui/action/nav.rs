@@ -12,7 +12,7 @@ pub(super) fn list(side: Side, panel: &PanelState, token: Option<String>) -> Com
         side,
         seq: panel.seq,
         conn: Arc::clone(&panel.connection),
-        url: panel.location.as_str().to_owned(),
+        dir: panel.location.clone(),
         token,
     }
 }

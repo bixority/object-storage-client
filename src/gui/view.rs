@@ -19,7 +19,7 @@ pub(super) use panel::page_rows;
 pub(super) use startup_error::draw as draw_startup_error;
 
 use super::action::Action;
-use super::model::{AppState, OpKind, Side};
+use super::model::{AppState, Side};
 use eframe::egui;
 
 /// Draws the main window: toolbar, the two panels, the status bar and the
@@ -80,25 +80,5 @@ fn count(n: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{n} {noun}s")
-    }
-}
-
-/// The verb for `kind`, capitalised: "Copy".
-const fn verb(kind: OpKind) -> &'static str {
-    match kind {
-        OpKind::Copy => "Copy",
-        OpKind::Move => "Move",
-        OpKind::Rename => "Rename",
-        OpKind::Delete => "Delete",
-    }
-}
-
-/// The present participle for `kind`: "copying".
-const fn doing(kind: OpKind) -> &'static str {
-    match kind {
-        OpKind::Copy => "copying",
-        OpKind::Move => "moving",
-        OpKind::Rename => "renaming",
-        OpKind::Delete => "deleting",
     }
 }

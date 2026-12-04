@@ -1,11 +1,11 @@
 //! Display text: every string the GUI shows passes through here.
 
 use super::model::DISPLAY_MAX;
-use crate::{codec, text as plain};
+use crate::text as plain;
 
 /// A URL for display: credentials and query redacted, control characters escaped.
 pub fn url(raw: &str) -> String {
-    plain::escape(&codec::redact_url(raw), DISPLAY_MAX).into_owned()
+    plain::escape(&crate::url::redact_url(raw), DISPLAY_MAX).into_owned()
 }
 
 /// Arbitrary text for display: control characters escaped, length capped.

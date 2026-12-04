@@ -2,7 +2,7 @@
 
 use super::connection::Provider;
 use super::display;
-use crate::registry::{
+use crate::url::{
     child_url, child_url_reserving, is_bucket_scheme, origin, parse_url, provider_root,
 };
 use percent_encoding::percent_decode_str;

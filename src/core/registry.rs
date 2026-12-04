@@ -1,91 +1,12 @@
 //! Shared backend cache and HTTP client used by every [`Client`](crate::Client).
 
 use crate::backend::{self, AwsProfile, Backend, Shared, Vars};
-use crate::error::{ERROR_SOURCE_CAP, Error, Result};
-use object_store::path::Path as ObjectPath;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use crate::error::Result;
+use crate::url::origin;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use url::{Position, Url};
-
-/// Everything that changes the store built for a URL: scheme, credentials
-/// (user name and password), host and port. Path, query and fragment do not.
-pub fn origin(url: &Url) -> &str {
-    &url[..Position::AfterPort]
-}
-
-/// Whether `scheme` names a bucket or container store.
-#[cfg(feature = "gui")]
-pub fn is_bucket_scheme(scheme: &str) -> bool {
-    backend::Family::of(scheme).is_some_and(backend::Family::has_buckets)
-}
-
-/// The scheme of `url` if it is a provider root: a bucket scheme with no
-/// bucket and no path (`s3://`, `s3:///`). Only a bucket listing accepts it.
-#[cfg(feature = "gui")]
-pub fn provider_root(url: &Url) -> Option<&str> {
-    (is_bucket_scheme(url.scheme())
-        && url.host_str().is_none_or(str::is_empty)
-        && matches!(url.path(), "" | "/"))
-    .then(|| url.scheme())
-}
-
-/// The object a URL names: its percent-decoded path. A bucket-only URL (e.g.
-/// `s3://bucket`) has an empty path, which yields the root path.
-pub fn object_path(url: &Url) -> Result<ObjectPath> {
-    ObjectPath::from_url_path(url.path()).map_err(|e| {
-        // The decoded path may hold control characters.
-        let e = crate::text::escape_display(&e, ERROR_SOURCE_CAP);
-        Error::InvalidInput(format!("Invalid object path in URL: {e}"))
-    })
-}
-
-/// What stays unescaped when a relative file path is appended to a URL.
-///
-/// Applied to one path component at a time, so `/`, `\` and `%` are always
-/// escaped.
-pub const URL_PATH_SEGMENTS: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.');
-
-/// `dir` (ending in `/`) followed by each segment percent-encoded with
-/// [`URL_PATH_SEGMENTS`] and joined by `/`.
-#[cfg_attr(not(feature = "cli"), allow(dead_code))]
-pub fn child_url<'a, I>(dir: &str, segments: I) -> String
-where
-    I: IntoIterator<Item = &'a str>,
-    I::IntoIter: Clone,
-{
-    child_url_reserving(dir, segments, 0)
-}
-
-/// [`child_url`] in a `String` with room for `extra` more bytes. The capacity
-/// is exact, so a URL that is kept (as in a plan of many items) holds no slack.
-pub fn child_url_reserving<'a, I>(dir: &str, segments: I, extra: usize) -> String
-where
-    I: IntoIterator<Item = &'a str>,
-    I::IntoIter: Clone,
-{
-    debug_assert!(dir.ends_with('/'), "directory URL must end in `/`: {dir}");
-    let segments = segments.into_iter();
-    // One pass to size the string, so the build is a single allocation.
-    let mut size = dir.len() + extra;
-    for (i, segment) in segments.clone().enumerate() {
-        size += usize::from(i > 0)
-            + utf8_percent_encode(segment, URL_PATH_SEGMENTS)
-                .map(str::len)
-                .sum::<usize>();
-    }
-    let mut url = String::with_capacity(size);
-    url.push_str(dir);
-    for (i, segment) in segments.enumerate() {
-        if i > 0 {
-            url.push('/');
-        }
-        url.extend(utf8_percent_encode(segment, URL_PATH_SEGMENTS));
-    }
-    url
-}
+use url::Url;
 
 /// How many backends a registry keeps. An application that addresses many
 /// origins would otherwise grow the cache without bound; at the cap the least recently
@@ -295,111 +216,11 @@ impl StoreRegistry {
     }
 }
 
-/// Parses a URL string into a [`Url`], treating absolute or relative paths
-/// without a scheme as `file://` URLs. A local path is treated exactly like
-/// the `file://` URL of its absolute path, so `..` is resolved lexically.
-pub fn parse_url(url: &str) -> Result<Url> {
-    parse_url_form(url).map(|(url, _)| url)
-}
-
-/// [`parse_url`], and whether the input was taken as a URL: it parses and its
-/// scheme has more than one character (`C:\x` is a Windows path). Anything
-/// else is a local path.
-pub fn parse_url_form(url: &str) -> Result<(Url, bool)> {
-    parse_url_with(url, std::env::home_dir, std::env::current_dir)
-}
-
-/// [`parse_url_form`] with the home and working directories supplied by the
-/// caller; each is asked for only when a local path needs it.
-fn parse_url_with(
-    url: &str,
-    home: impl FnOnce() -> Option<PathBuf>,
-    cwd: impl FnOnce() -> std::io::Result<PathBuf>,
-) -> Result<(Url, bool)> {
-    match Url::parse(url) {
-        Ok(parsed) => {
-            // On Windows, an absolute path like `C:\path` might be parsed
-            // as having scheme `c`. If the scheme is a single character,
-            // we treat it as a local filesystem path instead.
-            if parsed.scheme().len() == 1 {
-                path_to_file_url(url, home, cwd).map(|u| (u, false))
-            } else {
-                Ok((parsed, true))
-            }
-        }
-        Err(url::ParseError::RelativeUrlWithoutBase) => {
-            path_to_file_url(url, home, cwd).map(|u| (u, false))
-        }
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// `~` or `~/rest` under `home`; `None` for any other path.
-fn expand_tilde(path: &str, home: impl FnOnce() -> Option<PathBuf>) -> Result<Option<PathBuf>> {
-    let Some(rest) = (if path == "~" {
-        Some("")
-    } else {
-        path.strip_prefix("~/")
-    }) else {
-        return Ok(None);
-    };
-    let home = home().ok_or_else(|| Error::Generic("Failed to determine home directory".into()))?;
-    Ok(Some(if rest.is_empty() {
-        home
-    } else {
-        home.join(rest)
-    }))
-}
-
-/// Converts a local filesystem path (absolute or relative) into a `file://`
-/// [`Url`].
-fn path_to_file_url(
-    path_str: &str,
-    home: impl FnOnce() -> Option<PathBuf>,
-    cwd: impl FnOnce() -> std::io::Result<PathBuf>,
-) -> Result<Url> {
-    let abs_path = if let Some(path) = expand_tilde(path_str, home)? {
-        path
-    } else {
-        let path = std::path::Path::new(path_str);
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            cwd()?.join(path)
-        }
-    };
-    // A trailing separator names a directory and must survive, or `./out/`
-    // would address a file called `out`.
-    let converted = if path_str.ends_with(std::path::is_separator) {
-        Url::from_directory_path(&abs_path)
-    } else {
-        Url::from_file_path(&abs_path)
-    };
-    let url = converted.map_err(|()| {
-        Error::Generic(format!(
-            "Failed to convert path to URL: {}",
-            abs_path.display()
-        ))
-    })?;
-    // `from_file_path` keeps `..` as a literal segment, which `object_path`
-    // would reject. Re-parsing resolves it lexically (symlinks are not
-    // followed), exactly as for a `file://` URL typed by the user.
-    Ok(Url::parse(url.as_str())?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn child_url_encodes_each_segment() {
-        assert_eq!(
-            child_url("s3://b/p/", ["a b", "c%d", "é#?"]),
-            "s3://b/p/a%20b/c%25d/%C3%A9%23%3F"
-        );
-        assert_eq!(child_url("file:///t/", ["x"]), "file:///t/x");
-        assert_eq!(child_url("s3://b/", ["d", "e.txt"]), "s3://b/d/e.txt");
-    }
+    use crate::url::object_path;
+    use object_store::path::Path as ObjectPath;
 
     #[cfg(feature = "gui")]
     #[test]
@@ -417,63 +238,6 @@ mod tests {
         assert!(proxy(&isolated));
         assert!(proxy(&isolated.with_profile("p".into())));
         assert!(!proxy(&StoreRegistry::with_vars(HashMap::new())));
-    }
-
-    #[cfg(feature = "gui")]
-    #[test]
-    fn provider_roots_are_bucket_schemes_without_a_bucket() {
-        let root = |u: &str| provider_root(&Url::parse(u).expect("url")).map(str::to_owned);
-        for (url, scheme) in [
-            ("s3://", "s3"),
-            ("s3:///", "s3"),
-            ("gs:///", "gs"),
-            ("gcs://", "gcs"),
-            ("az:///", "az"),
-            ("abfss:///", "abfss"),
-        ] {
-            assert_eq!(root(url).as_deref(), Some(scheme), "{url}");
-        }
-        for url in [
-            "s3://b",
-            "s3://b/",
-            "s3:///x",
-            "file:///",
-            "http://h/",
-            "ftp://h/",
-        ] {
-            assert_eq!(root(url), None, "{url}");
-        }
-    }
-
-    fn parts(url: &str) -> Result<Vec<String>> {
-        let url = Url::parse(url).expect("url");
-        let path = object_path(&url)?;
-        Ok(path.parts().map(|p| p.as_ref().to_owned()).collect())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn local_dot_segments_resolve_lexically() {
-        let url = parse_url("/a/b/../c").expect("parse");
-        assert_eq!(url.as_str(), "file:///a/c");
-        assert_eq!(parts(url.as_str()).expect("parts"), ["a", "c"]);
-        assert_eq!(parse_url("/a/./b").expect("parse").as_str(), "file:///a/b");
-        // `from_file_path` escapes the percent sign, so this is a file name.
-        let url = parse_url("/a/%2e%2e").expect("parse");
-        assert_eq!(parts(url.as_str()).expect("parts"), ["a", "%2e%2e"]);
-    }
-
-    #[test]
-    fn a_control_character_in_a_path_is_escaped_in_the_error() {
-        let url = Url::parse("s3://b/%1b]52;c;x%07").expect("url");
-        let Err(Error::InvalidInput(message)) = object_path(&url) else {
-            panic!("a control character in the path is invalid");
-        };
-        assert!(message.contains("\\u{1b}"), "{message}");
-        assert!(
-            !message.chars().any(crate::text::is_unsafe_char),
-            "{message}"
-        );
     }
 
     /// A stub that answers bucket calls with 302 to a second stub: they fail
@@ -513,12 +277,6 @@ mod tests {
         assert!(err.to_string().contains("302"), "{err}");
         assert_eq!(first.requests().len(), 2);
         assert!(target.requests().is_empty());
-    }
-
-    #[test]
-    fn url_paths_are_percent_decoded_once() {
-        let got = parts("file:///tmp/dir%20a/x%20%25%C3%BC.bin").expect("resolve");
-        assert_eq!(got, ["tmp", "dir a", "x %\u{fc}.bin"]);
     }
 
     #[cfg(feature = "http")]
@@ -751,92 +509,5 @@ mod tests {
         let path = object_path(&url).expect("path");
         assert_eq!(backend.scheme(), "file");
         assert_eq!(path.as_ref(), "path");
-    }
-
-    fn no_cwd() -> std::io::Result<PathBuf> {
-        panic!("the working directory was read")
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tilde_paths_use_the_given_home() {
-        let home = || Some(PathBuf::from("/home/u"));
-        let parse = |p| parse_url_with(p, home, no_cwd).expect("parse").0;
-        assert_eq!(parse("~").as_str(), "file:///home/u");
-        assert_eq!(parse("~/t.txt").as_str(), "file:///home/u/t.txt");
-        assert!(matches!(
-            parse_url_with("~", || None, no_cwd),
-            Err(Error::Generic(_))
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn relative_paths_use_the_given_cwd() {
-        let cwd = || Ok(PathBuf::from("/w"));
-        let no_home = || -> Option<PathBuf> { panic!("the home directory was read") };
-        let parse = |p| parse_url_with(p, no_home, cwd).expect("parse").0;
-        assert_eq!(parse("rel/x").as_str(), "file:///w/rel/x");
-        assert_eq!(parse("../x").as_str(), "file:///x");
-        assert_eq!(parse("out/").as_str(), "file:///w/out/");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_single_letter_scheme_is_a_local_path() {
-        // `c:/x` is not the URL scheme `c`: below the working directory on Unix.
-        let (url, is_url) =
-            parse_url_with("c:/x", || None, || Ok(PathBuf::from("/w"))).expect("parse");
-        assert_eq!(url.as_str(), "file:///w/c:/x");
-        assert!(!is_url);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_single_letter_scheme_is_a_local_path() {
-        let (url, is_url) =
-            parse_url_with("c:/x", || None, || Ok(PathBuf::from("c:/w"))).expect("parse");
-        assert_eq!(url.as_str(), "file:///C:/x");
-        assert!(!is_url);
-    }
-
-    #[test]
-    fn the_form_tells_a_url_from_a_local_path() {
-        assert!(!parse_url_form("/a/b").expect("path").1);
-        assert!(!parse_url_form("rel/x").expect("path").1);
-        let (url, is_url) = parse_url_form("file:///a/b").expect("url");
-        assert_eq!((url.as_str(), is_url), ("file:///a/b", true));
-        assert!(parse_url_form("s3://b/k").expect("url").1);
-        assert!(parse_url_form("http://[::").is_err());
-    }
-
-    #[test]
-    fn urls_never_read_home_or_cwd() {
-        let no_home = || -> Option<PathBuf> { panic!("the home directory was read") };
-        let (url, is_url) = parse_url_with("s3://b/k", no_home, no_cwd).expect("parse");
-        assert_eq!(url.as_str(), "s3://b/k");
-        assert!(is_url);
-    }
-
-    #[test]
-    fn a_leading_tilde_is_the_home_directory() {
-        let home = || Some(PathBuf::from("/home/u"));
-        let expand = |p| expand_tilde(p, home).expect("expand");
-        assert_eq!(expand("~"), Some(PathBuf::from("/home/u")));
-        assert_eq!(expand("~/x/y"), Some(PathBuf::from("/home/u/x/y")));
-        assert_eq!(expand("~u/x"), None);
-        assert_eq!(expand("a/~/x"), None);
-        assert!(expand_tilde("~/x", || None).is_err());
-        assert_eq!(expand_tilde("/x", || None).expect("expand"), None);
-    }
-
-    #[test]
-    fn plus_is_literal_and_invalid_utf8_is_rejected() {
-        let got = parts("file:///tmp/a+b").expect("resolve");
-        assert_eq!(got, ["tmp", "a+b"]);
-        assert!(matches!(
-            parts("file:///tmp/%FF"),
-            Err(Error::InvalidInput(_))
-        ));
     }
 }

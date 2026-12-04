@@ -6,9 +6,10 @@ use crate::codec::{
 };
 #[cfg(feature = "encryption")]
 use crate::encryption::{EncryptionConfig, Envelope};
-use crate::registry::{StoreRegistry, object_path, origin, parse_url, parse_url_form};
+use crate::registry::StoreRegistry;
 use crate::sign::{MAX_PRESIGN_EXPIRY, SignMethod, SignOptions};
 use crate::upload::{UploadOptions, put_bytes, upload_stream};
+use crate::url::{Dots, check_input, object_path, origin, parse_url, parse_url_form};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -561,7 +562,7 @@ impl<C: Codec> Client<C> {
         max: usize,
     ) -> Result<DirPage> {
         let loc = parse_checked(url, Dots::OffFile, false)?;
-        if let Some(scheme) = crate::registry::provider_root(&loc.url) {
+        if let Some(scheme) = crate::url::provider_root(&loc.url) {
             if page_token.is_some() {
                 return Ok(DirPage::default());
             }
@@ -1185,17 +1186,6 @@ impl Client<Plain> {
     }
 }
 
-/// Where `.` and `..` path segments are refused.
-#[derive(Clone, Copy)]
-enum Dots {
-    /// Everywhere but `file://` URLs and local paths, which resolve them
-    /// lexically (the CLI builds `file:///cwd/../x`).
-    OffFile,
-    /// For every scheme, local paths included: for operations where a
-    /// rewritten path would act on the wrong objects.
-    Everywhere,
-}
-
 /// Refuses a pre-signed URL lifetime outside 1 second to 7 days, for every
 /// scheme. It runs before any URL is parsed or backend built, so it needs no
 /// configuration, and no caller value reaches Azure's overflowing `chrono` add.
@@ -1231,107 +1221,8 @@ fn parse_checked(raw: &str, dots: Dots, needs_object: bool) -> Result<Location> 
 fn not_an_object(url: &Url) -> Error {
     Error::InvalidInput(format!(
         "{} names a bucket or a prefix, not an object",
-        crate::codec::redacted(url)
+        crate::url::redacted(url)
     ))
-}
-
-/// Rejects input the `url` crate would silently rewrite, before any backend is
-/// built or request sent: tabs, newlines and surrounding whitespace, a query or
-/// fragment (they would be cut off the key), user names and passwords, and a
-/// `.` or `..` segment in any spelling (`%2e%2E`) where `dots` says so. The
-/// checks run on the raw string; the messages never quote it, as it may carry
-/// tokens. `is_url` tells whether `raw` was taken as a URL, not a local path.
-fn check_input(raw: &str, url: &Url, is_url: bool, dots: Dots) -> Result<()> {
-    check_raw(raw, url, is_url)?;
-    // Local paths never have either: `Url::from_file_path` escapes `?` and `#`.
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(Error::InvalidInput(
-            "URLs must not contain a query or fragment".into(),
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(Error::InvalidInput(
-            "user names and passwords in URLs are not supported; configure credentials \
-             through the provider's environment variables"
-                .into(),
-        ));
-    }
-    // `check_raw` has refused dots in every URL but `file:`.
-    if matches!(dots, Dots::Everywhere) && url.scheme() == "file" {
-        check_dot_segments(raw, is_url)?;
-    }
-    Ok(())
-}
-
-/// Parses a URL or local path operand and runs the checks of [`check_raw`], as
-/// the CLI needs before it hands the operand to the library.
-#[cfg(feature = "cli")]
-pub(crate) fn parse_operand(raw: &str) -> Result<Url> {
-    let (url, is_url) = parse_url_form(raw)?;
-    check_raw(raw, &url, is_url)?;
-    Ok(url)
-}
-
-/// The checks of [`check_input`] that need only the raw string, which the URL
-/// parser would rewrite: tabs, newlines and surrounding whitespace, and a `.`
-/// or `..` segment in a URL that is not `file:`. A local path passes. `url` is
-/// `raw` parsed, and `is_url` whether it was taken as a URL.
-fn check_raw(raw: &str, url: &Url, is_url: bool) -> Result<()> {
-    if !is_url {
-        return Ok(());
-    }
-    // The URL parser drops tabs and newlines anywhere, and the C0 controls
-    // and spaces around the input.
-    if raw.contains(['\t', '\n', '\r'])
-        || raw.starts_with(|c: char| c <= ' ')
-        || raw.ends_with(|c: char| c <= ' ')
-    {
-        return Err(Error::InvalidInput(
-            "URLs must not contain tabs, newlines or surrounding whitespace".into(),
-        ));
-    }
-    if url.scheme() != "file" {
-        check_dot_segments(raw, true)?;
-    }
-    Ok(())
-}
-
-/// Refuses a `.` or `..` path segment in `raw`, also percent-encoded, and a
-/// `.` or `..` bucket or host. `is_url` tells a URL (see
-/// [`registry::parse_url_form`](crate::registry::parse_url_form)) from a local path.
-fn check_dot_segments(raw: &str, is_url: bool) -> Result<()> {
-    // Borrows unless `s` has a percent escape or invalid UTF-8, so the common
-    // case allocates nothing. A closure could not return a borrow of `s`.
-    fn decode(s: &str) -> std::borrow::Cow<'_, str> {
-        percent_encoding::percent_decode_str(s).decode_utf8_lossy()
-    }
-    let is_dot = |segment: &str| matches!(&*decode(segment), "." | "..");
-    let path = if is_url {
-        // The scheme ends at the first `:`. The URL parser skips any run of
-        // `/` and `\` after it (`file:/a`, `http:\\h/a`, `s3:///b`).
-        let rest = raw.split_once(':').map_or(raw, |(_, rest)| rest);
-        let rest = rest.trim_start_matches(['/', '\\']);
-        // The authority ends at the first `/`. It is the bucket or container
-        // for s3/gs/az, and the signed URL is re-parsed with `{bucket}/{key}`,
-        // so a `.`/`..` bucket would move the request to another bucket.
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let host = decode(authority);
-        if matches!(&*host, "." | "..") || host.contains('\\') {
-            return Err(Error::InvalidInput(
-                "URLs must not have a '.' or '..' bucket or host".into(),
-            ));
-        }
-        path
-    } else {
-        raw
-    };
-    // A backslash separates segments for the special schemes (http, https).
-    if path.split(['/', '\\']).any(is_dot) {
-        return Err(Error::InvalidInput(
-            "URLs must not contain a '.' or '..' path segment".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// One page of [`Client::list_dir`]: folders, then objects, then symlinks.
@@ -1454,7 +1345,7 @@ async fn refuse_collection(r: &Resolved, consequence: &str) -> Result<()> {
     if r.backend.is_collection(&r.loc.path).await? {
         return Err(Error::InvalidInput(format!(
             "{} is a WebDAV collection; {consequence}",
-            crate::codec::redacted(&r.loc.url)
+            crate::url::redacted(&r.loc.url)
         )));
     }
     Ok(())
@@ -2415,7 +2306,7 @@ mod tests {
     #[cfg(feature = "gui")]
     mod list_dir {
         use super::*;
-        use crate::registry::child_url;
+        use crate::url::child_url;
 
         fn dir_url(dir: &std::path::Path) -> String {
             let mut u = url::Url::from_file_path(dir).expect("file URL").to_string();

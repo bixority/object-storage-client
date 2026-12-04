@@ -433,7 +433,7 @@ pub(super) fn destination_url(dst_root: &url::Url, rel_path: &Path) -> Result<St
     if dst_root.query().is_some() || dst_root.fragment().is_some() {
         return Err(unsafe_path("destination leaves the target prefix"));
     }
-    let dst_url = crate::registry::child_url(dst_root.as_str(), segments);
+    let dst_url = crate::url::child_url(dst_root.as_str(), segments);
 
     let parsed = url::Url::parse(&dst_url).map_err(|_| unsafe_path("invalid destination"))?;
     let root_path = dst_root.path();

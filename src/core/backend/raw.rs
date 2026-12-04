@@ -291,7 +291,7 @@ pub async fn send_signed(
 pub fn request_failed(what: &str, e: reqwest::Error) -> Error {
     let location = e
         .url()
-        .map_or_else(|| "the endpoint".to_owned(), crate::codec::redacted);
+        .map_or_else(|| "the endpoint".to_owned(), crate::url::redacted);
     let e = e.without_url();
     Error::Generic(format!("{what} to {location} failed: {e}"))
 }

@@ -3,10 +3,11 @@
 //! [`Plain`] is the identity codec. The trait is sealed: only this crate
 //! provides implementations.
 
-use crate::backend::{Backend, Family, body_stream, into_parts, read_prefix};
+use crate::backend::{Backend, body_stream, into_parts, read_prefix};
 use crate::client::ObjectMetadata;
 use crate::error::{Error, Result};
 use crate::upload::{UploadOptions, upload_stream};
+use crate::url::{redacted, same_store, store_kind};
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -397,104 +398,6 @@ pub(crate) async fn delete_unchanged_source(src: &Resolved, read: &ObjectMeta) -
         .map_err(|e| with_source_url(e, src))
 }
 
-/// A URL for messages: no userinfo, query or fragment.
-pub(crate) fn redacted(url: &Url) -> String {
-    let mut url = url.clone();
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
-}
-
-/// Removes what a URL carries beyond its location: the user name and
-/// password, the query and the fragment, which may hold tokens (the library's
-/// [`crate::codec::redacted`] policy). A dropped query or fragment leaves `?…`
-/// behind. Text that does not parse as a URL is cut at the first `?` or `#`
-/// and loses any `user:password@` in its authority.
-#[must_use]
-#[cfg_attr(not(feature = "cli"), allow(dead_code))]
-pub(crate) fn redact_url(text: &str) -> String {
-    if let Ok(url) = url::Url::parse(text) {
-        let mut out = crate::codec::redacted(&url);
-        if url.query().is_some() || url.fragment().is_some() {
-            out.push_str("?…");
-        }
-        return out;
-    }
-    let cut = text.find(['?', '#']);
-    let head = cut.map_or(text, |i| &text[..i]);
-    let head = match head.split_once("://") {
-        Some((scheme, rest)) => {
-            let (auth, path) = rest
-                .split_once('/')
-                .map_or((rest, None), |(a, p)| (a, Some(p)));
-            let auth = auth.rsplit_once('@').map_or(auth, |(_, host)| host);
-            path.map_or_else(
-                || format!("{scheme}://{auth}"),
-                |p| format!("{scheme}://{auth}/{p}"),
-            )
-        }
-        None => head.to_string(),
-    };
-    if cut.is_some() {
-        format!("{head}?…")
-    } else {
-        head
-    }
-}
-
-/// The kind of store a URL addresses, so aliases compare equal: `gs` and
-/// `gcs`; the Azure schemes (`az`, `wasb`, `wasbs`, `abfs`, `abfss`); and `http`
-/// with `https`. Another scheme is its own kind. Borrowed from the URL or
-/// static.
-fn store_kind(url: &Url) -> &str {
-    let scheme = url.scheme();
-    Family::of(scheme).map_or(scheme, |family| family.name())
-}
-
-/// Whether two hosts are the same name without regard to case, both being absent
-/// counting as the same.
-const fn same_host(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-/// Whether two URLs are served by the same store: the same kind (see
-/// [`store_kind`]) and, for kinds with a host, the same host. The Azure
-/// schemes all take the URL host as the container of the one configured
-/// account. `http` also compares the explicit port (scheme default ports being
-/// ignored). GCS, Azure and HTTP hosts compare case-insensitively, HTTP hosts
-/// without one trailing dot; S3 bucket names and the hosts of other schemes
-/// compare exactly, because legacy and S3-compatible buckets are case-sensitive
-/// (GCS and Azure names are lowercase anyway). `file` ignores the host, as the
-/// local backend does (`file://127.0.0.1/D/x` aliases `file:///D/x`).
-///
-/// This is only an identity for deciding that two URLs name the same object;
-/// it cannot see that two host names reach one origin. It says nothing about
-/// which backend serves a URL: the registry keys backends on the full scheme,
-/// userinfo, host and port, and a server-side copy needs the same backend
-/// (see [`server_side_copy`]).
-pub(crate) fn same_store(a: &Url, b: &Url) -> bool {
-    if store_kind(a) != store_kind(b) {
-        return false;
-    }
-    match Family::of(a.scheme()) {
-        Some(Family::File) => true,
-        Some(Family::Gcs | Family::Azure) => same_host(a.host_str(), b.host_str()),
-        Some(Family::Http) => {
-            fn bare(url: &Url) -> Option<&str> {
-                url.host_str().map(|h| h.strip_suffix('.').unwrap_or(h))
-            }
-            a.port() == b.port() && same_host(bare(a), bare(b))
-        }
-        _ => a.host_str() == b.host_str(),
-    }
-}
-
 /// Whether two existing paths are the same file, whatever route reaches it
 /// (symlinked directories, a case-insensitive file system). A path that does
 /// not exist is not the same file as anything.
@@ -740,21 +643,6 @@ fn crosses_devices(err: &(dyn std::error::Error + 'static)) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn redact_url_drops_secrets() {
-        assert_eq!(
-            redact_url("https://user:secret@host.example/a/b?X-Amz-Signature=abc#frag"),
-            "https://host.example/a/b?…"
-        );
-        assert_eq!(redact_url("s3://bucket/key"), "s3://bucket/key");
-        assert_eq!(redact_url("https://h/x?sig=1"), "https://h/x?…");
-        assert_eq!(redact_url("https://:pw@h/x"), "https://h/x");
-        assert_eq!(redact_url("https://tok@h/x?q=1"), "https://h/x?…");
-        // Not parseable as a URL: still cut.
-        let odd = redact_url("http://u:pw@[bad/x?token=1");
-        assert!(!odd.contains("pw") && !odd.contains("token"), "{odd}");
-    }
-
     fn at(url: &str) -> Location {
         let url = Url::parse(url).expect("url");
         let path = ObjectPath::from_url_path(url.path()).expect("path");
@@ -845,36 +733,6 @@ mod tests {
                 assert_eq!(spare, 0);
             }
         }
-    }
-
-    fn store_eq(a: &str, b: &str) -> bool {
-        same_store(&Url::parse(a).expect("url"), &Url::parse(b).expect("url"))
-    }
-
-    #[test]
-    fn store_identity_normalises_aliases() {
-        assert!(store_eq("gs://b/x", "gcs://b/y"));
-        assert!(store_eq("gs://B/x", "gcs://b/x"));
-        assert!(!store_eq("gs://b/x", "gcs://c/x"));
-        for s in ["az", "wasb", "wasbs", "abfs", "abfss"] {
-            assert!(store_eq("az://c/x", &format!("{s}://c/x")), "{s}");
-            assert!(!store_eq("az://c/x", &format!("{s}://d/x")), "{s}");
-        }
-        assert!(!store_eq("az://b/x", "gs://b/x"));
-        assert!(!store_eq("s3://b/x", "gs://b/x"));
-        assert!(store_eq("http://h/x", "https://H/x"));
-        assert!(store_eq("http://h:8080/x", "https://h:8080/x"));
-        assert!(!store_eq("http://h:8080/x", "http://h/x"));
-        assert!(!store_eq("http://h/x", "http://other/x"));
-        assert!(!store_eq("http://h:1/x", "http://h:2/x"));
-        // S3 bucket names are case-sensitive on legacy and compatible stores.
-        assert!(!store_eq("s3://Bucket/x", "s3://bucket/x"));
-        assert!(store_eq("s3://bucket/x", "s3://bucket/y"));
-        // One trailing dot of an HTTP host is the same host.
-        assert!(store_eq("http://h./x", "http://h/x"));
-        assert!(store_eq("https://H.:8080/x", "http://h:8080/x"));
-        assert!(!store_eq("http://h../x", "http://h/x"));
-        assert!(!store_eq("s3://one/x", "s3://two/x"));
     }
 
     #[tokio::test]

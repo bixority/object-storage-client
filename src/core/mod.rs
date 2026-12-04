@@ -19,3 +19,4 @@ pub mod registry;
 pub mod sign;
 pub mod text;
 pub mod upload;
+pub mod url;

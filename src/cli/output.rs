@@ -61,7 +61,7 @@ pub fn sanitize(text: &str) -> String {
 
 /// A URL made safe for a status line: redacted, then escaped.
 pub(super) fn show_url(text: &str) -> String {
-    sanitize(&crate::codec::redact_url(text))
+    sanitize(&crate::url::redact_url(text))
 }
 
 /// A local path made safe for a status line.

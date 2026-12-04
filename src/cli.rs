@@ -242,12 +242,12 @@ impl CliError {
 /// Resolves a URL or local path operand exactly as the library does.
 fn to_url(s: &str) -> Result<String, CliError> {
     // The parser would resolve `..` and drop tabs; the library never sees them.
-    Ok(crate::client::parse_operand(s)?.into())
+    Ok(crate::url::parse_operand(s)?.into())
 }
 
 /// The URL of the directory `prefix`, ending in `/`, to build child URLs on.
 fn dir_root(prefix: &str) -> Result<url::Url, StorageError> {
-    let mut root = crate::client::parse_operand(prefix)?;
+    let mut root = crate::url::parse_operand(prefix)?;
     if !root.path().ends_with('/') {
         let path = format!("{}/", root.path());
         root.set_path(&path);
@@ -259,7 +259,7 @@ fn dir_root(prefix: &str) -> Result<url::Url, StorageError> {
 /// form; each segment is escaped so that the URL resolves back to the same
 /// object.
 fn name_url(root: &url::Url, name: &str) -> String {
-    crate::registry::child_url(root.as_str(), name.split('/'))
+    crate::url::child_url(root.as_str(), name.split('/'))
 }
 
 impl Cli {

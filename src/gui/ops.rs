@@ -582,7 +582,7 @@ async fn rename_link(src: &str, dst: &str) -> crate::Result<()> {
 
 fn link_path(url: &str) -> crate::Result<std::path::PathBuf> {
     let url = url::Url::parse(url)?;
-    crate::backend::fs_path(&crate::registry::object_path(&url)?)
+    crate::backend::fs_path(&crate::url::object_path(&url)?)
 }
 
 /// Whether anything (a dangling link included) has the name `dst`. A

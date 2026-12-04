@@ -164,7 +164,7 @@ impl Backend for HttpBackend {
             status => {
                 return Err(Error::Generic(format!(
                     "PROPFIND on {} answered HTTP {status}; cannot tell whether it is a collection",
-                    crate::codec::redacted(response.url())
+                    crate::url::redacted(response.url())
                 )));
             }
         }

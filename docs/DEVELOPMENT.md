@@ -124,6 +124,8 @@ otherwise a `--locked` check of the fuzz crate fails.
 - `src/core/`: the library shared by both binaries. `src/core/client.rs` and
   `src/core/codec.rs` hold the `Client` API and the plain codec;
   `src/core/error.rs` the `Error` type;
+  `src/core/url.rs` the URL rules (parsing, input checks, child URLs, redaction,
+  store identity); `src/core/registry.rs` the backend cache;
   `src/core/backend/` has one module per storage provider;
   `src/core/encryption/` has the message format, framing, keyrings and the
   encrypting codec; `src/core/python/` the bindings. `lib.rs` re-exports

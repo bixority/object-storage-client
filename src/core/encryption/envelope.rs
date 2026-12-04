@@ -22,11 +22,12 @@ use crate::backend::{Backend, body_stream, into_parts};
 use crate::client::{EncryptionInfo, ObjectMetadata, ReencryptOptions, Reencrypted};
 use crate::codec::{
     ByteStream, CallerContext, Codec, Location, MAX_PREALLOC, Resolved, Transfer,
-    delete_unchanged_source, read_start, redacted, same_object, sealed,
+    delete_unchanged_source, read_start, same_object, sealed,
 };
 use crate::error::{Error, Result};
 use crate::hex;
 use crate::upload::{UploadOptions, upload_stream};
+use crate::url::redacted;
 
 /// Default frame length of new messages.
 const DEFAULT_FRAME_LENGTH: u32 = 65536;

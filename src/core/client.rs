@@ -1,5 +1,7 @@
 use crate::backend::{Backend, body_stream};
-use crate::codec::{ByteStream, CallerContext, Codec, Location, Plain, Resolved, same_name};
+use crate::codec::{
+    ByteStream, CallerContext, Codec, Location, Plain, Resolved, Transfer, same_name,
+};
 #[cfg(feature = "encryption")]
 use crate::encryption::{EncryptionConfig, Envelope};
 use crate::registry::{StoreRegistry, object_path, origin, parse_url, parse_url_form};
@@ -831,7 +833,9 @@ impl<C: Codec> Client<C> {
     /// - There is an error copying between stores.
     pub async fn copy(&self, from_url: &str, to_url: &str) -> Result<()> {
         let (src, dst) = self.resolve_pair(from_url, to_url)?;
-        self.codec.copy(&src, &dst, false).await
+        self.codec
+            .copy(&src, &dst, Transfer::Copy { size: None })
+            .await
     }
 
     /// Moves an object from one URL to another.
@@ -877,10 +881,10 @@ impl<C: Codec> Client<C> {
             "moving it would remove everything in it; move the objects in it one by one",
         )
         .await?;
-        self.codec.copy(src, dst, true).await
+        self.codec.copy(src, dst, Transfer::Move).await
     }
 
-    /// Copies (or moves, when `delete_source`) `from_url` read through `self`
+    /// Copies (or moves, as `how` says) `from_url` read through `self`
     /// to `to_url` written through `dst`. One registry behaves as
     /// [`copy`](Self::copy) / [`move_object`](Self::move_object);
     /// two registries never copy server-side, as their credentials differ.
@@ -894,11 +898,10 @@ impl<C: Codec> Client<C> {
         dst: &Self,
         from_url: &str,
         to_url: &str,
-        size: Option<u64>,
-        delete_source: bool,
+        how: Transfer,
     ) -> Result<()> {
         let one = Arc::ptr_eq(&self.registry, &dst.registry);
-        if one && delete_source {
+        if one && matches!(how, Transfer::Move) {
             return self.move_object(from_url, to_url).await;
         }
         let (src, to) = if one {
@@ -906,8 +909,8 @@ impl<C: Codec> Client<C> {
         } else {
             (self.resolve(from_url)?, dst.resolve(to_url)?)
         };
-        if !delete_source {
-            return self.codec.copy_sized(&src, &to, size).await;
+        if matches!(how, Transfer::Copy { .. }) {
+            return self.codec.copy(&src, &to, how).await;
         }
         if same_name(&src.loc, &to.loc) {
             return Err(Error::InvalidInput(
@@ -1799,7 +1802,7 @@ mod tests {
                 .to_string();
             let other = ObjectStorageClient::isolated(std::collections::HashMap::new());
             let err = client()
-                .transfer(&other, &format!("{}/a", stub.base), &to, None, true)
+                .transfer(&other, &format!("{}/a", stub.base), &to, Transfer::Move)
                 .await
                 .expect_err("collection");
             assert!(is_collection_error(&err), "{err:?}");
@@ -2399,7 +2402,7 @@ mod tests {
             b.plain.put(&b.url("f"), "file").await.expect("put");
             let result = a
                 .plain
-                .transfer(&b.plain, &a.url("x"), &b.url("f/y"), None, true)
+                .transfer(&b.plain, &a.url("x"), &b.url("f/y"), Transfer::Move)
                 .await;
             assert!(result.is_err());
             assert!(a.exists("x"));
@@ -2413,19 +2416,19 @@ mod tests {
             let same = ObjectStorageClient::isolated(std::collections::HashMap::new());
             let url = a.url("x");
             a.plain
-                .transfer(&same, &url, &url, None, false)
+                .transfer(&same, &url, &url, Transfer::Copy { size: None })
                 .await
                 .expect("copy");
             let err = a
                 .plain
-                .transfer(&same, &url, &url, None, true)
+                .transfer(&same, &url, &url, Transfer::Move)
                 .await
                 .expect_err("refused");
             assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
             assert_eq!(a.plain.get(&url).await.expect("kept"), "payload");
             // Within one client a copy or move onto itself is still a no-op.
             a.plain
-                .transfer(&a.plain, &url, &url, None, true)
+                .transfer(&a.plain, &url, &url, Transfer::Move)
                 .await
                 .expect("no-op");
             assert_eq!(a.plain.get(&url).await.expect("kept"), "payload");
@@ -2455,12 +2458,12 @@ mod tests {
             use object_store::path::Path;
             let ((a, sa), (b, sb)) = stored_pair("s3://b", "s3://b");
             sa.put(&Path::from("x"), "one".into()).await.expect("put");
-            a.transfer(&b, "s3://b/x", "s3://b/x", None, false)
+            a.transfer(&b, "s3://b/x", "s3://b/x", Transfer::Copy { size: None })
                 .await
                 .expect("copy");
             let got = sb.get(&Path::from("x")).await.expect("copied");
             assert_eq!(got.bytes().await.expect("bytes").as_ref(), b"one");
-            a.transfer(&b, "s3://b/x", "s3://b/y", None, true)
+            a.transfer(&b, "s3://b/x", "s3://b/y", Transfer::Move)
                 .await
                 .expect("move");
             assert!(sa.head(&Path::from("x")).await.is_err());
@@ -2481,7 +2484,16 @@ mod tests {
                 for delete in [false, true] {
                     let err = a
                         .plain
-                        .transfer(&b.plain, &from, &to, None, delete)
+                        .transfer(
+                            &b.plain,
+                            &from,
+                            &to,
+                            if delete {
+                                Transfer::Move
+                            } else {
+                                Transfer::Copy { size: None }
+                            },
+                        )
                         .await
                         .expect_err("refused");
                     assert!(
@@ -2502,13 +2514,13 @@ mod tests {
                 b.plain.with_encryption(cfg),
             );
             ea.put(&a.url("x"), "secret").await.expect("put");
-            ea.transfer(&eb, &a.url("x"), &b.url("y"), None, false)
+            ea.transfer(&eb, &a.url("x"), &b.url("y"), Transfer::Copy { size: None })
                 .await
                 .expect("copy");
             assert_eq!(eb.get(&b.url("y")).await.expect("get"), "secret");
             let stored = b.plain.get(&b.url("y")).await.expect("raw");
             assert_ne!(stored.as_ref(), b"secret");
-            ea.transfer(&eb, &a.url("x"), &b.url("z"), None, true)
+            ea.transfer(&eb, &a.url("x"), &b.url("z"), Transfer::Move)
                 .await
                 .expect("move");
             assert_eq!(eb.get(&b.url("z")).await.expect("get"), "secret");
@@ -2519,12 +2531,12 @@ mod tests {
             let url = a.url("y");
             ea.put(&url, "again").await.expect("put");
             let before = a.plain.get(&url).await.expect("raw");
-            ea.transfer(&same, &url, &url, None, false)
+            ea.transfer(&same, &url, &url, Transfer::Copy { size: None })
                 .await
                 .expect("copy");
             assert_ne!(a.plain.get(&url).await.expect("raw"), before);
             let err = ea
-                .transfer(&same, &url, &url, None, true)
+                .transfer(&same, &url, &url, Transfer::Move)
                 .await
                 .expect_err("refused");
             assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");

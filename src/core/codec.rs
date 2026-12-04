@@ -36,6 +36,18 @@ pub(crate) mod sealed {
     use futures::stream::BoxStream;
     use std::sync::Arc;
 
+    /// How [`CodecImpl::copy`] transfers an object. A move never carries a
+    /// size: it heads the source for its delete guard anyway.
+    #[derive(Debug, Clone, Copy)]
+    pub enum Transfer {
+        /// Keeps the source. `size` is the source size when the caller knows it
+        /// from a listing: the plain codec skips the `HEAD` that otherwise
+        /// finds it, and a codec that streams every copy ignores it.
+        Copy { size: Option<u64> },
+        /// Deletes the source once it is copied, if it is unchanged.
+        Move,
+    }
+
     /// Where an object lives: its parsed URL and its path within the store.
     #[derive(Debug, Clone)]
     pub struct Location {
@@ -94,29 +106,17 @@ pub(crate) mod sealed {
             loc: &Location,
         ) -> impl Future<Output = Result<ObjectMetadata>> + Send;
 
-        /// Copies (or moves, when `delete_source`) an object between locations.
+        /// Copies or moves an object between locations, as `how` says.
         fn copy(
             &self,
             src: &Resolved,
             dst: &Resolved,
-            delete_source: bool,
+            how: Transfer,
         ) -> impl Future<Output = Result<()>> + Send;
-
-        /// Copies an object whose size the caller knows from a listing. The
-        /// plain codec skips the `HEAD` that otherwise finds the size; a
-        /// codec that streams every copy ignores it.
-        fn copy_sized(
-            &self,
-            src: &Resolved,
-            dst: &Resolved,
-            _size: Option<u64>,
-        ) -> impl Future<Output = Result<()>> + Send {
-            self.copy(src, dst, false)
-        }
     }
 }
 
-pub(crate) use sealed::{Location, Resolved};
+pub(crate) use sealed::{Location, Resolved, Transfer};
 
 impl Location {
     /// The `osc:key` an encrypted message written to this location carries
@@ -220,24 +220,8 @@ impl sealed::CodecImpl for Plain {
         })
     }
 
-    async fn copy(&self, src: &Resolved, dst: &Resolved, delete_source: bool) -> Result<()> {
-        self.copy_known(src, dst, delete_source, None).await
-    }
-
-    async fn copy_sized(&self, src: &Resolved, dst: &Resolved, size: Option<u64>) -> Result<()> {
-        self.copy_known(src, dst, false, size).await
-    }
-}
-
-impl Plain {
-    /// [`copy`](sealed::CodecImpl::copy) with the source size when it is known.
-    async fn copy_known(
-        &self,
-        src: &Resolved,
-        dst: &Resolved,
-        delete_source: bool,
-        size: Option<u64>,
-    ) -> Result<()> {
+    async fn copy(&self, src: &Resolved, dst: &Resolved, how: Transfer) -> Result<()> {
+        let delete_source = matches!(how, Transfer::Move);
         // A copy or move onto itself is a no-op: a rename of an object onto
         // itself is copy-then-delete on cloud stores and would destroy it.
         if same_object(src, dst).await {
@@ -245,7 +229,7 @@ impl Plain {
         }
         refuse_special_source(src).await?;
         refuse_to_unbind(src, dst).await?;
-        if server_side_copy(src, dst, delete_source, size).await? {
+        if server_side_copy(src, dst, how).await? {
             return Ok(());
         }
         let from_store = src.backend.store();
@@ -622,9 +606,12 @@ const S3_MAX_COPY_SOURCE: u64 = 5 << 30;
 pub(crate) async fn server_side_copy(
     src: &Resolved,
     dst: &Resolved,
-    delete_source: bool,
-    size: Option<u64>,
+    how: Transfer,
 ) -> Result<bool> {
+    let (delete_source, size) = match how {
+        Transfer::Copy { size } => (false, size),
+        Transfer::Move => (true, None),
+    };
     // Two backends of one provider may still copy server-side across buckets.
     let same_backend = Arc::ptr_eq(&src.backend, &dst.backend);
     if !same_backend && !dst.backend.copies_from(src.backend.as_ref()) {
@@ -962,7 +949,7 @@ mod tests {
             .lock()
             .expect("lock")
             .push(target.clone());
-        let moved = Plain.copy(&src, &dst, true).await;
+        let moved = Plain.copy(&src, &dst, Transfer::Move).await;
         crate::upload::SYNC_FAULTS
             .lock()
             .expect("lock")
@@ -989,13 +976,13 @@ mod tests {
         let same = resolved(&one, "test://b/c");
         let elsewhere = resolved(&two, "test://B/c");
         assert!(
-            server_side_copy(&src, &same, false, None)
+            server_side_copy(&src, &same, Transfer::Copy { size: None })
                 .await
                 .expect("copy")
         );
         assert!(store.head(&ObjectPath::from("c")).await.is_ok());
         assert!(
-            !server_side_copy(&src, &elsewhere, false, None)
+            !server_side_copy(&src, &elsewhere, Transfer::Copy { size: None })
                 .await
                 .expect("skip")
         );
@@ -1023,12 +1010,12 @@ mod tests {
             resolved(&backend, &format!("{}/b", stub.base)),
         );
         assert!(
-            server_side_copy(&src, &dst, false, None)
+            server_side_copy(&src, &dst, Transfer::Copy { size: None })
                 .await
                 .expect("copy")
         );
         assert!(
-            !server_side_copy(&src, &dst, false, None)
+            !server_side_copy(&src, &dst, Transfer::Copy { size: None })
                 .await
                 .expect("exists")
         );
@@ -1052,7 +1039,7 @@ mod tests {
             .expect("put");
         let (src, dst) = (resolved(&one, "s3://Logs/a"), resolved(&two, "s3://logs/b"));
 
-        Plain.copy(&src, &dst, true).await.expect("move");
+        Plain.copy(&src, &dst, Transfer::Move).await.expect("move");
         assert!(store.head(&ObjectPath::from("a")).await.is_err());
         assert!(store.head(&ObjectPath::from("b")).await.is_err());
         assert!(other_store.head(&ObjectPath::from("b")).await.is_ok());
@@ -1157,7 +1144,10 @@ mod tests {
             resolved(&backend, "s3://b/c"),
         );
 
-        let err = Plain.copy(&src, &dst, true).await.expect_err("changed");
+        let err = Plain
+            .copy(&src, &dst, Transfer::Move)
+            .await
+            .expect_err("changed");
         assert!(matches!(err, Error::SourceChanged { .. }), "{err:?}");
         let source = spy.inner.get(&ObjectPath::from("a")).await.expect("source");
         assert_eq!(
@@ -1176,7 +1166,7 @@ mod tests {
             resolved(&backend, "s3://b/c"),
         );
 
-        Plain.copy(&src, &dst, true).await.expect("move");
+        Plain.copy(&src, &dst, Transfer::Move).await.expect("move");
         assert!(spy.inner.head(&ObjectPath::from("a")).await.is_err());
         assert!(spy.inner.head(&ObjectPath::from("c")).await.is_ok());
     }
@@ -1189,7 +1179,7 @@ mod tests {
             resolved(&backend, "s3://b/c"),
         );
 
-        Plain.copy(&src, &dst, true).await.expect("move");
+        Plain.copy(&src, &dst, Transfer::Move).await.expect("move");
         assert!(spy.inner.head(&ObjectPath::from("a")).await.is_err());
         assert!(spy.inner.head(&ObjectPath::from("c")).await.is_ok());
     }
@@ -1202,9 +1192,15 @@ mod tests {
             resolved(&backend, "s3://b/c"),
         );
 
-        let done = server_side_copy(&src, &dst, false, Some(6 << 30))
-            .await
-            .expect("decision");
+        let done = server_side_copy(
+            &src,
+            &dst,
+            Transfer::Copy {
+                size: Some(6 << 30),
+            },
+        )
+        .await
+        .expect("decision");
         assert!(!done);
         assert_eq!(Spy::count(&spy.copies), 0);
         assert_eq!(Spy::count(&spy.heads), 0);
@@ -1219,14 +1215,14 @@ mod tests {
         );
 
         assert!(
-            server_side_copy(&src, &dst, false, Some(1))
+            server_side_copy(&src, &dst, Transfer::Copy { size: Some(1) })
                 .await
                 .expect("copy")
         );
         assert_eq!((Spy::count(&spy.heads), Spy::count(&spy.copies)), (0, 1));
 
         assert!(
-            server_side_copy(&src, &dst, false, None)
+            server_side_copy(&src, &dst, Transfer::Copy { size: None })
                 .await
                 .expect("copy")
         );
@@ -1242,9 +1238,15 @@ mod tests {
         );
 
         assert!(
-            server_side_copy(&src, &dst, false, Some(6 << 30))
-                .await
-                .expect("copy")
+            server_side_copy(
+                &src,
+                &dst,
+                Transfer::Copy {
+                    size: Some(6 << 30)
+                }
+            )
+            .await
+            .expect("copy")
         );
         assert_eq!(Spy::count(&spy.copies), 1);
     }
@@ -1258,7 +1260,7 @@ mod tests {
         );
 
         assert!(
-            !server_side_copy(&src, &dst, false, None)
+            !server_side_copy(&src, &dst, Transfer::Copy { size: None })
                 .await
                 .expect("copy")
         );
@@ -1266,7 +1268,7 @@ mod tests {
 
         // A move on one device stays a rename.
         assert!(
-            server_side_copy(&src, &dst, true, None)
+            server_side_copy(&src, &dst, Transfer::Move)
                 .await
                 .expect("move")
         );
@@ -1317,7 +1319,10 @@ mod tests {
             put_with_attributes(&store, "a", Bytes::from(vec![7_u8; len])).await;
 
             let (src, dst) = (resolved(&one, "s3://b/a"), resolved(&two, "s3://c/b"));
-            Plain.copy(&src, &dst, false).await.expect("copy");
+            Plain
+                .copy(&src, &dst, Transfer::Copy { size: None })
+                .await
+                .expect("copy");
 
             let kept = attributes_of(&target, "b").await;
             assert_eq!(
@@ -1350,11 +1355,19 @@ mod tests {
 
         let src = resolved(&one, "s3://b/a");
         Plain
-            .copy(&src, &resolved(&two, "s3://c/same"), false)
+            .copy(
+                &src,
+                &resolved(&two, "s3://c/same"),
+                Transfer::Copy { size: None },
+            )
             .await
             .expect("s3 to s3");
         Plain
-            .copy(&src, &resolved(&two, "gs://c/other"), false)
+            .copy(
+                &src,
+                &resolved(&two, "gs://c/other"),
+                Transfer::Copy { size: None },
+            )
             .await
             .expect("s3 to gs");
 
@@ -1442,7 +1455,17 @@ mod tests {
         let (src, dst) = (resolved(backend, "s3://b/a"), resolved(backend, "s3://b/c"));
         let mut out = Vec::new();
         for delete in [false, true] {
-            let result = Plain.copy(&src, &dst, delete).await;
+            let result = Plain
+                .copy(
+                    &src,
+                    &dst,
+                    if delete {
+                        Transfer::Move
+                    } else {
+                        Transfer::Copy { size: None }
+                    },
+                )
+                .await;
             if result.is_ok() && !delete {
                 spy.inner.delete(&ObjectPath::from("c")).await.expect("rm");
             }
@@ -1490,7 +1513,10 @@ mod tests {
             resolved(&backend, "s3://one/a"),
             resolved(&other_backend, "s3://two/a"),
         );
-        Plain.copy(&src, &dst, false).await.expect("same name");
+        Plain
+            .copy(&src, &dst, Transfer::Copy { size: None })
+            .await
+            .expect("same name");
         assert!(other.head(&ObjectPath::from("a")).await.is_ok());
         let (spy, backend) = spy_with(Bytes::from_static(&[0x02, 0x04, 0x79])).await;
         for result in plain_copies(&spy, &backend).await {
@@ -1555,7 +1581,10 @@ mod tests {
                     resolved(&backend, "s3://b/a"),
                     resolved(&backend, "s3://b/c"),
                 );
-                Plain.copy(&s, &d, false).await.expect("copied");
+                Plain
+                    .copy(&s, &d, Transfer::Copy { size: None })
+                    .await
+                    .expect("copied");
                 assert_eq!(*spy.ranges.lock().expect("ranges"), want);
             }
         }
@@ -1570,7 +1599,7 @@ mod tests {
                 resolved(&backend, "s3://one/a"),
                 resolved(&other_backend, "s3://two/a"),
             );
-            Plain.copy(&src, &dst, true).await.expect("move");
+            Plain.copy(&src, &dst, Transfer::Move).await.expect("move");
             assert!(spy.inner.head(&ObjectPath::from("a")).await.is_err());
             let got = other.get(&ObjectPath::from("a")).await.expect("get");
             let plain = env.get_bytes(&dst.loc, got).await.expect("decrypt");

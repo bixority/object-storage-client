@@ -324,7 +324,7 @@ async fn same_name_copy_to_another_store_is_reencrypted_and_a_move_deletes_the_s
         .await
         .expect("src");
 
-    env.copy(&src, &dst, true).await.expect("move");
+    env.copy(&src, &dst, Transfer::Move).await.expect("move");
     assert_ne!(stored(&b).await, bytes);
     let after = env
         .inspect(dst.backend.as_ref(), &dst.loc)
@@ -352,7 +352,7 @@ async fn a_failed_destination_write_keeps_the_source_of_a_move() {
     );
     put(&env, &a, &x.loc, &CallerContext::new()).await;
 
-    assert!(env.copy(&x, &y, true).await.is_err());
+    assert!(env.copy(&x, &y, Transfer::Move).await.is_err());
     assert!(a.inner.head(&x.loc.path).await.is_ok());
     assert!(b.inner.head(&y.loc.path).await.is_err());
 }
@@ -370,7 +370,17 @@ async fn an_unbound_clients_same_bucket_copy_is_reencrypted_not_server_side() {
     let before = env.inspect(x.backend.as_ref(), &x.loc).await.expect("src");
 
     for delete in [false, true] {
-        env.copy(&x, &y, delete).await.expect("copy");
+        env.copy(
+            &x,
+            &y,
+            if delete {
+                Transfer::Move
+            } else {
+                Transfer::Copy { size: None }
+            },
+        )
+        .await
+        .expect("copy");
         assert_eq!(
             store.copies.load(Ordering::SeqCst),
             0,
@@ -408,7 +418,9 @@ async fn same_key_copy_from_an_old_key_reencrypts_with_a_fresh_message() {
         .expect("encode");
     a.put(&src.loc.path, bytes.into()).await.expect("put");
 
-    env.copy(&src, &dst, false).await.expect("copy");
+    env.copy(&src, &dst, Transfer::Copy { size: None })
+        .await
+        .expect("copy");
     let before = env
         .inspect(src.backend.as_ref(), &src.loc)
         .await
@@ -462,7 +474,18 @@ async fn source_bound_to_another_name_is_not_copied_or_moved() {
     // The provider placed y's ciphertext at x.
     put_at(&env, &x, &y, b"content of y").await;
     for delete in [false, true] {
-        let err = env.copy(&x, &y, delete).await.expect_err("binding");
+        let err = env
+            .copy(
+                &x,
+                &y,
+                if delete {
+                    Transfer::Move
+                } else {
+                    Transfer::Copy { size: None }
+                },
+            )
+            .await
+            .expect_err("binding");
         assert!(matches!(
             err,
             Error::Decryption(DecryptError::BindingMismatch { .. })
@@ -491,7 +514,7 @@ async fn move_of_a_source_with_a_flipped_binding_keeps_the_source() {
     value[pos] = b'y';
     store.put(&x.loc.path, raw.into()).await.expect("put");
 
-    assert!(env.copy(&x, &y, true).await.is_err());
+    assert!(env.copy(&x, &y, Transfer::Move).await.is_err());
     assert!(store.head(&x.loc.path).await.is_ok());
     assert!(store.head(&y.loc.path).await.is_err());
 }
@@ -522,7 +545,9 @@ async fn copy_to_another_name_skips_the_probe_and_keeps_the_caller_context() {
         .expect("inspect");
     a.ranges.lock().expect("lock").clear();
 
-    env.copy(&x, &y, false).await.expect("copy");
+    env.copy(&x, &y, Transfer::Copy { size: None })
+        .await
+        .expect("copy");
     // One whole read of the source, no header probe.
     assert_eq!(a.requested(), [None]);
     let after = env
@@ -542,7 +567,7 @@ async fn copy_to_another_name_skips_the_probe_and_keeps_the_caller_context() {
         .await
         .expect("encode");
     a.inner.put(&x.loc.path, empty.into()).await.expect("put");
-    env.copy(&x, &y, true).await.expect("copy empty");
+    env.copy(&x, &y, Transfer::Move).await.expect("copy empty");
     let got = y.backend.store().get(&y.loc.path).await.expect("get");
     assert!(
         env.get_bytes(&y.loc, got)
@@ -613,7 +638,17 @@ async fn copy_to_another_name_of_a_bad_source_commits_nothing() {
                     .await
                     .expect("put");
                 assert!(
-                    env.copy(&x, &y, delete).await.is_err(),
+                    env.copy(
+                        &x,
+                        &y,
+                        if delete {
+                            Transfer::Move
+                        } else {
+                            Transfer::Copy { size: None }
+                        }
+                    )
+                    .await
+                    .is_err(),
                     "{what} {len} multipart {multipart} delete {delete}"
                 );
                 assert!(
@@ -911,7 +946,17 @@ async fn cross_store_copy_of_a_source_that_fails_verification_commits_nothing() 
                 .expect("put");
             let src = resolved("src", "obj", src_store.clone(), false);
 
-            let result = env.copy(&src, &dst, delete).await;
+            let result = env
+                .copy(
+                    &src,
+                    &dst,
+                    if delete {
+                        Transfer::Move
+                    } else {
+                        Transfer::Copy { size: None }
+                    },
+                )
+                .await;
             assert!(result.is_err(), "{what} (delete {delete})");
             assert!(dst_store.head(&path).await.is_err(), "{what}");
             assert!(src_store.inner.head(&path).await.is_ok(), "{what}");
@@ -928,7 +973,9 @@ async fn cross_store_copy_of_a_source_that_fails_verification_commits_nothing() 
         half.put(&path, genuine.clone().into()).await.expect("put");
     }
     let src = resolved("src", "obj", src_store.clone(), false);
-    env.copy(&src, &dst, true).await.expect("genuine copy");
+    env.copy(&src, &dst, Transfer::Move)
+        .await
+        .expect("genuine copy");
     let got = dst.backend.store().get(&path).await.expect("get");
     let plain = env.get_bytes(&dst.loc, got).await.expect("decrypt");
     assert_eq!(plain.as_ref(), vec![5u8; 200_000].as_slice());
@@ -978,7 +1025,15 @@ async fn copy_or_move_onto_itself_does_nothing_whatever_the_key() {
             // The same URL, and a `gcs://` alias of it.
             for alias in ["gs", "gcs"] {
                 active
-                    .copy(&at("gs", name), &at(alias, name), delete_source)
+                    .copy(
+                        &at("gs", name),
+                        &at(alias, name),
+                        if delete_source {
+                            Transfer::Move
+                        } else {
+                            Transfer::Copy { size: None }
+                        },
+                    )
                     .await
                     .expect("onto itself");
                 assert_eq!(stored(name).await, before, "{name} {alias} {delete_source}");
@@ -1035,7 +1090,9 @@ async fn move_onto_itself_keeps_an_active_key_object() {
     put_at(&env, &x, &x, b"data").await;
     let before = stored_at(&store, "x").await;
 
-    env.copy(&x, &x, true).await.expect("move onto itself");
+    env.copy(&x, &x, Transfer::Move)
+        .await
+        .expect("move onto itself");
     assert_eq!(stored_at(&store, "x").await, before);
 }
 
@@ -1077,7 +1134,7 @@ async fn copy_never_uses_the_stores_copy() {
         assert!(!same_object(&x, &y).await, "{scheme}: x and y differ");
         put(&env, &store, &x.loc, &CallerContext::new()).await;
 
-        env.copy(&x, &y, true).await.expect("copy");
+        env.copy(&x, &y, Transfer::Move).await.expect("copy");
         assert_eq!(store.copies.load(Ordering::SeqCst), 0, "{scheme} {error}");
         let got = store.get(&y.loc.path).await.expect("copied");
         let plain = env.get_bytes(&y.loc, got).await.expect("decrypt");
@@ -1095,7 +1152,9 @@ async fn copy_onto_itself_leaves_an_active_key_object_untouched() {
     put_at(&env, &x, &x, b"data").await;
     let before = store.head(&x.loc.path).await.expect("head");
 
-    env.copy(&x, &x, false).await.expect("copy onto itself");
+    env.copy(&x, &x, Transfer::Copy { size: None })
+        .await
+        .expect("copy onto itself");
     assert_eq!(store.head(&x.loc.path).await.expect("head"), before);
 }
 
@@ -1730,7 +1789,11 @@ async fn an_alias_rebind_is_abandoned_when_the_file_changed() {
     std::fs::write(real.join("x"), &bytes).expect("write");
 
     let r = env
-        .copy(&resolved(via_link), &resolved(direct), false)
+        .copy(
+            &resolved(via_link),
+            &resolved(direct),
+            Transfer::Copy { size: None },
+        )
         .await;
     assert!(matches!(r, Err(Error::Changed)), "{r:?}");
     assert_eq!(std::fs::read(real.join("x")).expect("read"), b"newer");

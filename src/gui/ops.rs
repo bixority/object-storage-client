@@ -8,6 +8,7 @@ use super::model::{
     Batch, CHECK_CONCURRENCY, CHECK_LIMIT, Entry, Failure, Item, MAX_ENTRIES, MAX_PLAN_ITEMS,
     OP_CONCURRENCY, OnExisting, OpKind, Outcome, PAGE_SIZE, Page, Plan, unavailable_reason,
 };
+use crate::codec::Transfer;
 use crate::{Client, Codec};
 use futures::{StreamExt as _, TryStreamExt as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -546,8 +547,13 @@ async fn run<C: Codec>(
                     dst_client,
                     &src,
                     &dst,
-                    (size > 0).then_some(size),
-                    kind != OpKind::Copy,
+                    if kind == OpKind::Copy {
+                        Transfer::Copy {
+                            size: (size > 0).then_some(size),
+                        }
+                    } else {
+                        Transfer::Move
+                    },
                 )
                 .await;
             return (

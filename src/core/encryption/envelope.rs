@@ -23,8 +23,8 @@ use super::suite::{DecryptError, fresh_message_material};
 use crate::backend::{Backend, body_stream};
 use crate::client::{EncryptionInfo, Error, ObjectMetadata, ReencryptOptions, Reencrypted, Result};
 use crate::codec::{
-    ByteStream, CallerContext, Codec, Location, MAX_PREALLOC, Resolved, delete_unchanged_source,
-    redacted, same_object, sealed,
+    ByteStream, CallerContext, Codec, Location, MAX_PREALLOC, Resolved, Transfer,
+    delete_unchanged_source, redacted, same_object, sealed,
 };
 use crate::hex;
 use crate::upload::{UploadOptions, upload_stream};
@@ -905,7 +905,8 @@ impl sealed::CodecImpl for Envelope {
     /// the source header once its tag and binding verified, and a bad source
     /// fails the stream before the upload commits. Onto itself, it does
     /// nothing.
-    async fn copy(&self, src: &Resolved, dst: &Resolved, delete_source: bool) -> Result<()> {
+    async fn copy(&self, src: &Resolved, dst: &Resolved, how: Transfer) -> Result<()> {
+        let delete_source = matches!(how, Transfer::Move);
         let in_place = same_object(src, dst).await;
         // Copying an object onto itself does nothing, whatever its key.
         if in_place && (!self.cfg.bind_object_key || src.loc.path == dst.loc.path) {

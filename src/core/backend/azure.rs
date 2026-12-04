@@ -720,6 +720,7 @@ pub(super) fn tls(vars: &Vars) -> super::Tls {
 mod tests {
     use super::*;
     use crate::backend::stub::{Reply, closed_port, serve};
+    use crate::codec::Transfer;
 
     fn backend(pairs: &[(&str, &str)]) -> AzureBackend {
         AzureBackend::new("az", Some("c"), &Vars::from_pairs(pairs)).expect("build")
@@ -975,8 +976,11 @@ mod tests {
         let done = crate::codec::server_side_copy(
             &at("az://c/a%20b"),
             &at("az://c/d/e"),
-            delete_source,
-            None,
+            if delete_source {
+                Transfer::Move
+            } else {
+                Transfer::Copy { size: None }
+            },
         )
         .await;
         (stub, done)
@@ -1343,8 +1347,11 @@ mod tests {
         let done = crate::codec::server_side_copy(
             &at(src, "az://src/a"),
             &at(dst, "az://dst/d/e"),
-            delete_source,
-            None,
+            if delete_source {
+                Transfer::Move
+            } else {
+                Transfer::Copy { size: None }
+            },
         )
         .await;
         (done, lines(&stub))

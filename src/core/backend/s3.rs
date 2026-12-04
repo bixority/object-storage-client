@@ -1050,6 +1050,7 @@ impl Backend for S3Backend {
 mod tests {
     use super::*;
     use crate::backend::stub::{Reply, Request, serve, serve_cut};
+    use crate::codec::Transfer;
     use object_store::ObjectStoreExt;
 
     /// A backend for bucket `bkt` that talks to the stub at `base`.
@@ -2375,8 +2376,11 @@ mod tests {
         let done = crate::codec::server_side_copy(
             &at(src, "s3://src/a"),
             &at(dst, "s3://bkt/b"),
-            delete_source,
-            None,
+            if delete_source {
+                Transfer::Move
+            } else {
+                Transfer::Copy { size: None }
+            },
         )
         .await;
         let lines = stub
@@ -2458,8 +2462,9 @@ mod tests {
         let done = crate::codec::server_side_copy(
             &at(src, "s3://src/a"),
             &at(dst, "s3://bkt/b"),
-            false,
-            Some(6 << 30),
+            Transfer::Copy {
+                size: Some(6 << 30),
+            },
         )
         .await;
         assert!(!done.expect("too large"));

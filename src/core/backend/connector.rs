@@ -26,7 +26,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 /// The most of an error response body that is kept.
-const ERROR_BODY_LIMIT: usize = 4096;
+const ERROR_BODY_LIMIT: usize = super::ERROR_TEXT_LIMIT;
 /// How long reading an error body may take.
 const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -131,10 +131,14 @@ impl HttpService for Bounded {
         let response = self.inner.execute(req).await?;
         let status = response.status();
         let (parts, body) = response.into_parts();
-        let body = if status.is_success() || status.is_redirection() {
-            HttpResponseBody::new(Clamped(body))
-        } else {
+        let body = if !(status.is_success() || status.is_redirection()) {
             HttpResponseBody::from(error_text(body).await)
+        } else if body.size_hint().lower() <= prealloc_cap() {
+            // `Clamped` would report this very hint: skip its box and its
+            // extra call per frame. A hint's lower bound only shrinks.
+            body
+        } else {
+            HttpResponseBody::new(Clamped(body))
         };
         Ok(HttpResponse::from_parts(parts, body))
     }
@@ -299,6 +303,29 @@ impl BucketClient {
         &self.transport
     }
 
+    /// Sends the request `build` makes, built again for every attempt, with
+    /// [`send_with_retry`](super::send_with_retry) and
+    /// [`send_signed`](super::send_signed).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the client, of `build` or of the last attempt.
+    pub async fn send_retrying<F, Fut>(
+        &self,
+        mut build: F,
+    ) -> crate::client::Result<reqwest::Response>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = crate::client::Result<HttpRequest>>,
+    {
+        let client = self.get()?;
+        super::send_with_retry(|| {
+            let request = build();
+            async move { super::send_signed(client, request.await?).await }
+        })
+        .await
+    }
+
     /// The client, built on first use.
     ///
     /// # Errors
@@ -336,6 +363,11 @@ impl BucketClient {
     }
 }
 
+/// [`MAX_PREALLOC`] as a size hint.
+fn prealloc_cap() -> u64 {
+    u64::try_from(MAX_PREALLOC).unwrap_or(u64::MAX)
+}
+
 /// A body whose size hint cannot ask for more than [`MAX_PREALLOC`] bytes up
 /// front: `collect_bytes` reserves the hint's lower bound.
 #[derive(Debug)]
@@ -362,7 +394,7 @@ impl Body for Clamped {
         if let Some(upper) = inner.upper() {
             hint.set_upper(upper);
         }
-        let cap = u64::try_from(MAX_PREALLOC).unwrap_or(u64::MAX);
+        let cap = prealloc_cap();
         hint.set_lower(inner.lower().min(cap).min(hint.upper().unwrap_or(u64::MAX)));
         hint
     }

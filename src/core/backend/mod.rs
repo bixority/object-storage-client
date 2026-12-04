@@ -645,9 +645,11 @@ pub fn create_failed(what: &str, status: reqwest::StatusCode, text: &str) -> Err
 /// that answers with a huge or hostile body costs neither memory nor a
 /// corrupted terminal.
 pub async fn error_body(response: reqwest::Response) -> String {
-    const LIMIT: usize = 4096;
-    let body = read_capped(response, LIMIT).await;
-    crate::text::escape(&redact_error_body(&String::from_utf8_lossy(&body)), LIMIT)
+    let body = read_capped(response, ERROR_TEXT_LIMIT).await;
+    crate::text::escape(
+        &redact_error_body(&String::from_utf8_lossy(&body)),
+        ERROR_TEXT_LIMIT,
+    )
 }
 
 /// The first `limit` bytes of `response`'s body. A body that fails midway ends
@@ -1059,6 +1061,9 @@ fn conditional_delete_outcome(
     }
     Err(create_failed(what, status, text))
 }
+
+/// The most of an error body that messages keep, in bytes.
+pub const ERROR_TEXT_LIMIT: usize = 4096;
 
 /// How many times a copy request is sent at most.
 const COPY_ATTEMPTS: u32 = 3;

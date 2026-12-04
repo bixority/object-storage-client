@@ -3,7 +3,6 @@
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
     conditional_delete_outcome, create_failed, error_body, ms_error_code, send_signed,
-    send_with_retry,
 };
 #[cfg(feature = "gui")]
 use super::{
@@ -390,12 +389,10 @@ impl Backend for AzureBackend {
         if let Some(token) = token {
             let _ = write!(uri, "&marker={}", encode(&token));
         }
-        let client = self.http.get()?;
-        let response = send_with_retry(|| async {
-            let request = self.signed_request(Method::GET, &uri, &[]).await?;
-            send_signed(client, request).await
-        })
-        .await?;
+        let response = self
+            .http
+            .send_retrying(|| self.signed_request(Method::GET, &uri, &[]))
+            .await?;
         let body = read_listing(response, "Azure List Blobs").await?;
         let xml = String::from_utf8_lossy(&body);
         let invalid = |e: object_store::path::Error| object_store::Error::from(e);
@@ -482,7 +479,7 @@ impl Backend for AzureBackend {
     /// `CannotVerifyCopySource` means the credential cannot read the source,
     /// and the caller streams as well. A `412` with the error code `SourceConditionNotMet` is
     /// [`Error::SourceChanged`]. Transient failures are retried, see
-    /// [`send_with_retry`].
+    /// [`send_with_retry`](super::send_with_retry).
     ///
     /// The copy may still be pending when this returns; `server_side_copy`
     /// waits for it in [`finish_copy`](Backend::finish_copy).
@@ -515,12 +512,10 @@ impl Backend for AzureBackend {
             };
             headers.push(("x-ms-source-if-match", etag));
         }
-        let client = self.http.get()?;
-        let response = send_with_retry(|| async {
-            let request = self.blob_request(Method::PUT, dst_path, &headers).await?;
-            send_signed(client, request).await
-        })
-        .await?;
+        let response = self
+            .http
+            .send_retrying(|| self.blob_request(Method::PUT, dst_path, &headers))
+            .await?;
         let status = response.status();
         if status.is_success() {
             return Ok(true);
@@ -548,7 +543,7 @@ impl Backend for AzureBackend {
     /// one that is no header value, or on a `501` or `NotImplemented` answer
     /// this returns `false`, so that [`delete_if_unchanged`](super::delete_if_unchanged)
     /// falls back to the plain delete of the store. Transient failures are
-    /// retried, see [`send_with_retry`].
+    /// retried, see [`send_with_retry`](super::send_with_retry).
     async fn try_delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<bool> {
         let Some(etag) = read
             .e_tag
@@ -558,12 +553,10 @@ impl Backend for AzureBackend {
             return Ok(false);
         };
         let headers = [("If-Match", etag)];
-        let client = self.http.get()?;
-        let response = send_with_retry(|| async {
-            let request = self.blob_request(Method::DELETE, path, &headers).await?;
-            send_signed(client, request).await
-        })
-        .await?;
+        let response = self
+            .http
+            .send_retrying(|| self.blob_request(Method::DELETE, path, &headers))
+            .await?;
         let status = response.status();
         let code = crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64);
         let text = if status.is_success() || status.as_u16() == 404 {

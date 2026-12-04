@@ -2,9 +2,9 @@
 
 use super::aws_profile;
 use super::{
-    AwsProfile, Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, error_body, flag, parse_bool, read_document,
-    redact_error_body, send_signed, send_with_retry,
+    AwsProfile, Backend, BucketClient, ERROR_TEXT_LIMIT, Shared, Transport, Vars,
+    bucket_exists_from_response, conditional_delete_outcome, create_failed, error_body, flag,
+    parse_bool, read_document, redact_error_body, send_signed,
 };
 #[cfg(feature = "gui")]
 use super::{
@@ -478,7 +478,8 @@ impl S3Backend {
     /// unless signing is skipped. The credential comes from
     /// [`S3Backend::credential`], so `skip_signature` never reaches IMDS.
     async fn bucket_request(&self, method: Method, body: Bytes) -> Result<HttpRequest> {
-        self.signed_request(method, &self.bucket_uri(), body).await
+        self.signed_request(method, &self.bucket_uri(), body, &[])
+            .await
     }
 
     /// The URI of the bucket (`/<bucket>`) in the addressing style of the
@@ -500,14 +501,8 @@ impl S3Backend {
     }
 
     /// A request to `uri` carrying `body`, `SigV4`-signed unless signing is
-    /// skipped.
-    async fn signed_request(&self, method: Method, uri: &str, body: Bytes) -> Result<HttpRequest> {
-        self.signed_request_with(method, uri, body, &[]).await
-    }
-
-    /// As [`signed_request`](Self::signed_request), with `headers` set before
-    /// signing, so that they are signed.
-    async fn signed_request_with(
+    /// skipped, with `headers` set before signing, so that they are signed.
+    async fn signed_request(
         &self,
         method: Method,
         uri: &str,
@@ -541,7 +536,9 @@ impl S3Backend {
             if let Some(token) = token {
                 let _ = write!(uri, "?continuation-token={}", encode(&token));
             }
-            let request = self.signed_request(Method::GET, &uri, Bytes::new()).await?;
+            let request = self
+                .signed_request(Method::GET, &uri, Bytes::new(), &[])
+                .await?;
             xml_listing_page(
                 self.http.get()?,
                 request,
@@ -643,22 +640,28 @@ fn is_copy_result(text: &str) -> bool {
         .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
 }
 
-/// What `CopyObject` answered, as the caller of [`Backend::copy_from`] sees it.
+/// The inner text of the first `<Code>` element of an S3 error document, if
+/// any. Redaction keeps it.
+fn s3_error_code(text: &str) -> Option<&str> {
+    text.split_once("<Code>")?
+        .1
+        .split_once("</Code>")
+        .map(|(code, _)| code)
+}
+
+/// What `CopyObject` answered, as the caller of [`Backend::copy_from`] sees it,
+/// when it is not a copy that happened (`text` is redacted and escaped).
 /// S3 may answer `200` and put an `<Error>` document in the body, after white
 /// space that keeps a long request alive, so the body decides, not only the
-/// status: a `2xx` is a copy only if the body is a `CopyObjectResult`. Any other
-/// body, an empty one included, is an error. `501` and `NotImplemented` (some
+/// status: a `2xx` is a copy only if the body is a `CopyObjectResult`, see
+/// [`is_copy_result`]. Any other body, an empty one included, is an error. `501` and `NotImplemented` (some
 /// S3-compatible servers) mean the server cannot copy, and the caller streams.
 fn copy_outcome(status: reqwest::StatusCode, text: &str) -> Result<bool> {
-    if status.is_success() && is_copy_result(text) {
-        return Ok(true);
-    }
-    let text = crate::text::escape(&redact_error_body(text), 4096);
-    let code = |code: &str| text.contains(&format!("<Code>{code}</Code>"));
-    if status.as_u16() == 501 || code("NotImplemented") {
+    let code = s3_error_code(text);
+    if status.as_u16() == 501 || code == Some("NotImplemented") {
         return Ok(false);
     }
-    if status.as_u16() == 412 || code("PreconditionFailed") {
+    if status.as_u16() == 412 || code == Some("PreconditionFailed") {
         return Err(Error::SourceChanged { url: String::new() });
     }
     if status.is_success() {
@@ -666,7 +669,7 @@ fn copy_outcome(status: reqwest::StatusCode, text: &str) -> Result<bool> {
             "S3 CopyObject did not report a copy (HTTP {status}): {text}"
         )));
     }
-    Err(create_failed("S3 CopyObject", status, &text))
+    Err(create_failed("S3 CopyObject", status, text))
 }
 
 /// The state of an object of storage class `class`, given its `RestoreStatus`
@@ -721,14 +724,10 @@ impl Backend for S3Backend {
             }
             None => &[attrs],
         };
-        let client = self.http.get()?;
-        let response = send_with_retry(|| async {
-            let request = self
-                .signed_request_with(Method::GET, &uri, Bytes::new(), headers)
-                .await?;
-            send_signed(client, request).await
-        })
-        .await?;
+        let response = self
+            .http
+            .send_retrying(|| self.signed_request(Method::GET, &uri, Bytes::new(), headers))
+            .await?;
         if let Some(err) = self.wrong_region(&response) {
             return Err(err);
         }
@@ -810,37 +809,35 @@ impl Backend for S3Backend {
             return Ok(false);
         };
         let copy_source = format!("/{}/{}", source.bucket, encode_key(src_path));
-        let mut builder = http::Request::builder()
-            .method(Method::PUT)
-            .uri(self.object_uri(dst_path))
-            .header("x-amz-copy-source", copy_source);
-        if let Some(etag) = known.and_then(|meta| meta.e_tag.as_deref()) {
-            // An e-tag that is no header value cannot be matched: stream.
-            let Ok(etag) = http::HeaderValue::from_str(etag) else {
-                return Ok(false);
-            };
-            builder = builder.header("x-amz-copy-source-if-match", etag);
-        }
-        let request = builder
-            .body(HttpRequestBody::empty())
-            .map_err(|e| Error::Generic(format!("Failed to build S3 request: {e}")))?;
-        let client = self.http.get()?;
-        let response = send_with_retry(|| async {
-            let mut request = request.clone();
-            let credential = self.credential().await?.ok_or_else(|| {
-                Error::Generic(
-                    "Cannot copy on S3 without credentials (this store runs unsigned)".into(),
-                )
-            })?;
-            AwsAuthorizer::new(credential.as_ref(), "s3", &self.region)
-                .try_authorize(&mut request, None)
-                .map_err(|e| Error::Generic(format!("Failed to sign S3 request: {e}")))?;
-            send_signed(client, request).await
-        })
-        .await?;
+        // An e-tag that is no header value cannot be matched: stream. Without
+        // one the copy is not conditional.
+        let etag = match known.and_then(|meta| meta.e_tag.as_deref()) {
+            Some(etag) if http::HeaderValue::from_str(etag).is_err() => return Ok(false),
+            etag => etag,
+        };
+        let with_etag;
+        let headers: &[_] = match etag {
+            Some(etag) => {
+                with_etag = [
+                    ("x-amz-copy-source", copy_source.as_str()),
+                    ("x-amz-copy-source-if-match", etag),
+                ];
+                &with_etag
+            }
+            None => &[("x-amz-copy-source", copy_source.as_str())],
+        };
+        let dst = self.object_uri(dst_path);
+        let response = self
+            .http
+            .send_retrying(|| self.signed_request(Method::PUT, &dst, Bytes::new(), headers))
+            .await?;
         let status = response.status();
         let text = if status.is_success() {
-            read_document(response).await?
+            let text = read_document(response).await?;
+            if is_copy_result(&text) {
+                return Ok(true);
+            }
+            crate::text::escape(&redact_error_body(&text), ERROR_TEXT_LIMIT)
         } else {
             error_body(response).await
         };
@@ -858,7 +855,7 @@ impl Backend for S3Backend {
     /// delete of the store, as it does for an S3 Express store, which has
     /// session auth only through the store. A
     /// requester-pays store sends `x-amz-request-payer: requester`. Transient
-    /// failures are retried, see [`send_with_retry`].
+    /// failures are retried, see [`send_with_retry`](super::send_with_retry).
     async fn try_delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<bool> {
         if self.provider_policy == Policy::Express {
             return Ok(false);
@@ -879,26 +876,22 @@ impl Backend for S3Backend {
             }
             None => &[("if-match", etag)],
         };
-        let client = self.http.get()?;
-        let response = send_with_retry(|| async {
-            let request = self
-                .signed_request_with(Method::DELETE, &uri, Bytes::new(), headers)
-                .await?;
-            send_signed(client, request).await
-        })
-        .await?;
+        let response = self
+            .http
+            .send_retrying(|| self.signed_request(Method::DELETE, &uri, Bytes::new(), headers))
+            .await?;
         let status = response.status();
         let text = if status.is_success() || status.as_u16() == 404 {
             String::new()
         } else {
-            crate::text::escape(&error_body(response).await, 4096)
+            error_body(response).await
         };
-        let code = |code: &str| text.contains(&format!("<Code>{code}</Code>"));
+        let code = s3_error_code(&text);
         conditional_delete_outcome(
             "S3 DeleteObject",
             status,
-            matches!(status.as_u16(), 409 | 412) || code("PreconditionFailed"),
-            code("NotImplemented"),
+            matches!(status.as_u16(), 409 | 412) || code == Some("PreconditionFailed"),
+            code == Some("NotImplemented"),
             &text,
         )
     }
@@ -922,7 +915,7 @@ impl Backend for S3Backend {
             ))
         };
 
-        let request = self.bucket_request(Method::PUT, body.clone()).await?;
+        let request = self.bucket_request(Method::PUT, body).await?;
         let response = send_signed(self.http.get()?, request).await?;
         let status = response.status();
         if status.is_success() {
@@ -930,10 +923,11 @@ impl Backend for S3Backend {
         }
 
         let text = error_body(response).await;
-        if status.as_u16() == 409 && text.contains("<Code>BucketAlreadyOwnedByYou</Code>") {
+        let code = s3_error_code(&text);
+        if status.as_u16() == 409 && code == Some("BucketAlreadyOwnedByYou") {
             return Ok(());
         }
-        if text.contains("<Code>BucketAlreadyExists</Code>") {
+        if code == Some("BucketAlreadyExists") {
             return Err(Error::Generic(format!(
                 "S3 bucket `{}` already exists and belongs to another account, \
                  or these credentials cannot use it (BucketAlreadyExists)",
@@ -1078,6 +1072,15 @@ mod tests {
     async fn create_bucket_ignores_the_name_outside_a_code_element() {
         let doc = error_document("InternalError", "BucketAlreadyOwnedByYou");
         assert!(create(500, doc).await.0.is_err());
+    }
+
+    #[test]
+    fn the_error_code_is_the_first_code_element() {
+        let doc = error_document("SlowDown", "Other");
+        assert_eq!(s3_error_code(&doc), Some("SlowDown"));
+        assert_eq!(s3_error_code("<Code>NoEnd"), None);
+        assert_eq!(s3_error_code("BucketAlreadyExists"), None);
+        assert_eq!(s3_error_code(""), None);
     }
 
     #[tokio::test]

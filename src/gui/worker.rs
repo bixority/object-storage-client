@@ -9,7 +9,9 @@
 use super::action::{Command, Event};
 use super::display;
 use super::location::Location;
-use super::model::{Batch, DRAIN_TIMEOUT, Failure, JobId, Outcome, Plan, Side};
+use super::model::{
+    Batch, DRAIN_TIMEOUT, Failure, JobId, MAX_PLAN_ITEMS, Outcome, PAGE_SIZE, Plan, Side,
+};
 use super::ops::{self, Progress};
 use crate::gui::connection::{self, Connection, Discovery, Host, Login, azure, sso};
 use crate::upload::drain_pending_aborts;
@@ -197,7 +199,7 @@ impl<C: Codec> Worker<C> {
                 dst_conn,
             } => match self.pair(&src_conn, &dst_conn) {
                 Ok((src, dst)) => self.start(job, None, async move {
-                    let plan = ops::plan(&src, &dst, batch).await;
+                    let plan = ops::plan(&src, &dst, batch, MAX_PLAN_ITEMS).await;
                     Event::Planned { job, plan }
                 }),
                 Err(error) => {
@@ -304,7 +306,7 @@ impl<C: Codec> Worker<C> {
         let sink = self.sink.clone();
         let task = tokio::spawn(async move {
             let result = match client {
-                Ok(client) => ops::list_page(&client, &dir, token).await,
+                Ok(client) => ops::list_page(&client, &dir, token, PAGE_SIZE).await,
                 Err(err) => Err(err),
             };
             sink.send(Event::Page {

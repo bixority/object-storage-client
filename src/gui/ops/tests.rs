@@ -3,6 +3,7 @@ use crate::ObjectStorageClient;
 use crate::backend::ObjectState;
 use crate::encryption::EncryptionConfig;
 use crate::encryption::keys::Keyring;
+use crate::gui::model::{MAX_PLAN_ITEMS, PAGE_SIZE};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,6 +50,20 @@ fn batch(kind: OpKind, src: &Location, entries: Vec<Entry>, dst: &Location) -> B
         dst_dir: dst.clone(),
         rename_to: None,
     }
+}
+
+/// `list_page` with the page size of the worker.
+async fn list_page<C: Codec>(
+    client: &Client<C>,
+    dir: &Location,
+    token: Option<String>,
+) -> Result<Page, String> {
+    super::list_page(client, dir, token, PAGE_SIZE).await
+}
+
+/// `plan` with the item cap of the worker.
+async fn plan<C: Codec>(src: &Client<C>, dst: &Client<C>, batch: Batch) -> Plan {
+    super::plan(src, dst, batch, MAX_PLAN_ITEMS).await
 }
 
 fn quiet(_: usize, _: usize, _: &str) {}
@@ -1057,7 +1072,7 @@ async fn plan_caps_the_total_across_folders() {
     let client = ObjectStorageClient::new();
     let both = || batch(OpKind::Move, &src, vec![folder("f"), folder("g")], &dst);
     // Each folder fits on its own; the two together do not.
-    let plan = plan_with(&client, &client, both(), 3).await;
+    let plan = super::plan(&client, &client, both(), 3).await;
     assert_eq!(plan.items, []);
     assert_eq!(plan.failures.len(), 1);
     assert_eq!(plan.failures[0].name, src.display());
@@ -1066,7 +1081,7 @@ async fn plan_caps_the_total_across_folders() {
         "more than 3 objects; select a deeper folder"
     );
     // Exactly at the cap is fine.
-    let plan = plan_with(&client, &client, both(), 4).await;
+    let plan = super::plan(&client, &client, both(), 4).await;
     assert_eq!(plan.failures, []);
     assert_eq!(plan.items.len(), 4);
 }
@@ -1485,4 +1500,23 @@ fn only_bucket_store_objects_are_deleted_in_bulk() {
     for url in ["s3://b/k", "gs://b/k", "az://c/k", "abfss://c/k"] {
         assert!(bulk_deletable(url), "{url}");
     }
+}
+
+#[test]
+fn a_capped_listing_is_the_sorted_head_in_a_trimmed_buffer() {
+    let mut entries: Vec<Entry> = (0..MAX_ENTRIES + 7000)
+        .rev()
+        .map(|i| object(&format!("{i:06}")))
+        .collect();
+    entries.push(folder("zz"));
+    cap_listing(&mut entries);
+    assert_eq!(entries.len(), MAX_ENTRIES + 1);
+    assert!(entries.capacity() <= MAX_ENTRIES + 1);
+    assert!(entries.is_sorted_by(|a, b| Entry::listing_order(a, b).is_le()));
+    assert_eq!(entries[0], folder("zz"));
+    assert_eq!(entries[1].name(), "000000");
+    assert_eq!(
+        entries[MAX_ENTRIES].name(),
+        format!("{:06}", MAX_ENTRIES - 1)
+    );
 }

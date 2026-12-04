@@ -312,6 +312,35 @@ pub enum Item {
     },
 }
 
+impl Item {
+    /// Whether the destination is known to exist, for the items that have one
+    /// checked; `None` for a delete or an unchecked destination.
+    #[must_use]
+    pub(crate) const fn exists(&self) -> Option<bool> {
+        match self {
+            Self::Transfer { exists, .. } | Self::RenameLink { exists, .. } => *exists,
+            Self::DeleteObject { .. } | Self::DeletePrefix { .. } => None,
+        }
+    }
+
+    /// The check result slot of a transfer or a symlink rename.
+    pub(crate) const fn exists_mut(&mut self) -> Option<&mut Option<bool>> {
+        match self {
+            Self::Transfer { exists, .. } | Self::RenameLink { exists, .. } => Some(exists),
+            Self::DeleteObject { .. } | Self::DeletePrefix { .. } => None,
+        }
+    }
+
+    /// The URL and relative name of a selected object delete.
+    #[must_use]
+    pub(crate) fn into_delete_object(self) -> Option<(String, String)> {
+        match self {
+            Self::DeleteObject { url, rel } => Some((url, rel)),
+            Self::Transfer { .. } | Self::RenameLink { .. } | Self::DeletePrefix { .. } => None,
+        }
+    }
+}
+
 /// One entry that failed. Both strings are already display text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -335,18 +364,7 @@ impl Plan {
     pub fn existing(&self) -> usize {
         self.items
             .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    Item::Transfer {
-                        exists: Some(true),
-                        ..
-                    } | Item::RenameLink {
-                        exists: Some(true),
-                        ..
-                    }
-                )
-            })
+            .filter(|item| item.exists() == Some(true))
             .count()
     }
 }

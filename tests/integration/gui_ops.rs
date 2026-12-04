@@ -10,8 +10,11 @@ use crate::support::{TestResult, pattern};
 use object_storage_client::ObjectStorageClient;
 use object_storage_client::gui::location::Location;
 use object_storage_client::gui::model::{Batch, Entry, OnExisting, OpKind};
-use object_storage_client::gui::ops::{Progress, execute, list_page_with, plan};
+use object_storage_client::gui::ops::{Progress, execute, list_page, plan};
 use std::collections::BTreeSet;
+
+/// The item cap of the worker's plans.
+const MAX_PLAN_ITEMS: usize = 1_000_000;
 
 const OBJECTS: [&str; 5] = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
 
@@ -52,7 +55,7 @@ async fn check_paging(client: &ObjectStorageClient, gcs: bool, root: &str) -> Te
     let mut pages = 0;
     let mut token = None;
     loop {
-        let page = list_page_with(client, &dir, token, 3).await?;
+        let page = list_page(client, &dir, token, 3).await?;
         pages += 1;
         assert!(pages < 20, "paging does not terminate");
         for entry in &page.entries {
@@ -134,7 +137,7 @@ async fn gui_folder_copy_s3_to_azure() -> TestResult {
         dst_dir: Location::parse(&dst_root)?,
         rename_to: None,
     };
-    let planned = plan(&client, &client, batch).await;
+    let planned = plan(&client, &client, batch, MAX_PLAN_ITEMS).await;
     assert!(planned.failures.is_empty(), "{:?}", planned.failures);
     let progress = Progress::default();
     let outcome = execute(
@@ -190,7 +193,7 @@ async fn gui_list_archived_blob_azure() -> TestResult {
         .await?;
     write(&client, false, &root, "warm.bin", b"x").await?;
 
-    let page = list_page_with(&client, &Location::parse(&root)?, None, 10).await?;
+    let page = list_page(&client, &Location::parse(&root)?, None, 10).await?;
     let archived: Vec<_> = page
         .entries
         .iter()

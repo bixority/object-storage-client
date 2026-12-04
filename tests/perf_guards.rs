@@ -373,12 +373,108 @@ fn listing_a_page_allocates_a_bounded_number_per_entry() {
         ]));
         let dir = Location::parse("s3://guard/").expect("location");
         // Warm the signer and the client, so the count is the page.
-        list_page(&client, &dir, None).await.expect("warm-up");
-        let (page, used) = measure(async || list_page(&client, &dir, None).await).await;
+        list_page(&client, &dir, None, 1000).await.expect("warm-up");
+        let (page, used) = measure(async || list_page(&client, &dir, None, 1000).await).await;
         assert_eq!(page.expect("page").entries.len(), n);
         show("list_page of 1000 S3 entries", &used);
         // Measured: about 3.2 allocations per entry (the key, the path and the
         // class); parsing allocated about 35 per entry before it borrowed.
         at_most("S3 listing allocs", used.allocs, 5 * n);
+    });
+}
+
+/// Executing a 100k-item plan that skips nothing splits it without copying
+/// it: no second plan-sized Vec is built. Only the first poll runs; it also
+/// starts the first `OP_CONCURRENCY` transfers, which fail on paths that do not
+/// exist.
+#[cfg(feature = "gui")]
+#[test]
+fn executing_a_large_plan_works_in_place() {
+    use futures::FutureExt;
+    use object_storage_client::gui::model::{Item, OnExisting, OpKind, Plan};
+    use object_storage_client::gui::ops::{Progress, execute};
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = 100_000;
+    let items: Vec<Item> = (0..n)
+        .map(|i| Item::Transfer {
+            src: format!("file:///nowhere/{i}"),
+            dst: format!("file:///elsewhere/{i}"),
+            rel: i.to_string(),
+            size: 0,
+            exists: Some(false),
+        })
+        .collect();
+    let plan = Plan {
+        kind: OpKind::Copy,
+        items,
+        checked: true,
+        failures: Vec::new(),
+    };
+    runtime().block_on(async {
+        let client = ObjectStorageClient::new();
+        let progress = Progress::new(Vec::new());
+        let (_, used) = measure(async || {
+            execute(
+                &client,
+                &client,
+                plan,
+                OnExisting::Skip,
+                &progress,
+                &|_, _, _| {},
+            )
+            .now_or_never()
+        })
+        .await;
+        show("execute first poll of 100k items", &used);
+        // Measured: about 22 KB. Copying the plan out of its buffer would add
+        // about 8 MB, and the old `partition` peaked at about 11.5 MB.
+        at_most("execute peak", used.peak_above_base, 256 * 1024);
+    });
+}
+
+/// Planning a 100k-entry delete keeps at most a window of entry futures, not
+/// one per selected entry, so the heap holds little beyond the items.
+#[cfg(feature = "gui")]
+#[test]
+fn planning_a_large_batch_keeps_a_bounded_window() {
+    use object_storage_client::gui::location::Location;
+    use object_storage_client::gui::model::{Batch, Entry, Item, OpKind};
+    use object_storage_client::gui::ops::plan;
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = 100_000;
+    let dir = Location::parse("file:///nowhere/").expect("location");
+    let entries: Vec<Entry> = (0..n)
+        .map(|i| Entry::Folder {
+            name: format!("folder-{i}"),
+        })
+        .collect();
+    let batch = Batch {
+        kind: OpKind::Delete,
+        src_dir: dir.clone(),
+        entries,
+        dst_dir: dir,
+        rename_to: None,
+    };
+    runtime().block_on(async {
+        let client = ObjectStorageClient::new();
+        let (planned, used) =
+            measure(async || plan(&client, &client, batch, 1_000_000).await).await;
+        assert_eq!(planned.failures.len(), 0);
+        assert_eq!(planned.items.len(), n);
+        assert!(
+            planned
+                .items
+                .iter()
+                .all(|item| matches!(item, Item::DeletePrefix { .. }))
+        );
+        show("plan of 100k folder deletes", &used);
+        // Measured: about 15.6 MB (the items, their strings and the growing
+        // result Vec). Creating one entry future per selected entry up front,
+        // as before, peaked at about 58 MB.
+        at_most("plan peak", used.peak_above_base, 24_000_000);
     });
 }

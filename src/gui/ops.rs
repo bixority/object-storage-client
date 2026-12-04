@@ -6,36 +6,25 @@ use super::connection::Provider;
 use super::display;
 use super::location::Location;
 use super::model::{
-    Batch, CHECK_CONCURRENCY, CHECK_LIMIT, Entry, Failure, Item, MAX_ENTRIES, MAX_PLAN_ITEMS,
-    OP_CONCURRENCY, OnExisting, OpKind, Outcome, PAGE_SIZE, Page, Plan, unavailable_reason,
+    Batch, CHECK_CONCURRENCY, CHECK_LIMIT, Entry, Failure, Item, MAX_ENTRIES, OP_CONCURRENCY,
+    OnExisting, OpKind, Outcome, Page, Plan, unavailable_reason,
 };
 use crate::codec::Transfer;
 use crate::{Client, Codec};
-use futures::{StreamExt as _, TryStreamExt as _};
+use futures::stream::{FuturesOrdered, FuturesUnordered};
+use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 #[cfg(test)]
 mod tests;
 
-/// One page of the folder `dir`, `PAGE_SIZE` (1,000) entries at most.
+/// One page of the folder `dir`, `max` entries at most (the worker passes
+/// `PAGE_SIZE`, 1,000).
 ///
 /// # Errors
 /// Returns display text when the listing fails.
 pub async fn list_page<C: Codec>(
-    client: &Client<C>,
-    dir: &Location,
-    token: Option<String>,
-) -> Result<Page, String> {
-    list_page_with(client, dir, token, PAGE_SIZE).await
-}
-
-/// [`list_page`] with an explicit page size.
-///
-/// # Errors
-/// Returns display text when the listing fails.
-#[doc(hidden)]
-pub async fn list_page_with<C: Codec>(
     client: &Client<C>,
     dir: &Location,
     token: Option<String>,
@@ -50,8 +39,7 @@ pub async fn list_page_with<C: Codec>(
     // Sort and cap it here so the UI thread's reducer finds it ordered, and
     // keep one entry past the cap, which is how it sees the listing is cut.
     if page.next.is_none() && entries.len() > MAX_ENTRIES {
-        entries.sort_by(Entry::listing_order);
-        entries.truncate(MAX_ENTRIES + 1);
+        cap_listing(&mut entries);
     }
     Ok(Page {
         entries,
@@ -59,21 +47,28 @@ pub async fn list_page_with<C: Codec>(
     })
 }
 
+/// Keeps the first `MAX_ENTRIES + 1` entries of `entries` in listing order,
+/// sorted, and gives the rest of the buffer back. Selecting them first avoids
+/// sorting a directory of a million entries to keep fifty thousand. Names are
+/// unique within a directory, so the result equals a full sort and cut.
+/// `entries` must hold more than `MAX_ENTRIES` entries.
+fn cap_listing(entries: &mut Vec<Entry>) {
+    entries.select_nth_unstable_by(MAX_ENTRIES, Entry::listing_order);
+    entries.truncate(MAX_ENTRIES + 1);
+    entries.shrink_to_fit();
+    entries.sort_unstable_by(Entry::listing_order);
+}
+
 /// Expands a batch into items: folders become their objects (or one prefix
 /// delete), and transfer destinations are checked for existing objects when
 /// there are at most `CHECK_LIMIT` (1,000) items.
 ///
-/// A plan of more than `MAX_PLAN_ITEMS` (1,000,000) items fails as a whole.
+/// A plan of more than `max_items` items fails as a whole; the worker passes
+/// `MAX_PLAN_ITEMS` (1,000,000).
 ///
 /// Source folders are listed through `src` and destinations checked through
 /// `dst`; pass the same client twice when both folders are on one connection.
-pub async fn plan<C: Codec>(src: &Client<C>, dst: &Client<C>, batch: Batch) -> Plan {
-    plan_with(src, dst, batch, MAX_PLAN_ITEMS).await
-}
-
-/// [`plan`] with an explicit item cap.
-#[doc(hidden)]
-pub async fn plan_with<C: Codec>(
+pub async fn plan<C: Codec>(
     src: &Client<C>,
     dst: &Client<C>,
     batch: Batch,
@@ -94,15 +89,25 @@ pub async fn plan_with<C: Codec>(
     let dirs = (&src_dir, &dst_dir);
     let rename_to = rename_to.as_deref();
     let budget = AtomicUsize::new(max_items);
-    let listings: Vec<_> = entries
-        .iter()
-        .map(|entry| entry_items(src, kind, dirs, entry, rename_to, &budget))
-        .collect();
-    let mut results = futures::stream::iter(listings).buffered(CHECK_CONCURRENCY);
-    let mut selected = entries.iter();
-    while let Some((nested, result)) = results.next().await {
+    // At most `CHECK_CONCURRENCY` listings exist at a time: one is created as
+    // another finishes, not one per selected entry up front. A closure over
+    // the entries would make this future fail to prove `Send`, so the window
+    // is kept by hand.
+    let mut pending = FuturesOrdered::new();
+    let mut rest = entries.iter();
+    loop {
+        while pending.len() < CHECK_CONCURRENCY
+            && let Some(entry) = rest.next()
+        {
+            pending.push_back(
+                entry_items(src, kind, dirs, entry, rename_to, &budget)
+                    .map(move |result| (entry, result)),
+            );
+        }
+        let Some((entry, (nested, result))) = pending.next().await else {
+            break;
+        };
         failures.extend(nested);
-        let name = selected.next().map_or("", Entry::name);
         let result = result.and_then(|planned| {
             if items.len() + planned.len() > max_items {
                 Err(PlanError::TooMany)
@@ -113,7 +118,7 @@ pub async fn plan_with<C: Codec>(
         match result {
             Ok(planned) => items.extend(planned),
             Err(PlanError::Entry(error)) => failures.push(Failure {
-                name: display::text(name),
+                name: display::text(entry.name()),
                 error,
             }),
             // Running part of a move would leave the source half moved. The
@@ -337,36 +342,50 @@ async fn expand_folder<C: Codec>(
 /// Sets `exists` on every transfer item. A failed check counts as existing,
 /// so the overwrite question asks about it.
 async fn check_existing<C: Codec>(client: &Client<C>, items: &mut [Item]) {
-    let targets: Vec<(usize, String, bool)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| match item {
-            Item::Transfer { dst, .. } => Some((index, dst.clone(), false)),
-            Item::RenameLink { dst, .. } => Some((index, dst.clone(), true)),
-            Item::DeleteObject { .. } | Item::DeletePrefix { .. } => None,
-        })
-        .collect();
-    let found: Vec<(usize, bool)> = futures::stream::iter(targets)
-        .map(|(index, dst, link)| async move {
-            let present = if link {
-                // `rename(2)` replaces whatever is there, a link included:
-                // look at the name itself, not what a link there points at.
-                link_target_exists(&dst).await
-            } else {
-                client.exists(&dst).await.unwrap_or(true)
+    // The destinations are borrowed, not copied: the checks end before `items`
+    // changes. They run `CHECK_CONCURRENCY` at a time, kept by hand because a
+    // closure over the items would make this future fail to prove `Send`.
+    let mut found: Vec<(usize, bool)> = Vec::with_capacity(items.len().min(CHECK_LIMIT));
+    {
+        let mut pending = FuturesUnordered::new();
+        for (index, item) in items.iter().enumerate() {
+            let (dst, link) = match item {
+                Item::Transfer { dst, .. } => (dst.as_str(), false),
+                Item::RenameLink { dst, .. } => (dst.as_str(), true),
+                Item::DeleteObject { .. } | Item::DeletePrefix { .. } => continue,
             };
-            (index, present)
-        })
-        .buffer_unordered(CHECK_CONCURRENCY)
-        .collect()
-        .await;
+            if pending.len() == CHECK_CONCURRENCY {
+                found.extend(pending.next().await);
+            }
+            pending.push(destination_exists(client, index, dst, link));
+        }
+        while let Some(checked) = pending.next().await {
+            found.push(checked);
+        }
+    }
     for (index, present) in found {
-        if let Some(Item::Transfer { exists, .. } | Item::RenameLink { exists, .. }) =
-            items.get_mut(index)
-        {
+        if let Some(exists) = items.get_mut(index).and_then(Item::exists_mut) {
             *exists = Some(present);
         }
     }
+}
+
+/// Whether the destination `dst` exists, with the `index` of its item. A
+/// failed check counts as existing.
+async fn destination_exists<C: Codec>(
+    client: &Client<C>,
+    index: usize,
+    dst: &str,
+    link: bool,
+) -> (usize, bool) {
+    let present = if link {
+        // `rename(2)` replaces whatever is there, a link included:
+        // look at the name itself, not what a link there points at.
+        link_target_exists(dst).await
+    } else {
+        client.exists(dst).await.unwrap_or(true)
+    };
+    (index, present)
 }
 
 /// A running job's counters, shared with the worker so it can report a
@@ -424,40 +443,27 @@ pub async fn execute<C: Codec>(
     progress: &Progress,
     notify: &(dyn Fn(usize, usize, &str) + Send + Sync),
 ) -> Outcome {
-    let Plan { kind, items, .. } = plan;
-    let items: Vec<Item> = items
-        .into_iter()
-        .filter(|item| {
-            on_existing == OnExisting::Overwrite
-                || !matches!(
-                    item,
-                    Item::Transfer {
-                        exists: Some(true),
-                        ..
-                    } | Item::RenameLink {
-                        exists: Some(true),
-                        ..
-                    }
-                )
-        })
-        .collect();
+    let Plan {
+        kind, mut items, ..
+    } = plan;
+    if on_existing == OnExisting::Skip {
+        items.retain(|item| item.exists() != Some(true));
+    }
     let total = items.len();
-    // Selected objects on a bucket store go to the store's batched delete.
-    let (bulk, items): (Vec<Item>, Vec<Item>) = items
-        .into_iter()
-        .partition(|item| matches!(item, Item::DeleteObject { url, .. } if bulk_deletable(url)));
+    // Selected objects on a bucket store go to the store's batched delete. They
+    // are taken out of the plan in place, so no second copy of it is built.
+    let (urls, rels): (Vec<String>, Vec<String>) = items
+        .extract_if(
+            ..,
+            |item| matches!(item, Item::DeleteObject { url, .. } if bulk_deletable(url)),
+        )
+        .filter_map(Item::into_delete_object)
+        .unzip();
     let each =
         futures::stream::iter(items).for_each_concurrent(OP_CONCURRENCY, |item| async move {
             let (rel, result) = run((src, dst), kind, item).await;
             record(progress, notify, total, &rel, result);
         });
-    let (urls, rels): (Vec<String>, Vec<String>) = bulk
-        .into_iter()
-        .filter_map(|item| match item {
-            Item::DeleteObject { url, rel } => Some((url, rel)),
-            _ => None,
-        })
-        .unzip();
     let batched = async {
         if !urls.is_empty() {
             src.delete_many(&urls, |index, result| {

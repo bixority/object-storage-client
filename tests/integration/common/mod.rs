@@ -320,9 +320,9 @@ pub async fn assert_root_lists(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use object_storage_client::gui::location::Location;
     use object_storage_client::gui::model::Entry;
-    use object_storage_client::gui::ops::list_page_with;
+    use object_storage_client::gui::ops::list_page;
 
-    let page = list_page_with(client, &Location::parse(root)?, None, 1).await?;
+    let page = list_page(client, &Location::parse(root)?, None, 1).await?;
     assert_eq!(page.next, None, "one page");
     let names: Vec<&str> = page
         .entries

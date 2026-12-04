@@ -2,12 +2,13 @@
 
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, error_body, ms_error_code, send_signed,
+    conditional_delete_outcome, create_failed, error_body, raw::ms_error_code, send_signed,
 };
 #[cfg(feature = "gui")]
 use super::{
-    ListPage, ListedObject, ObjectState, collect_pages, encode, read_listing, xml_elements,
-    xml_last_text, xml_listing_page, xml_text,
+    ListPage, ListedObject, ObjectState, encode,
+    listing::{collect_pages, xml_elements, xml_last_text, xml_listing_page, xml_text},
+    read_listing,
 };
 use crate::error::{Error, Result};
 use http::Method;
@@ -664,7 +665,7 @@ pub(super) fn tls(vars: &Vars) -> super::Tls {
         .get_config_value(&AzureConfigKey::Endpoint)
         .map_or_else(
             || flag(&AzureConfigKey::UseEmulator),
-            |endpoint| super::is_plain(&endpoint),
+            |endpoint| super::listing::is_plain(&endpoint),
         );
     super::Tls {
         https: !plain,

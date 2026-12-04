@@ -3,7 +3,9 @@
 //! Supports only generic object operations; bucket management and pre-signing
 //! fall back to the [`Backend`] trait's "unsupported" defaults.
 
-use super::{Backend, BucketClient, READ_TIMEOUT, Shared, Transport, request_failed};
+use super::raw::request_failed;
+use super::vars::READ_TIMEOUT;
+use super::{Backend, BucketClient, Shared, Transport};
 use crate::error::{Error, Result};
 use object_store::http::HttpBuilder;
 use object_store::path::Path as ObjectPath;

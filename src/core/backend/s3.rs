@@ -8,8 +8,9 @@ use super::{
 };
 #[cfg(feature = "gui")]
 use super::{
-    ListPage, ListedObject, ObjectState, collect_pages, encode, list_through_store, read_listing,
-    xml_elements, xml_last_text, xml_listing_page, xml_text,
+    ListPage, ListedObject, ObjectState, encode, list_through_store,
+    listing::{collect_pages, xml_elements, xml_last_text, xml_listing_page, xml_text},
+    read_listing,
 };
 use crate::error::{Error, Result};
 use crate::sign::{self, SignMethod, SignOptions};
@@ -592,7 +593,8 @@ impl S3Backend {
 pub(super) fn tls(vars: &Vars) -> super::Tls {
     let builder = configured(vars);
     super::Tls {
-        https: !S3Backend::configured_endpoint(vars).is_some_and(|ep| super::is_plain(&ep)),
+        https: !S3Backend::configured_endpoint(vars)
+            .is_some_and(|ep| super::listing::is_plain(&ep)),
         allow_invalid_certificates: flag(builder.get_config_value(&AmazonS3ConfigKey::Client(
             object_store::ClientConfigKey::AllowInvalidCertificates,
         ))),

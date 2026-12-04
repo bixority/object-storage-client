@@ -2,11 +2,12 @@
 
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, encode, error_body, read_capped, request_failed,
+    conditional_delete_outcome, create_failed, encode, error_body,
+    raw::{read_capped, request_failed},
     send_with_retry,
 };
 #[cfg(feature = "gui")]
-use super::{collect_pages, read_listing};
+use super::{listing::collect_pages, read_listing};
 use crate::error::{Error, Result};
 use crate::sign::{SignMethod, SignOptions};
 use bytes::Bytes;
@@ -277,7 +278,7 @@ fn base_url(vars: &Vars, builder: &GoogleCloudStorageBuilder) -> String {
 pub(super) fn tls(vars: &Vars) -> super::Tls {
     let builder = configured("", vars);
     super::Tls {
-        https: !super::is_plain(&base_url(vars, &builder)),
+        https: !super::listing::is_plain(&base_url(vars, &builder)),
         allow_invalid_certificates: super::flag(builder.get_config_value(
             &GoogleConfigKey::Client(object_store::ClientConfigKey::AllowInvalidCertificates),
         )),

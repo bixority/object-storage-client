@@ -7,21 +7,20 @@
 //! that every response is safe to collect: successful bodies report a
 //! size hint that is capped, and error bodies are cut to a few KiB.
 
-use super::Vars;
+use super::Transport;
 use crate::codec::MAX_PREALLOC;
-use crate::error::Error;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 use http_body::{Body, Frame, SizeHint};
+use object_store::ClientOptions;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
     ReqwestConnector,
 };
-use object_store::{ClientConfigKey, ClientOptions};
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -33,7 +32,7 @@ const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(5);
 /// How many clients a [`ClientCache`] keeps. A registry needs a handful (the
 /// data, STS and metadata clients of each provider); at the cap the cache is
 /// emptied, and later stores build theirs again.
-const MAX_SHARED_CLIENTS: usize = 32;
+pub(super) const MAX_SHARED_CLIENTS: usize = 32;
 
 /// Wraps `C` so that its responses are bounded; see the module documentation.
 #[derive(Debug)]
@@ -67,9 +66,9 @@ impl<C: HttpConnector> HttpConnector for BoundedConnector<C> {
 #[derive(Default)]
 pub struct ClientCache {
     clients: Mutex<HashMap<String, HttpClient>>,
-    /// The bucket-call clients, see [`BucketClient`]. The key is the whole
+    /// The bucket-call clients, see [`BucketClient`](super::BucketClient). The key is the whole
     /// [`Transport`], so the same cap policy applies.
-    bucket: Mutex<HashMap<Transport, reqwest::Client>>,
+    pub(super) bucket: Mutex<HashMap<Transport, reqwest::Client>>,
 }
 
 impl std::fmt::Debug for ClientCache {
@@ -163,204 +162,6 @@ async fn error_text(body: HttpResponseBody) -> Bytes {
     let text = super::redact_error_body(&kept);
     let end = text.floor_char_boundary(ERROR_BODY_LIMIT);
     Bytes::copy_from_slice(&text.as_bytes()[..end])
-}
-
-/// The transport settings of a store that its bucket calls follow: the
-/// `ClientConfigKey`s of the store's builder that `reqwest` supports. They are
-/// read before the store is built, because a built store does not expose them.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "a mirror of independent on/off client settings"
-)]
-pub struct Transport {
-    pub allow_http: bool,
-    pub allow_invalid_certificates: bool,
-    pub no_system_certificates: bool,
-    pub http1_only: bool,
-    pub http2_only: bool,
-    pub proxy_url: Option<String>,
-    pub proxy_ca_certificate: Option<String>,
-    pub proxy_excludes: Option<String>,
-    pub user_agent: Option<String>,
-    /// Ignore the proxy variables of the process. Injected variables never
-    /// read the process environment, and neither do their proxy settings.
-    pub no_system_proxy: bool,
-}
-
-impl Transport {
-    /// The settings `get` returns for the builder's client keys.
-    pub fn read(get: impl Fn(ClientConfigKey) -> Option<String>, vars: &Vars) -> Self {
-        let flag = |key| super::flag(get(key));
-        Self {
-            allow_http: flag(ClientConfigKey::AllowHttp),
-            allow_invalid_certificates: flag(ClientConfigKey::AllowInvalidCertificates),
-            no_system_certificates: flag(ClientConfigKey::NoSystemCertificates),
-            http1_only: flag(ClientConfigKey::Http1Only),
-            http2_only: flag(ClientConfigKey::Http2Only),
-            proxy_url: get(ClientConfigKey::ProxyUrl),
-            proxy_ca_certificate: get(ClientConfigKey::ProxyCaCertificate),
-            proxy_excludes: get(ClientConfigKey::ProxyExcludes),
-            user_agent: get(ClientConfigKey::UserAgent),
-            no_system_proxy: matches!(
-                vars,
-                Vars::Map {
-                    system_proxy: false,
-                    ..
-                }
-            ),
-        }
-    }
-
-    /// The bucket-call client for these settings. A server that does not
-    /// answer cannot hang a call: connecting is given 5 seconds and a whole
-    /// request 30, whatever timeouts the store has. It does not follow
-    /// redirects: a signed request is never re-sent elsewhere, so a 3xx is an
-    /// error.
-    fn client(&self) -> crate::error::Result<reqwest::Client> {
-        let failed =
-            |e: reqwest::Error| Error::Generic(format!("HTTP client: {}", e.without_url()));
-        let mut builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(!self.allow_http);
-        if let Some(agent) = &self.user_agent {
-            builder = builder.user_agent(agent);
-        }
-        if self.no_system_proxy {
-            builder = builder.no_proxy();
-        }
-        let mut certificates = Vec::new();
-        if let Some(url) = &self.proxy_url {
-            let mut proxy = reqwest::Proxy::all(url).map_err(failed)?;
-            if let Some(excludes) = &self.proxy_excludes {
-                proxy = proxy.no_proxy(reqwest::NoProxy::from_string(excludes));
-            }
-            if let Some(pem) = &self.proxy_ca_certificate {
-                certificates
-                    .push(reqwest::tls::Certificate::from_pem(pem.as_bytes()).map_err(failed)?);
-            }
-            builder = builder.proxy(proxy);
-        }
-        builder = if self.no_system_certificates {
-            builder.tls_certs_only(certificates)
-        } else {
-            builder.tls_certs_merge(certificates)
-        };
-        if self.http1_only {
-            builder = builder.http1_only();
-        }
-        if self.http2_only {
-            builder = builder.http2_prior_knowledge();
-        }
-        if self.allow_invalid_certificates {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        builder.build().map_err(failed)
-    }
-}
-
-/// A client for the crate's own HTTP calls outside a store (the GUI's Azure
-/// account lookup), with the bucket-call settings: the system proxy and
-/// certificates apply, timeouts are bounded and redirects are not followed.
-/// Plain `http` is refused unless `allow_http` (a test seam).
-///
-/// # Errors
-///
-/// Returns [`Error::Generic`] if the client cannot be built.
-#[cfg(feature = "gui")]
-pub fn http_client(allow_http: bool) -> crate::error::Result<reqwest::Client> {
-    Transport {
-        allow_http,
-        ..Transport::default()
-    }
-    .client()
-}
-
-/// A store's own client for its bucket calls (`create_bucket`,
-/// `bucket_exists`), built from the store's [`Transport`] on first use. Stores
-/// of one registry with the same transport share one client: building it loads
-/// the system CA store, and it owns a connection pool.
-pub struct BucketClient {
-    transport: Transport,
-    cache: Arc<ClientCache>,
-    client: OnceLock<reqwest::Client>,
-}
-
-impl BucketClient {
-    pub fn new(transport: Transport, cache: &Arc<ClientCache>) -> Self {
-        Self {
-            transport,
-            cache: Arc::clone(cache),
-            client: OnceLock::new(),
-        }
-    }
-
-    /// The settings the client is built from.
-    #[cfg(test)]
-    pub const fn transport(&self) -> &Transport {
-        &self.transport
-    }
-
-    /// Sends the request `build` makes, built again for every attempt, with
-    /// [`send_with_retry`](super::send_with_retry) and
-    /// [`send_signed`](super::send_signed).
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of the client, of `build` or of the last attempt.
-    pub async fn send_retrying<F, Fut>(
-        &self,
-        mut build: F,
-    ) -> crate::error::Result<reqwest::Response>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = crate::error::Result<HttpRequest>>,
-    {
-        let client = self.get()?;
-        super::send_with_retry(|| {
-            let request = build();
-            async move { super::send_signed(client, request.await?).await }
-        })
-        .await
-    }
-
-    /// The client, built on first use.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Generic`] if the client cannot be built: an invalid
-    /// proxy URL or certificate, or TLS or resolver initialisation fails.
-    pub fn get(&self) -> crate::error::Result<&reqwest::Client> {
-        if let Some(client) = self.client.get() {
-            return Ok(client);
-        }
-        let lock = || {
-            self.cache
-                .bucket
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        let cached = lock().get(&self.transport).cloned();
-        let client = if let Some(client) = cached {
-            client
-        } else {
-            // Built outside the lock: it reads the CA store. A racing build is
-            // dropped and both callers get the first one stored.
-            let client = self.transport.client()?;
-            let mut clients = lock();
-            if clients.len() >= MAX_SHARED_CLIENTS && !clients.contains_key(&self.transport) {
-                clients.clear();
-            }
-            clients
-                .entry(self.transport.clone())
-                .or_insert(client)
-                .clone()
-        };
-        // A racing builder simply loses; `OnceLock::get_or_try_init` is unstable.
-        Ok(self.client.get_or_init(|| client))
-    }
 }
 
 /// [`MAX_PREALLOC`] as a size hint.
@@ -700,176 +501,5 @@ mod tests {
         assert!(!display.contains("SENTINEL-CPK"), "{display}");
         assert!(!debug.contains("SENTINEL-CPK"), "{debug}");
         assert!(display.contains("AuthenticationFailed"), "{display}");
-    }
-
-    fn plain() -> Transport {
-        Transport {
-            allow_http: true,
-            no_system_proxy: true,
-            ..Transport::default()
-        }
-    }
-
-    #[test]
-    fn the_transport_is_read_from_the_stores_client_keys() {
-        use object_store::aws::AmazonS3ConfigKey;
-        let vars = Vars::from_pairs(&[
-            ("AWS_ALLOW_INVALID_CERTIFICATES", "true"),
-            ("AWS_PROXY_URL", "http://proxy.invalid:3128"),
-            ("AWS_PROXY_EXCLUDES", "localhost"),
-            ("AWS_USER_AGENT", "agent/1"),
-            ("AWS_HTTP2_ONLY", "true"),
-            ("AWS_DISABLE_SYSTEM_CERTIFICATES", "true"),
-        ]);
-        let builder = vars
-            .entries("AWS_", AmazonS3ConfigKey::Client)
-            .fold(AmazonS3Builder::new(), |b, (k, v)| b.with_config(k, v));
-        let got = Transport::read(
-            |k| builder.get_config_value(&AmazonS3ConfigKey::Client(k)),
-            &vars,
-        );
-        assert_eq!(
-            got,
-            Transport {
-                allow_http: false,
-                allow_invalid_certificates: true,
-                no_system_certificates: true,
-                // `object_store`'s own default.
-                http1_only: true,
-                http2_only: true,
-                proxy_url: Some("http://proxy.invalid:3128".into()),
-                proxy_ca_certificate: None,
-                proxy_excludes: Some("localhost".into()),
-                user_agent: Some("agent/1".into()),
-                no_system_proxy: true,
-            }
-        );
-        assert!(!Transport::read(|_| None, &Vars::Env).no_system_proxy);
-    }
-
-    #[test]
-    fn an_isolated_map_honours_the_system_proxy() {
-        let vars = Vars::Map {
-            vars: Arc::default(),
-            system_proxy: true,
-        };
-        assert!(!Transport::read(|_| None, &vars).no_system_proxy);
-        assert!(Transport::read(|_| None, &Vars::map(HashMap::new())).no_system_proxy);
-    }
-
-    #[tokio::test]
-    async fn the_proxy_setting_reaches_the_bucket_client() {
-        use crate::backend::stub::{Reply, serve};
-        let proxy = serve(vec![Reply::new(200, "")]).await;
-        let transport = Transport {
-            proxy_url: Some(proxy.base.clone()),
-            user_agent: Some("agent/1".into()),
-            ..plain()
-        };
-        let client = BucketClient::new(transport, &Arc::default());
-        let response = client
-            .get()
-            .expect("client")
-            .get("http://bucket.invalid:9/x")
-            .send()
-            .await
-            .expect("through the proxy");
-        assert_eq!(response.status(), 200);
-        let seen = proxy.requests();
-        assert_eq!(seen[0].line, "GET http://bucket.invalid:9/x HTTP/1.1");
-        assert!(
-            seen[0]
-                .headers
-                .to_ascii_lowercase()
-                .contains("user-agent: agent/1"),
-            "{}",
-            seen[0].headers
-        );
-    }
-
-    #[test]
-    fn a_bad_proxy_is_an_error_when_the_client_is_first_needed() {
-        let client = BucketClient::new(
-            Transport {
-                proxy_url: Some("not a url".into()),
-                ..plain()
-            },
-            &Arc::default(),
-        );
-        let err = client.get().expect_err("bad proxy");
-        assert!(err.to_string().contains("HTTP client"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn plain_http_needs_allow_http() {
-        let client = BucketClient::new(
-            Transport {
-                no_system_proxy: true,
-                ..Transport::default()
-            },
-            &Arc::default(),
-        );
-        let err = client
-            .get()
-            .expect("client")
-            .get("http://127.0.0.1:9/")
-            .send()
-            .await
-            .expect_err("https only");
-        assert!(err.is_builder(), "{err}");
-    }
-
-    #[cfg(feature = "gui")]
-    #[tokio::test]
-    async fn the_http_client_refuses_plain_http_unless_allowed() {
-        let err = http_client(false)
-            .expect("client")
-            .get("http://127.0.0.1:9/")
-            .send()
-            .await
-            .expect_err("https only");
-        assert!(err.is_builder(), "{err}");
-    }
-
-    #[tokio::test]
-    async fn the_bucket_client_does_not_follow_redirects() {
-        use crate::backend::stub::{Reply, serve};
-        let target = serve(vec![Reply::new(200, "")]).await;
-        let location: &'static str = Box::leak(format!("{}/x", target.base).into_boxed_str());
-        let first = serve(vec![Reply::new(302, "").header("Location", location)]).await;
-        let client = BucketClient::new(plain(), &Arc::default());
-        let response = client
-            .get()
-            .expect("client")
-            .get(format!("{}/x", first.base))
-            .send()
-            .await
-            .expect("answer");
-        assert_eq!(response.status(), 302);
-        assert!(target.requests().is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_silent_server_cannot_hang_a_bucket_request() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        // Accepts and then says nothing.
-        let silent = tokio::spawn(async move {
-            let (conn, _) = listener.accept().await.expect("accept");
-            std::future::pending::<()>().await;
-            drop(conn);
-        });
-        let client = BucketClient::new(plain(), &Arc::default());
-        let err = client
-            .get()
-            .expect("client")
-            .get(format!("http://{addr}/"))
-            .send()
-            .await
-            .expect_err("timed out");
-        assert!(err.is_timeout(), "{err}");
-        silent.abort();
     }
 }

@@ -320,7 +320,7 @@ impl AzureBackend {
     /// has a customer-provided encryption key, which the copy request would not
     /// carry.
     fn copy_source<'a>(&self, source: &'a dyn Backend) -> Option<&'a Self> {
-        let other = source.as_any()?.downcast_ref::<Self>()?;
+        let other = (source as &dyn std::any::Any).downcast_ref::<Self>()?;
         let usable = !self.skip_signature
             && !other.skip_signature
             && !self.customer_key
@@ -487,10 +487,6 @@ impl Backend for AzureBackend {
 
     fn signer(&self) -> Option<&dyn Signer> {
         Some(self.inner.as_ref())
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
     }
 
     fn copies_from(&self, src: &dyn Backend) -> bool {

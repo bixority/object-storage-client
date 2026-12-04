@@ -1,5 +1,6 @@
 //! The GUI's address model: always a folder URL.
 
+use super::connection::Provider;
 use super::display;
 use crate::registry::{
     child_url, child_url_reserving, is_bucket_scheme, origin, parse_url, provider_root,
@@ -25,7 +26,7 @@ impl Location {
     /// Returns display-safe text when the URL or path does not parse.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut url = parse_url(text.trim()).map_err(|err| display::text(&err.to_string()))?;
-        if !matches!(url.scheme(), "file" | "http" | "https") && !is_bucket_scheme(url.scheme()) {
+        if Provider::of_scheme(url.scheme()).is_none() {
             return Err(display::text(&format!(
                 "unsupported URL scheme `{}`",
                 url.scheme()

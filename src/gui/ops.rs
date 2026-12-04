@@ -2,6 +2,7 @@
 //! execute the plan. Generic over the codec, so plain and encrypting clients
 //! both work.
 
+use super::connection::Provider;
 use super::display;
 use super::location::Location;
 use super::model::{
@@ -260,7 +261,7 @@ pub async fn make_folder(url: &str) -> Result<bool, String> {
 }
 
 fn is_file_dir(dir: &Location) -> bool {
-    dir.as_str().starts_with("file:")
+    dir.scheme() == "file"
 }
 
 /// The error of an entry whose name is empty, `.` or `..`, or has such a segment.
@@ -513,12 +514,11 @@ fn record(
 
 /// Whether a selected object is deleted with the store's batched delete. A
 /// local file and an `http(s)://` URL (which needs a `WebDAV` check first) go
-/// one by one.
+/// one by one. The URL comes from a [`Location`], so its scheme is lowercase.
 fn bulk_deletable(url: &str) -> bool {
-    !["file:", "http:", "https:"].iter().any(|scheme| {
-        url.get(..scheme.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-    })
+    url.split_once(':')
+        .and_then(|(scheme, _)| Provider::of_scheme(scheme))
+        != Some(Provider::Local)
 }
 
 /// How an item that did not succeed ended.

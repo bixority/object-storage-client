@@ -1476,3 +1476,13 @@ async fn folders_are_listed_together_and_planned_in_selection_order() {
     // One after the other the two listings would take 500 ms.
     assert!(started.elapsed() < std::time::Duration::from_millis(500));
 }
+
+#[test]
+fn only_bucket_store_objects_are_deleted_in_bulk() {
+    for url in ["file:///a/b", "http://h/b", "https://h/b"] {
+        assert!(!bulk_deletable(url), "{url}");
+    }
+    for url in ["s3://b/k", "gs://b/k", "az://c/k", "abfss://c/k"] {
+        assert!(bulk_deletable(url), "{url}");
+    }
+}

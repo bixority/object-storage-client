@@ -30,13 +30,13 @@ use walkdir::{DirEntry, WalkDir};
 
 pub struct LocalBackend {
     #[cfg_attr(not(unix), allow(dead_code))]
-    fs: Arc<LocalFileSystem>,
+    fs: LocalFileSystem,
     store: Arc<dyn ObjectStore>,
 }
 
 impl LocalBackend {
     pub fn new() -> Self {
-        let fs = Arc::new(LocalFileSystem::new().with_fsync(true));
+        let fs = LocalFileSystem::new().with_fsync(true);
         Self {
             store: Arc::new(NoFollowLocal(fs.clone())),
             fs,
@@ -51,11 +51,11 @@ impl LocalBackend {
 /// to the file behind it. A link is never listed, and never descended into;
 /// the prefix itself is resolved as named.
 #[derive(Debug)]
-struct NoFollowLocal(Arc<LocalFileSystem>);
+struct NoFollowLocal(LocalFileSystem);
 
 impl fmt::Display for NoFollowLocal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&*self.0, f)
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
@@ -145,7 +145,9 @@ impl ObjectStore for NoFollowLocal {
                     continue;
                 };
                 if kind.is_dir() {
-                    common_prefixes.insert(prefix.clone().join(name));
+                    // At depth one, `location` is the prefix plus this one name.
+                    debug_assert_eq!(location, prefix.clone().join(name));
+                    common_prefixes.insert(location);
                 } else if let Some(meta) = entry_meta(&entry, location)? {
                     objects.push(meta);
                 }

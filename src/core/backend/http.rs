@@ -13,7 +13,6 @@ use url::Url;
 
 pub struct HttpBackend {
     store: Arc<dyn ObjectStore>,
-    scheme: String,
     /// The origin the store is rooted at.
     base: Url,
     /// For the `PROPFIND` of [`Backend::is_collection`]; the store's own
@@ -31,8 +30,8 @@ const PROPFIND_BODY: &str =
 impl HttpBackend {
     /// As [`Self::with_shared`], with clients of its own.
     #[cfg(test)]
-    pub fn new(scheme: &str, url: &Url) -> Result<Self> {
-        Self::with_shared(scheme, url, &Shared::default())
+    pub fn new(url: &Url) -> Result<Self> {
+        Self::with_shared(url, &Shared::default())
     }
 
     /// Build an HTTP store rooted at the origin of `url`, with the HTTP clients
@@ -42,25 +41,26 @@ impl HttpBackend {
     /// # Errors
     ///
     /// Returns an error if the store fails to build.
-    pub fn with_shared(scheme: &str, url: &Url, shared: &Shared) -> Result<Self> {
+    pub fn with_shared(url: &Url, shared: &Shared) -> Result<Self> {
+        let base = base_url(url);
+        let allow_http = url.scheme() == "http";
         // No total deadline: a download may take as long as it takes. A stalled
         // request is caught by the read timeout instead.
         let options = ClientOptions::new()
-            .with_allow_http(url.scheme() == "http")
+            .with_allow_http(allow_http)
             .with_timeout_disabled()
             .with_read_timeout(READ_TIMEOUT);
         let store = HttpBuilder::new()
-            .with_url(base_url(url).as_str())
+            .with_url(base.as_str())
             .with_client_options(options)
             .with_http_connector(shared.connector())
             .build()?;
         Ok(Self {
             store: Arc::new(store),
-            scheme: scheme.to_string(),
-            base: base_url(url),
+            base,
             http: BucketClient::new(
                 Transport {
-                    allow_http: url.scheme() == "http",
+                    allow_http,
                     ..Transport::default()
                 },
                 &shared.clients,
@@ -127,7 +127,7 @@ impl Backend for HttpBackend {
     }
 
     fn scheme(&self) -> &str {
-        &self.scheme
+        self.base.scheme()
     }
 
     fn supports_multipart(&self) -> bool {
@@ -149,7 +149,7 @@ impl Backend for HttpBackend {
         let mut response = self
             .http
             .get()?
-            .request(method, url.clone())
+            .request(method, url)
             .header("Depth", "0")
             .header("Content-Type", "application/xml")
             .body(PROPFIND_BODY)
@@ -162,7 +162,7 @@ impl Backend for HttpBackend {
             status => {
                 return Err(Error::Generic(format!(
                     "PROPFIND on {} answered HTTP {status}; cannot tell whether it is a collection",
-                    crate::codec::redacted(&url)
+                    crate::codec::redacted(response.url())
                 )));
             }
         }
@@ -204,7 +204,7 @@ mod tests {
 
         // The real constructor: an `http://` URL must work without TLS.
         let first = Url::parse(&format!("{}/first/a?token=secret", stub.base)).unwrap();
-        let backend = HttpBackend::new("http", &first).unwrap();
+        let backend = HttpBackend::new(&first).unwrap();
         let store = backend.store();
         for path in ["first/a", "second/b"] {
             let got = store.get(&ObjectPath::from(path)).await.unwrap();
@@ -251,7 +251,7 @@ mod tests {
     async fn collection_answer(replies: Vec<stub::Reply>) -> (Result<bool>, stub::Stub) {
         let stub = stub::serve(replies).await;
         let url = Url::parse(&format!("{}/x", stub.base)).unwrap();
-        let backend = HttpBackend::new("http", &url).unwrap();
+        let backend = HttpBackend::new(&url).unwrap();
         let answer = backend.is_collection(&ObjectPath::from("d/a b")).await;
         (answer, stub)
     }
@@ -301,7 +301,7 @@ mod tests {
 
     async fn get_bytes(base: &str) -> object_store::Result<bytes::Bytes> {
         let url = Url::parse(&format!("{base}/slow")).unwrap();
-        let backend = HttpBackend::new("http", &url).unwrap();
+        let backend = HttpBackend::new(&url).unwrap();
         backend
             .store()
             .get(&ObjectPath::from("slow"))
@@ -327,7 +327,7 @@ mod tests {
         // fires at exactly READ_TIMEOUT.
         let base = stub::serve_slow(1, 0, Duration::ZERO).await;
         let url = Url::parse(&format!("{base}/slow")).unwrap();
-        let backend = HttpBackend::new("http", &url).unwrap();
+        let backend = HttpBackend::new(&url).unwrap();
         let got = backend
             .store()
             .get(&ObjectPath::from("slow"))

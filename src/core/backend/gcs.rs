@@ -183,7 +183,7 @@ impl GcsBackend {
     /// from, or `None` when it must stream. Both sides must sign, with the very
     /// same credential providers, against the same JSON API origin.
     fn copy_source<'a>(&self, source: &'a dyn Backend) -> Option<&'a Self> {
-        let other = source.as_any()?.downcast_ref::<Self>()?;
+        let other = (source as &dyn std::any::Any).downcast_ref::<Self>()?;
         let usable = !self.skip_signature
             && !other.skip_signature
             && self.base_url == other.base_url
@@ -382,10 +382,6 @@ impl Backend for GcsBackend {
         let bearer = self.bearer().await?;
         let response = self.get_bucket(&bearer).await?;
         bucket_exists_from_response(response, "GCS").await
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
     }
 
     fn copies_from(&self, src: &dyn Backend) -> bool {

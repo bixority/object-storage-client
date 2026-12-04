@@ -581,7 +581,7 @@ impl S3Backend {
     /// encryption settings or S3 Express (see `provider_policy`), and so does a custom
     /// endpoint in virtual-hosted style, where the endpoint names one bucket.
     fn copy_source<'a>(&self, source: &'a dyn Backend) -> Option<&'a Self> {
-        let other = source.as_any()?.downcast_ref::<Self>()?;
+        let other = (source as &dyn std::any::Any).downcast_ref::<Self>()?;
         let usable = !self.skip_signature
             && !other.skip_signature
             && !self.request_payer
@@ -802,10 +802,6 @@ impl Backend for S3Backend {
 
     fn scheme(&self) -> &'static str {
         "s3"
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
     }
 
     fn copies_from(&self, src: &dyn Backend) -> bool {

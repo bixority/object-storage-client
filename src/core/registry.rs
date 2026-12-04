@@ -19,10 +19,7 @@ pub fn origin(url: &Url) -> &str {
 /// Whether `scheme` names a bucket or container store.
 #[cfg(feature = "gui")]
 pub fn is_bucket_scheme(scheme: &str) -> bool {
-    matches!(
-        scheme,
-        "s3" | "gs" | "gcs" | "az" | "wasb" | "wasbs" | "abfs" | "abfss"
-    )
+    backend::Family::of(scheme).is_some_and(backend::Family::has_buckets)
 }
 
 /// The scheme of `url` if it is a provider root: a bucket scheme with no
@@ -124,7 +121,7 @@ pub struct StoreRegistry {
     /// It is fixed for the registry's lifetime: [`Self::with_profile`] starts
     /// a new, empty cache, which is what isolates profiles, so the profile is
     /// not part of the cache key.
-    profile: Option<Arc<AwsProfile>>,
+    profile: Option<AwsProfile>,
     /// The HTTP clients and credential providers the backends share. Outside
     /// the cache, so evicting a backend does not drop them; a new registry
     /// starts with its own, like the profile.
@@ -160,7 +157,7 @@ impl StoreRegistry {
         if let Some(backend) = cached {
             return Ok(backend);
         }
-        let built = backend::build(url, &self.vars, self.profile.as_deref(), &self.shared)?;
+        let built = backend::build(url, &self.vars, self.profile.as_ref(), &self.shared)?;
         Ok(self.keep(key, built))
     }
 
@@ -189,7 +186,7 @@ impl StoreRegistry {
     /// As [`backend::list_buckets`].
     #[cfg(feature = "gui")]
     pub async fn list_buckets(&self, scheme: &str) -> Result<Vec<String>> {
-        backend::list_buckets(scheme, &self.vars, self.profile.as_deref(), &self.shared).await
+        backend::list_buckets(scheme, &self.vars, self.profile.as_ref(), &self.shared).await
     }
 
     /// For an S3 `url`: drops the cached backend when this registry has learned
@@ -209,9 +206,8 @@ impl StoreRegistry {
         let mut cache = self.lock();
         let key = origin(url);
         let stale = cache.entries.get(key).is_some_and(|(_, backend)| {
-            backend
-                .as_any()
-                .and_then(|any| any.downcast_ref::<backend::S3Backend>())
+            let any: &dyn std::any::Any = &**backend;
+            any.downcast_ref::<backend::S3Backend>()
                 .is_some_and(|s3| s3.region() != learned)
         });
         if stale {
@@ -278,7 +274,7 @@ impl StoreRegistry {
     /// backends take their credentials from the AWS profile `profile`.
     pub fn with_profile(&self, profile: String) -> Self {
         Self {
-            profile: Some(Arc::new(AwsProfile::new(profile, &self.vars))),
+            profile: Some(AwsProfile::new(profile, &self.vars)),
             ..Self::with_capacity(self.capacity, self.vars.clone())
         }
     }

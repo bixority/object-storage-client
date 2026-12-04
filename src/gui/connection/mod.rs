@@ -12,7 +12,7 @@ mod gcp;
 pub mod sso;
 
 use crate::Result;
-use crate::backend::PROFILE_ENDPOINT_REFUSED;
+use crate::backend::{Family, PROFILE_ENDPOINT_REFUSED};
 use crate::client::{Client, ObjectStorageClient};
 use aws_runtime::fs_util::Os;
 use aws_types::os_shim_internal::Env;
@@ -33,17 +33,26 @@ pub enum Provider {
 }
 
 impl Provider {
+    /// The provider that serves URLs of `scheme`, if any.
+    pub const fn of_scheme(scheme: &str) -> Option<Self> {
+        match Family::of(scheme) {
+            Some(Family::File | Family::Http) => Some(Self::Local),
+            Some(Family::S3) => Some(Self::S3),
+            Some(Family::Gcs) => Some(Self::Gcs),
+            Some(Family::Azure) => Some(Self::Azure),
+            None => None,
+        }
+    }
+
     /// Whether this provider serves URLs of `scheme`.
     pub const fn serves(self, scheme: &str) -> bool {
-        match self {
-            Self::Local => matches!(scheme.as_bytes(), b"file" | b"http" | b"https"),
-            Self::S3 => matches!(scheme.as_bytes(), b"s3"),
-            Self::Gcs => matches!(scheme.as_bytes(), b"gs" | b"gcs"),
-            Self::Azure => matches!(
-                scheme.as_bytes(),
-                b"az" | b"wasb" | b"wasbs" | b"abfs" | b"abfss"
-            ),
-        }
+        matches!(
+            (Self::of_scheme(scheme), self),
+            (Some(Self::Local), Self::Local)
+                | (Some(Self::S3), Self::S3)
+                | (Some(Self::Gcs), Self::Gcs)
+                | (Some(Self::Azure), Self::Azure)
+        )
     }
 
     /// The location a connection starts at, as address text: the current

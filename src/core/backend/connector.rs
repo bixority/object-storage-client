@@ -155,7 +155,8 @@ async fn error_text(body: HttpResponseBody) -> Bytes {
         }
     };
     let _ = tokio::time::timeout(ERROR_BODY_DEADLINE, read).await;
-    let text = super::redact_error_body(&String::from_utf8_lossy(&kept));
+    let kept = String::from_utf8_lossy(&kept);
+    let text = super::redact_error_body(&kept);
     let end = text.floor_char_boundary(ERROR_BODY_LIMIT);
     Bytes::copy_from_slice(&text.as_bytes()[..end])
 }

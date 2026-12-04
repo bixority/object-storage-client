@@ -3,7 +3,7 @@
 //! [`Plain`] is the identity codec. The trait is sealed: only this crate
 //! provides implementations.
 
-use crate::backend::{Backend, body_stream};
+use crate::backend::{Backend, Family, body_stream};
 use crate::client::{Error, ObjectMetadata, Result};
 use crate::upload::{UploadOptions, upload_stream};
 use bytes::{Bytes, BytesMut};
@@ -237,7 +237,7 @@ impl sealed::CodecImpl for Plain {
         let read = got.meta.clone();
         let attributes = copied_attributes(
             &got.attributes,
-            store_identity(&src.loc.url).0 == store_identity(&dst.loc.url).0,
+            store_kind(&src.loc.url) == store_kind(&dst.loc.url),
         );
         let stored = body_stream(got)
             .map(|chunk| chunk.map_err(Error::from))
@@ -462,38 +462,55 @@ pub(crate) fn redact_url(text: &str) -> String {
     }
 }
 
-/// The store a URL addresses, normalised so aliases compare equal: `gs` and
-/// `gcs`; the Azure schemes (`az`, `wasb`, `wasbs`, `abfs`, `abfss`), which all
-/// take the URL host as the container of the one configured account; and
-/// `http` with `https` (host and explicit port, scheme default ports being
-/// ignored). HTTP hosts compare case-insensitively and without one trailing
-/// dot; S3 bucket names compare exactly, because legacy and S3-compatible
-/// buckets are case-sensitive (GCS and Azure names are lowercase anyway).
-/// `file` ignores the host, as the local backend does (`file://127.0.0.1/D/x`
-/// aliases `file:///D/x`).
+/// The kind of store a URL addresses, so aliases compare equal: `gs` and
+/// `gcs`; the Azure schemes (`az`, `wasb`, `wasbs`, `abfs`, `abfss`); and `http`
+/// with `https`. Another scheme is its own kind. Borrowed from the URL or
+/// static.
+fn store_kind(url: &Url) -> &str {
+    let scheme = url.scheme();
+    Family::of(scheme).map_or(scheme, |family| family.name())
+}
+
+/// Whether two hosts are the same name without regard to case, both being absent
+/// counting as the same.
+const fn same_host(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether two URLs are served by the same store: the same kind (see
+/// [`store_kind`]) and, for kinds with a host, the same host. The Azure
+/// schemes all take the URL host as the container of the one configured
+/// account. `http` also compares the explicit port (scheme default ports being
+/// ignored). GCS, Azure and HTTP hosts compare case-insensitively, HTTP hosts
+/// without one trailing dot; S3 bucket names and the hosts of other schemes
+/// compare exactly, because legacy and S3-compatible buckets are case-sensitive
+/// (GCS and Azure names are lowercase anyway). `file` ignores the host, as the
+/// local backend does (`file://127.0.0.1/D/x` aliases `file:///D/x`).
 ///
 /// This is only an identity for deciding that two URLs name the same object;
 /// it cannot see that two host names reach one origin. It says nothing about
 /// which backend serves a URL: the registry keys backends on the full scheme,
 /// userinfo, host and port, and a server-side copy needs the same backend
 /// (see [`server_side_copy`]).
-fn store_identity(url: &Url) -> (String, Option<String>, Option<u16>) {
-    let lower = || url.host_str().map(str::to_ascii_lowercase);
-    match url.scheme() {
-        "file" => ("file".into(), None, None),
-        "gs" | "gcs" => ("gcs".into(), lower(), None),
-        "az" | "wasb" | "wasbs" | "abfs" | "abfss" => ("azure".into(), lower(), None),
-        "http" | "https" => {
-            let host = lower().map(|h| h.strip_suffix('.').unwrap_or(&h).to_owned());
-            ("http".into(), host, url.port())
-        }
-        other => (other.into(), url.host_str().map(str::to_owned), None),
-    }
-}
-
-/// Whether two URLs are served by the same store (see [`store_identity`]).
 pub(crate) fn same_store(a: &Url, b: &Url) -> bool {
-    store_identity(a) == store_identity(b)
+    if store_kind(a) != store_kind(b) {
+        return false;
+    }
+    match Family::of(a.scheme()) {
+        Some(Family::File) => true,
+        Some(Family::Gcs | Family::Azure) => same_host(a.host_str(), b.host_str()),
+        Some(Family::Http) => {
+            fn bare(url: &Url) -> Option<&str> {
+                url.host_str().map(|h| h.strip_suffix('.').unwrap_or(h))
+            }
+            a.port() == b.port() && same_host(bare(a), bare(b))
+        }
+        _ => a.host_str() == b.host_str(),
+    }
 }
 
 /// Whether two existing paths are the same file, whatever route reaches it

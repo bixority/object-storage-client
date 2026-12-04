@@ -201,13 +201,74 @@ pub struct Tls {
 /// `az`), resolved as [`build`] resolves them. `None` for another scheme.
 #[cfg(feature = "gui")]
 pub fn tls(scheme: &str, vars: &Vars) -> Option<Tls> {
-    match scheme {
-        "s3" => Some(s3::tls(vars)),
+    match Family::of(scheme) {
+        Some(Family::S3) => Some(s3::tls(vars)),
         #[cfg(feature = "gcs")]
-        "gs" | "gcs" => Some(gcs::tls(vars)),
+        Some(Family::Gcs) => Some(gcs::tls(vars)),
         #[cfg(feature = "azure")]
-        "az" | "wasb" | "wasbs" | "abfs" | "abfss" => Some(azure::tls(vars)),
+        Some(Family::Azure) => Some(azure::tls(vars)),
         _ => None,
+    }
+}
+
+/// The kind of store a URL scheme names. The one place that knows which
+/// scheme aliases belong together: everything that groups schemes (building a
+/// backend, the missing-feature error, the bucket schemes, the store identity
+/// of a copy) goes through [`Family::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// `s3`.
+    S3,
+    /// `gs` and `gcs`.
+    Gcs,
+    /// `az`, `wasb`, `wasbs`, `abfs` and `abfss`.
+    Azure,
+    /// `http` and `https`.
+    Http,
+    /// `file`.
+    File,
+}
+
+impl Family {
+    /// The family of `scheme`, or `None` for a scheme no backend serves.
+    pub const fn of(scheme: &str) -> Option<Self> {
+        match scheme.as_bytes() {
+            b"s3" => Some(Self::S3),
+            b"gs" | b"gcs" => Some(Self::Gcs),
+            b"az" | b"wasb" | b"wasbs" | b"abfs" | b"abfss" => Some(Self::Azure),
+            b"http" | b"https" => Some(Self::Http),
+            b"file" => Some(Self::File),
+            _ => None,
+        }
+    }
+
+    /// The Cargo feature that serves this family, if it has one: the local
+    /// file system is always built in.
+    pub const fn feature(self) -> Option<&'static str> {
+        match self {
+            Self::S3 => Some("s3"),
+            Self::Gcs => Some("gcs"),
+            Self::Azure => Some("azure"),
+            Self::Http => Some("http"),
+            Self::File => None,
+        }
+    }
+
+    /// Whether the family's stores hold buckets or containers.
+    #[cfg(feature = "gui")]
+    pub const fn has_buckets(self) -> bool {
+        matches!(self, Self::S3 | Self::Gcs | Self::Azure)
+    }
+
+    /// The name that every alias of the family shares.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::S3 => "s3",
+            Self::Gcs => "gcs",
+            Self::Azure => "azure",
+            Self::Http => "http",
+            Self::File => "file",
+        }
     }
 }
 
@@ -265,7 +326,7 @@ fn parse_bool(value: &str) -> Option<bool> {
 /// `object_store` does not expose. They are constructed once per (scheme, userinfo, host, port)
 /// and shared behind an `Arc`.
 #[async_trait::async_trait]
-pub trait Backend: Send + Sync {
+pub trait Backend: std::any::Any + Send + Sync {
     /// The underlying object store used for generic read / write / list
     /// operations.
     fn store(&self) -> &Arc<dyn ObjectStore>;
@@ -357,12 +418,6 @@ pub trait Backend: Send + Sync {
     /// Returns an error if the copy failed or did not finish in time.
     async fn finish_copy(&self, _path: &ObjectPath) -> Result<()> {
         Ok(())
-    }
-
-    /// This backend as [`Any`](std::any::Any), for the backends that can copy
-    /// from another one of their own type (see [`Backend::copies_from`]).
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        None
     }
 
     /// Whether [`Backend::copy_from`] may copy from `src` server-side: the same
@@ -471,38 +526,27 @@ pub fn build(
     let scheme = url.scheme();
     let host = url.host_str();
 
-    let backend: Arc<dyn Backend> = match scheme {
-        "s3" => Arc::new(s3::S3Backend::with_shared(host, vars, profile, shared)?),
+    let backend: Arc<dyn Backend> = match Family::of(scheme) {
+        Some(Family::S3) => Arc::new(s3::S3Backend::with_shared(host, vars, profile, shared)?),
         #[cfg(feature = "gcs")]
-        "gs" | "gcs" => Arc::new(gcs::GcsBackend::with_shared(scheme, host, vars, shared)?),
+        Some(Family::Gcs) => Arc::new(gcs::GcsBackend::with_shared(scheme, host, vars, shared)?),
         #[cfg(feature = "azure")]
-        "az" | "wasb" | "wasbs" | "abfs" | "abfss" => Arc::new(azure::AzureBackend::with_shared(
+        Some(Family::Azure) => Arc::new(azure::AzureBackend::with_shared(
             scheme, host, vars, shared,
         )?),
         #[cfg(feature = "http")]
-        "http" | "https" => Arc::new(http::HttpBackend::with_shared(scheme, url, shared)?),
-        "file" => Arc::new(local::LocalBackend::new()),
+        Some(Family::Http) => Arc::new(http::HttpBackend::with_shared(url, shared)?),
+        Some(Family::File) => Arc::new(local::LocalBackend::new()),
         _ => return Err(unsupported_scheme(scheme)),
     };
 
     Ok(backend)
 }
 
-/// The backend feature that serves `scheme`, if any.
-const fn feature_of(scheme: &str) -> Option<&'static str> {
-    match scheme.as_bytes() {
-        b"s3" => Some("s3"),
-        b"gs" | b"gcs" => Some("gcs"),
-        b"az" | b"wasb" | b"wasbs" | b"abfs" | b"abfss" => Some("azure"),
-        b"http" | b"https" => Some("http"),
-        _ => None,
-    }
-}
-
 /// The error for `scheme` when no backend is built for it: an unknown scheme,
 /// or one whose Cargo feature this build leaves out (the error names it).
 fn unsupported_scheme(scheme: &str) -> Error {
-    feature_of(scheme).map_or_else(
+    Family::of(scheme).and_then(Family::feature).map_or_else(
         || Error::UnsupportedScheme(scheme.to_string()),
         |feature| {
             Error::UnsupportedScheme(format!(
@@ -611,7 +655,9 @@ pub async fn read_document(mut response: reqwest::Response) -> Result<String> {
         body.extend_from_slice(chunk);
     }
     body.truncate(DOCUMENT_LIMIT);
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    // A body that is valid UTF-8 (nearly always) is taken over without a copy.
+    Ok(String::from_utf8(body)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// The name a backend gets when it is built only to list buckets. No request
@@ -636,20 +682,20 @@ pub async fn list_buckets(
     shared: &Shared,
 ) -> Result<Vec<String>> {
     let host = Some(LISTING_ONLY);
-    match scheme {
-        "s3" => {
+    match Family::of(scheme) {
+        Some(Family::S3) => {
             s3::S3Backend::with_shared(host, vars, profile, shared)?
                 .list_buckets()
                 .await
         }
         #[cfg(feature = "gcs")]
-        "gs" | "gcs" => {
+        Some(Family::Gcs) => {
             gcs::GcsBackend::with_shared(scheme, host, vars, shared)?
                 .list_buckets()
                 .await
         }
         #[cfg(feature = "azure")]
-        "az" | "wasb" | "wasbs" | "abfs" | "abfss" => {
+        Some(Family::Azure) => {
             azure::AzureBackend::with_shared(scheme, host, vars, shared)?
                 .list_buckets()
                 .await
@@ -882,9 +928,9 @@ fn xml_texts(xml: &str, tag: &str) -> Vec<String> {
 /// character references resolved; any other `&` is kept. Borrowed when `text`
 /// has no `&`.
 #[cfg(feature = "gui")]
-fn xml_unescape(text: &str) -> Cow<'_, str> {
+fn xml_unescape(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('&') {
-        return Cow::Borrowed(text);
+        return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -916,7 +962,7 @@ fn xml_unescape(text: &str) -> Cow<'_, str> {
         }
     }
     out.push_str(rest);
-    Cow::Owned(out)
+    std::borrow::Cow::Owned(out)
 }
 
 /// The plain, unconditional delete of `path`; an object that is gone is fine.
@@ -972,18 +1018,18 @@ where
     Fut: Future<Output = Result<reqwest::Response>>,
 {
     let mut pause = COPY_RETRY_PAUSE;
-    for attempt in 1..=COPY_ATTEMPTS {
-        let last = attempt == COPY_ATTEMPTS;
+    // Every attempt but the last may be retried; the last one is returned as is.
+    for _ in 1..COPY_ATTEMPTS {
         match send().await {
-            Ok(response)
-                if !last && matches!(response.status().as_u16(), 429 | 500 | 502 | 503 | 504) => {}
-            Err(_) if !last => {}
-            done => return done,
+            Ok(response) if !matches!(response.status().as_u16(), 429 | 500 | 502 | 503 | 504) => {
+                return Ok(response);
+            }
+            _ => {}
         }
         tokio::time::sleep(pause).await;
         pause *= 2;
     }
-    unreachable!("the last attempt returns")
+    send().await
 }
 
 /// The elements of an XML error document that are kept.
@@ -1007,7 +1053,7 @@ const KEPT_ELEMENTS: [&str; 7] = [
 /// closing tag was cut off. `Code` stays, which the bucket-creation checks
 /// need. A leading byte order mark and attributes on the root are accepted. Any
 /// other text (a JSON error, an HTML page, plain text) is returned unchanged.
-pub fn redact_error_body(text: &str) -> String {
+pub fn redact_error_body(text: &str) -> std::borrow::Cow<'_, str> {
     // Azure starts its documents with a byte order mark, which is not white space.
     fn skip(s: &str) -> &str {
         s.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
@@ -1027,7 +1073,7 @@ pub fn redact_error_body(text: &str) -> String {
             _ => None,
         });
     let Some(mut rest) = root else {
-        return text.to_owned();
+        return std::borrow::Cow::Borrowed(text);
     };
     let mut out = String::from("<Error>");
     // `rest` is positioned between the children of the root.
@@ -1051,7 +1097,7 @@ pub fn redact_error_body(text: &str) -> String {
         rest = &rest[close + closing.len()..];
     }
     out.push_str("</Error>");
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// The `x-ms-error-code` header of an Azure response, raw. Escape it before
@@ -1148,6 +1194,29 @@ mod tests {
             unsupported_scheme("ftp").to_string(),
             "Unsupported scheme: ftp"
         );
+    }
+
+    #[test]
+    fn every_scheme_alias_has_one_family() {
+        let table = [
+            (Family::S3, &["s3"][..]),
+            (Family::Gcs, &["gs", "gcs"]),
+            (Family::Azure, &["az", "wasb", "wasbs", "abfs", "abfss"]),
+            (Family::Http, &["http", "https"]),
+            (Family::File, &["file"]),
+        ];
+        for (family, schemes) in table {
+            for scheme in schemes {
+                assert_eq!(Family::of(scheme), Some(family), "{scheme}");
+            }
+            #[cfg(feature = "gui")]
+            assert_eq!(
+                family.has_buckets(),
+                !matches!(family, Family::Http | Family::File)
+            );
+        }
+        assert_eq!(Family::of("ftp"), None);
+        assert_eq!(Family::of("S3"), None);
     }
     use super::*;
 
@@ -1327,7 +1396,8 @@ mod tests {
 
     #[test]
     fn signature_mismatch_bodies_lose_the_canonical_request() {
-        let text = redact_error_body(&s3_signature_error());
+        let body = s3_signature_error();
+        let text = redact_error_body(&body);
         assert!(!text.contains(SENTINEL), "{text}");
         assert!(!text.contains(&hex(SENTINEL)), "{text}");
         assert!(

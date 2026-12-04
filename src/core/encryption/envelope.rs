@@ -1,66 +1,44 @@
 //! The [`Envelope`] codec: ESDK-compatible client-side encryption behind the
 //! [`Codec`] seam.
 
-use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
-use futures::stream::{self, BoxStream};
-use object_store::{
-    Attributes, GetOptions, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt, UpdateVersion,
-};
+use futures::stream::BoxStream;
+use object_store::{GetResult, ObjectStoreExt, UpdateVersion};
 use url::Url;
 
-use super::context::{EncryptionContext, KEY_OBJECT, is_reserved};
-use super::frame::{Decryptor, Encryptor, FrameLayout, Progress};
-use super::header::{CLASSIFY_LEN, DecodeLimits, FormatError, Header, HeaderCodec, HeaderParse};
-use super::keys::raw_aes::key_name_in;
+mod probe;
+mod reencrypt;
+mod stream;
+
+use super::context::{EncryptionContext, is_reserved};
+use super::frame::{Decryptor, Encryptor, FrameLayout};
+use super::header::{DecodeLimits, FormatError, Header};
 use super::keys::{KeyError, KeyProvider, Keyring};
 use super::suite::{DecryptError, fresh_message_material};
 use crate::backend::{Backend, MAX_PREALLOC, body_stream, into_parts};
-use crate::client::{EncryptionInfo, ObjectMetadata, ReencryptOptions, Reencrypted};
+use crate::client::{EncryptionInfo, ObjectMetadata};
 use crate::codec::{
     ByteStream, CallerContext, Codec, Location, Resolved, Transfer, delete_unchanged_source,
-    read_start, same_object, sealed,
+    same_object, sealed,
 };
 use crate::error::{Error, Result};
-use crate::hex;
 use crate::upload::{UploadOptions, upload_stream};
 use crate::url::redacted;
+
+#[cfg(feature = "cli")]
+pub(crate) use probe::inspect_encryption_raw;
+use probe::read_header;
+pub(crate) use probe::{StoredHeader, encryption_info, probe_header};
+use stream::{DecodeState, EncodeState, OnHeader, push};
 
 /// Default frame length of new messages.
 const DEFAULT_FRAME_LENGTH: u32 = 65536;
 /// Most plaintext handled between two await points: bounds memory and the
 /// time between await points.
 const SLICE: usize = 1 << 20;
-
-/// The `format` reported by [`EncryptionInfo`].
-const FORMAT_NAME: &str = "osc-esdk2-0478-v1";
-
-/// A header read from the start of a stored object, with the object's
-/// metadata. Nothing in it is authenticated.
-pub(crate) struct StoredHeader {
-    pub header: Header,
-    pub header_len: usize,
-    pub meta: ObjectMeta,
-    pub attributes: Attributes,
-}
-
-/// `namespace` is the provider ID whose EDKs name the keys listed.
-pub(crate) fn encryption_info(h: Header, namespace: &str) -> EncryptionInfo {
-    EncryptionInfo {
-        format: FORMAT_NAME.to_owned(),
-        message_id: hex::encode(&h.message_id),
-        key_names: h
-            .edks
-            .iter()
-            .filter_map(|e| key_name_in(e, namespace).map(str::to_owned))
-            .collect(),
-        frame_length: h.frame_length,
-        context: h.context.0,
-    }
-}
 
 /// Settings of the encrypted client.
 #[derive(Clone, Debug)]
@@ -148,78 +126,6 @@ fn read_err(url: &Url, e: DecryptError) -> Error {
         DecryptError::Key(k) => Error::Key(k),
         e => Error::Decryption(e),
     }
-}
-
-/// Bytes of the first header read. A typical header is a few hundred bytes.
-const FIRST_HEADER_READ: usize = 1024;
-
-/// Reads and parses a message header with a ranged GET of the first 1 KiB.
-/// A header that does not fit there is read again with one GET of up to
-/// `max_header_len` bytes, which covers any header the limits accept. A store
-/// that refuses the range, as some http(s) servers do, is read with a plain
-/// GET instead (see `read_start`): the start is kept and the rest dropped.
-/// Needs no keys.
-async fn read_header(
-    backend: &dyn Backend,
-    loc: &Location,
-    limits: &DecodeLimits,
-) -> Result<StoredHeader> {
-    probe_header(backend, loc, limits)
-        .await?
-        .map_err(|e| read_err(&loc.url, DecryptError::Format(e)))
-}
-
-/// [`read_header`] without turning the classification into an error: the
-/// outer result carries the storage errors, the inner one what the bytes
-/// are (an object that is not a message, one that is cut short or damaged).
-/// Nothing is allocated for the inner error.
-pub(crate) async fn probe_header(
-    backend: &dyn Backend,
-    loc: &Location,
-    limits: &DecodeLimits,
-) -> Result<std::result::Result<StoredHeader, FormatError>> {
-    let max = limits.max_header_len as u64;
-    let mut end = max.min(FIRST_HEADER_READ as u64);
-    loop {
-        let (meta, attributes, buf) = read_start(backend, loc, end).await?;
-        if buf.len() < CLASSIFY_LEN {
-            return Ok(Err(FormatError::NotOsc));
-        }
-        match HeaderCodec::parse(&buf, limits) {
-            Err(e) => return Ok(Err(e)),
-            Ok(HeaderParse::Done {
-                header, header_len, ..
-            }) => {
-                return Ok(Ok(StoredHeader {
-                    header,
-                    header_len,
-                    meta,
-                    attributes,
-                }));
-            }
-            // The object may hold more than was read: ask for the rest once.
-            Ok(HeaderParse::NeedMore(_)) if end < max && buf.len() as u64 == end => end = max,
-            Ok(HeaderParse::NeedMore(_)) => return Ok(Err(FormatError::Truncated)),
-        }
-    }
-}
-
-/// The envelope details of an object read from its header, with default
-/// limits and no keys. Unauthenticated, like
-/// [`Client::inspect_encryption`](crate::Client::<Envelope>::inspect_encryption).
-///
-/// # Errors
-/// [`Error::NotEncrypted`] for objects that are not envelope messages,
-/// [`Error::Decryption`] for malformed headers, and storage errors.
-#[cfg(feature = "cli")]
-pub(crate) async fn inspect_encryption_raw(
-    client: &crate::ObjectStorageClient,
-    url: &str,
-) -> Result<EncryptionInfo> {
-    use super::keys::keyring::NAMESPACE;
-    let r = client.resolve(url)?;
-    let h = read_header(r.backend.as_ref(), &r.loc, &DecodeLimits::default()).await?;
-    Ok(encryption_info(h.header, NAMESPACE))
 }
 
 impl Envelope {
@@ -336,7 +242,7 @@ impl Envelope {
         stored: BoxStream<'static, object_store::Result<Bytes>>,
         on_header: Option<OnHeader>,
     ) -> ByteStream {
-        stream::unfold(
+        futures::stream::unfold(
             DecodeState {
                 stored,
                 cur: Bytes::new(),
@@ -352,7 +258,7 @@ impl Envelope {
 
     /// Encrypting stream that writes a header with `context`.
     fn encode_with(&self, context: EncryptionContext, plain: ByteStream) -> ByteStream {
-        stream::unfold(
+        futures::stream::unfold(
             EncodeState::Start {
                 envelope: self.clone(),
                 context,
@@ -371,7 +277,7 @@ impl Envelope {
         slot: Arc<OnceLock<CallerContext>>,
         plain: ByteStream,
     ) -> ByteStream {
-        stream::unfold(
+        futures::stream::unfold(
             EncodeState::Deferred {
                 envelope: self.clone(),
                 loc,
@@ -381,167 +287,6 @@ impl Envelope {
             EncodeState::step,
         )
         .boxed()
-    }
-
-    /// Whether an EDK of the header is wrapped by the key `name`.
-    fn names_key(&self, header: &Header, name: &str) -> bool {
-        let namespace = self.cfg.key_provider.namespace();
-        header
-            .edks
-            .iter()
-            .any(|e| key_name_in(e, namespace) == Some(name))
-    }
-
-    /// Refuses, before any I/O, a `from` key that is the active key or that
-    /// the key provider does not hold.
-    fn check_reencrypt_from(&self, opts: &ReencryptOptions) -> Result<()> {
-        let active = self.cfg.key_provider.active_key_name();
-        if opts.from == active {
-            return Err(Error::InvalidInput(format!(
-                "cannot re-encrypt from the active key {active:?}; rotate the keyring first"
-            )));
-        }
-        // Also refused before any I/O: an unknown key would skip every object.
-        if !self.cfg.key_provider.holds_key(&opts.from) {
-            return Err(Error::Key(KeyError::UnknownId {
-                id: opts.from.clone(),
-            }));
-        }
-        Ok(())
-    }
-
-    /// Rewrites the object at `r` from key `opts.from` to the active key; see
-    /// [`Client::reencrypt`](crate::Client::<Envelope>::reencrypt).
-    pub(crate) async fn reencrypt(
-        &self,
-        r: &Resolved,
-        opts: &ReencryptOptions,
-    ) -> Result<Reencrypted> {
-        self.check_reencrypt_from(opts)?;
-        let stored = match self.read_header(r.backend.as_ref(), &r.loc).await {
-            Ok(stored) => stored,
-            Err(Error::NotEncrypted { .. }) => return Ok(Reencrypted::NotEncrypted),
-            Err(e) => return Err(e),
-        };
-        let binding = match self.screen(&stored, &r.loc, opts)? {
-            ControlFlow::Break(outcome) => return Ok(outcome),
-            ControlFlow::Continue(binding) => binding,
-        };
-
-        // Before any write: a context that cannot be written fails here.
-        let context = self.context_bound(binding.as_deref(), caller_pairs(&stored.header))?;
-
-        // The body is pinned to the version whose header was just read.
-        let version = UpdateVersion {
-            e_tag: stored.meta.e_tag,
-            version: stored.meta.version,
-        };
-        let get = GetOptions {
-            if_match: version.e_tag.clone(),
-            version: version
-                .e_tag
-                .is_none()
-                .then(|| version.version.clone())
-                .flatten(),
-            ..GetOptions::default()
-        };
-        let got = match r.backend.store().get_opts(&r.loc.path, get).await {
-            Ok(got) => got,
-            Err(
-                object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. },
-            ) => return Ok(Reencrypted::Changed),
-            Err(e) => return Err(e.into()),
-        };
-        let size = got.meta.size;
-        let plain = self.decode_stream(
-            r.loc.url.clone(),
-            body_stream(got),
-            binding,
-            Some(OnHeader::Expect(stored.header)),
-        );
-        let upload = self.encode_with(context, plain);
-        let options = UploadOptions {
-            if_unchanged: Some(version),
-            ..UploadOptions::copying_from(r.backend.as_ref(), &r.loc.path, size)
-        };
-        match upload_stream(r.backend.as_ref(), &r.loc.path, upload, &options).await {
-            Ok(()) => {}
-            Err(Error::Changed) => return Ok(Reencrypted::Changed),
-            Err(e) => return Err(e),
-        }
-
-        self.verify_rewritten(r, &opts.from).await?;
-        Ok(Reencrypted::Rewritten)
-    }
-
-    /// The decisions that need no store call, in order: the object must name
-    /// `opts.from`, predate the cutoff, not be bound to another name, and carry
-    /// an e-tag or version unless this is a dry run. `Continue` holds the
-    /// object's own binding, which the rewrite keeps.
-    fn screen(
-        &self,
-        stored: &StoredHeader,
-        loc: &Location,
-        opts: &ReencryptOptions,
-    ) -> Result<ControlFlow<Reencrypted, Option<String>>> {
-        if !self.names_key(&stored.header, &opts.from) {
-            return Ok(ControlFlow::Break(Reencrypted::Skipped));
-        }
-        // A store that reports no modification time yields the epoch; such an
-        // object cannot be shown to predate the cutoff.
-        let modified = stored.meta.last_modified;
-        if opts
-            .before
-            .is_some_and(|b| modified >= b || modified == chrono::DateTime::UNIX_EPOCH)
-        {
-            return Ok(ControlFlow::Break(Reencrypted::AfterCutoff));
-        }
-        // The object keeps its own binding (or none), whatever this client's
-        // `bind_object_key`; a binding client still refuses an object bound to
-        // another name, as its reads would.
-        let binding = stored.header.context.get(KEY_OBJECT).map(str::to_owned);
-        if self.cfg.bind_object_key
-            && let Some(found) = &binding
-            && found.as_str() != loc.path.as_ref()
-        {
-            return Err(read_err(
-                &loc.url,
-                DecryptError::BindingMismatch {
-                    expected: loc.path.to_string(),
-                    found: found.clone(),
-                },
-            ));
-        }
-        if opts.dry_run {
-            return Ok(ControlFlow::Break(Reencrypted::WouldRewrite));
-        }
-        // Without an e-tag or version neither the pinned body read nor the
-        // check before the commit could notice a concurrent writer.
-        if stored.meta.e_tag.is_none() && stored.meta.version.is_none() {
-            return Err(Error::Generic(format!(
-                "{} reports neither an e-tag nor a version, so a concurrent change could not be detected; not re-encrypted",
-                redacted(&loc.url)
-            )));
-        }
-        Ok(ControlFlow::Continue(binding))
-    }
-
-    /// Reads the rewritten object back: its header must name a key of the
-    /// keyring and not `from`.
-    async fn verify_rewritten(&self, r: &Resolved, from: &str) -> Result<()> {
-        let fresh = self.read_header(r.backend.as_ref(), &r.loc).await?;
-        let usable = self
-            .cfg
-            .key_provider
-            .unwrap(&fresh.header.edks, &fresh.header.context)
-            .await;
-        if self.names_key(&fresh.header, from) || usable.is_err() {
-            return Err(Error::Generic(format!(
-                "re-encrypted object {} failed verification: it must name a key of the keyring and not {from:?}",
-                redacted(&r.loc.url)
-            )));
-        }
-        Ok(())
     }
 
     /// The context of a message written to `loc`. Fails on reserved caller
@@ -616,214 +361,6 @@ fn seal_all(header: &Bytes, enc: Encryptor, data: &[u8]) -> Bytes {
     out.extend_from_slice(header);
     enc.seal_whole(data, &mut out);
     out.freeze()
-}
-
-/// State of an encrypting stream: header, frames, then done.
-enum EncodeState {
-    Start {
-        envelope: Envelope,
-        context: EncryptionContext,
-        plain: ByteStream,
-    },
-    /// Like `Start`, but the caller context comes from `slot`, which the
-    /// decrypting `plain` fills before it yields anything. The first item of
-    /// `plain` is read before the header is written.
-    Deferred {
-        envelope: Envelope,
-        loc: Location,
-        slot: Arc<OnceLock<CallerContext>>,
-        plain: ByteStream,
-    },
-    Run {
-        enc: Encryptor,
-        plain: ByteStream,
-        cur: Bytes,
-    },
-    Done,
-}
-
-impl EncodeState {
-    /// Begins the message with `context` and moves to `Run`, with `cur` as the
-    /// first plaintext chunk. A failed context or begin ends the stream.
-    async fn started(
-        envelope: &Envelope,
-        context: Result<EncryptionContext>,
-        plain: ByteStream,
-        cur: Bytes,
-    ) -> (Result<Bytes>, Self) {
-        let begun = match context {
-            Ok(context) => envelope.begin(context).await,
-            Err(e) => Err(e),
-        };
-        match begun {
-            Ok((header, enc)) => (Ok(header), Self::Run { enc, plain, cur }),
-            Err(e) => (Err(e), Self::Done),
-        }
-    }
-
-    async fn step(self) -> Option<(Result<Bytes>, Self)> {
-        match self {
-            Self::Deferred {
-                envelope,
-                loc,
-                slot,
-                mut plain,
-            } => {
-                let first = match plain.next().await {
-                    Some(Err(e)) => return Some((Err(e), Self::Done)),
-                    Some(Ok(chunk)) => chunk,
-                    None => {
-                        // `Run` polls `plain` again, and a stream that ended
-                        // must not be polled: give it an empty one.
-                        plain = stream::empty().boxed();
-                        Bytes::new()
-                    }
-                };
-                // An empty plaintext ends the stream only after its header
-                // verified, so an empty slot here is a bug, not an input.
-                // The decoder dropped its handle with the header, so the map
-                // moves out; a handle left over costs a clone.
-                let caller = match Arc::try_unwrap(slot) {
-                    Ok(cell) => cell.into_inner(),
-                    Err(shared) => shared.get().cloned(),
-                };
-                let context = caller
-                    .ok_or_else(|| Error::Generic("source header was not verified".to_owned()))
-                    .and_then(|ctx| envelope.context(&loc, ctx));
-                Some(Self::started(&envelope, context, plain, first).await)
-            }
-            Self::Start {
-                envelope,
-                context,
-                plain,
-            } => Some(Self::started(&envelope, Ok(context), plain, Bytes::new()).await),
-            Self::Run {
-                mut enc,
-                mut plain,
-                mut cur,
-            } => loop {
-                if cur.is_empty() {
-                    match plain.next().await {
-                        Some(Ok(chunk)) => cur = chunk,
-                        Some(Err(e)) => return Some((Err(e), Self::Done)),
-                        None => {
-                            let mut out = BytesMut::new();
-                            enc.finish(&mut out);
-                            return Some((Ok(out.freeze()), Self::Done));
-                        }
-                    }
-                    continue;
-                }
-                let slice = cur.split_to(cur.len().min(SLICE));
-                // Allocate only when a frame completes, and exactly its size.
-                let emitted = enc.emitted_len(slice.len());
-                if emitted == 0 {
-                    enc.update(&slice, &mut BytesMut::new());
-                    continue;
-                }
-                let mut out = BytesMut::with_capacity(emitted);
-                enc.update(&slice, &mut out);
-                debug_assert_eq!(out.len(), emitted);
-                return Some((Ok(out.freeze()), Self::Run { enc, plain, cur }));
-            },
-            Self::Done => None,
-        }
-    }
-}
-
-/// State of a decrypting stream. `dec` is `None` once it has failed or ended.
-/// Verified plaintext waits inside `dec`, so a failure drops it unseen.
-struct DecodeState {
-    stored: BoxStream<'static, object_store::Result<Bytes>>,
-    /// The rest of a stored chunk longer than `SLICE`, fed one slice at a time.
-    cur: Bytes,
-    dec: Option<Decryptor>,
-    cfg: Arc<EncryptionConfig>,
-    url: Url,
-    /// What to do once with the authenticated header; `None` when there is
-    /// nothing to do or it is done.
-    on_header: Option<OnHeader>,
-}
-
-/// What a decrypting stream checks or records once the header authenticated.
-enum OnHeader {
-    /// The header must equal this one.
-    Expect(Header),
-    /// The authenticated header's caller context goes into this slot before
-    /// any plaintext is yielded.
-    Fill(Arc<OnceLock<CallerContext>>),
-}
-
-impl DecodeState {
-    /// Handles the authenticated header once. Returns true when it differs
-    /// from the expected one.
-    fn header_changed(&mut self, dec: &Decryptor) -> bool {
-        let Some(got) = dec.header() else {
-            return false;
-        };
-        match self.on_header.take() {
-            Some(OnHeader::Expect(x)) => x != *got,
-            Some(OnHeader::Fill(slot)) => {
-                let _ = slot.set(caller_context(got));
-                false
-            }
-            None => false,
-        }
-    }
-
-    async fn step(mut self) -> Option<(Result<Bytes>, Self)> {
-        loop {
-            if let Some(frame) = self.dec.as_mut().and_then(Decryptor::pop_plaintext) {
-                return Some((Ok(frame), self));
-            }
-            let mut dec = self.dec.take()?;
-            let item = if self.cur.is_empty() {
-                self.stored.next().await
-            } else {
-                Some(Ok(std::mem::take(&mut self.cur)))
-            };
-            match item {
-                Some(Ok(mut chunk)) => {
-                    // Bound the work between two await points whatever the
-                    // store's chunking.
-                    if chunk.len() > SLICE {
-                        self.cur = chunk.split_off(SLICE);
-                    }
-                    // Dropping `dec` on an error drops its queued plaintext.
-                    if let Err(e) = push(&mut dec, chunk, self.cfg.key_provider.as_ref()).await {
-                        return Some((Err(read_err(&self.url, e)), self));
-                    }
-                    // `push` unwraps the key before returning, so the header
-                    // is authenticated (tag and, with binding on, `osc:key`)
-                    // as soon as it exists. Handle it once.
-                    if self.header_changed(&dec) {
-                        return Some((Err(Error::Changed), self));
-                    }
-                    self.dec = Some(dec);
-                }
-                Some(Err(e)) => return Some((Err(e.into()), self)),
-                None => {
-                    return dec
-                        .finish()
-                        .err()
-                        .map(|e| (Err(read_err(&self.url, e)), self));
-                }
-            }
-        }
-    }
-}
-
-/// Feeds one stored chunk, unwrapping the data key as soon as it is needed.
-/// The verified plaintext is queued in `dec`.
-async fn push(
-    dec: &mut Decryptor,
-    chunk: Bytes,
-    provider: &dyn KeyProvider,
-) -> std::result::Result<(), DecryptError> {
-    if matches!(dec.feed(chunk)?, Progress::NeedKey) {
-        dec.unwrap_with(provider).await?;
-    }
-    Ok(())
 }
 
 impl sealed::CodecImpl for Envelope {

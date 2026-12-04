@@ -3,16 +3,20 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use futures::stream;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResultPayload, MultipartUpload, ObjectStoreExt,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetRange, GetResultPayload, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 use super::*;
 use crate::backend::{TestBackend, body_stream, read_prefix};
+use crate::client::{ReencryptOptions, Reencrypted};
 use crate::codec::sealed::CodecImpl as _;
+use crate::encryption::context::KEY_OBJECT;
+use crate::encryption::header::{HeaderCodec, HeaderParse};
 use crate::encryption::keys::Keyring;
 use crate::encryption::keys::keyring::NAMESPACE;
 use crate::encryption::keys::{DataKey, EncryptedDataKey};

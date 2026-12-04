@@ -1,9 +1,8 @@
 //! AWS connections: the environment and the profiles in `~/.aws`.
 
 use super::{Connection, Discovery, Host, Login, Provider, Source, SsoLogin};
-use crate::backend::{profile_files_at, profile_settings};
-use aws_config::profile::ProfileSet;
-use aws_runtime::env_config::file::EnvConfigFiles;
+use crate::backend::{profile_chain, profile_files_at, profile_settings_of};
+use aws_config::profile::{Profile, ProfileSet};
 use aws_types::os_shim_internal::Fs;
 use futures::FutureExt;
 use std::path::PathBuf;
@@ -27,6 +26,15 @@ const CREDENTIAL_KEYS: [&str; 13] = [
     "sso_account_id",
     "sso_role_name",
     "sso_region",
+];
+
+/// The first key a profile sets decides its label hint.
+const HINTS: [(&str, &str); 5] = [
+    ("sso_session", " · SSO"),
+    ("sso_start_url", " · SSO"),
+    ("role_arn", " · role"),
+    ("credential_process", " · process"),
+    ("aws_access_key_id", " · keys"),
 ];
 
 /// The region variables the S3 backend reads, which a profile connection
@@ -54,23 +62,6 @@ pub(super) fn env(host: &Host) -> Option<Connection> {
 /// `AWS_SHARED_CREDENTIALS_FILE` honoured). A profile without credentials
 /// (only settings such as `region`) is left out and named in a note.
 pub(super) fn profiles(host: &Host, out: &mut Discovery) {
-    // The loader only does blocking file reads, so one poll completes it.
-    let loaded =
-        aws_config::profile::load(&Fs::real(), &host.env, &EnvConfigFiles::default(), None)
-            .now_or_never();
-    let set = match loaded {
-        Some(Ok(set)) => set,
-        Some(Err(e)) => {
-            out.notes
-                .push(format!("AWS profiles could not be read: {e}"));
-            return;
-        }
-        None => {
-            out.notes
-                .push("AWS profiles could not be read: the loader did not finish".into());
-            return;
-        }
-    };
     let file = |var: &str, default: &str| -> Option<PathBuf> {
         let path = host.var(var).map_or_else(
             || host.home().map(|home| home.join(".aws").join(default)),
@@ -80,45 +71,43 @@ pub(super) fn profiles(host: &Host, out: &mut Discovery) {
     };
     let config = file("AWS_CONFIG_FILE", "config");
     let credentials = file("AWS_SHARED_CREDENTIALS_FILE", "credentials");
-    // The files every profile's endpoint is read from, built once.
+    // The files every connection's client reads, loaded once: the profiles and
+    // their endpoints all come from this one set.
     let files = profile_files_at(config.as_deref(), credentials.as_deref());
+    // The loader only does blocking file reads, so one poll completes it.
+    let loaded = aws_config::profile::load(&Fs::real(), &host.env, &files, None).now_or_never();
+    let set = match loaded
+        .ok_or_else(|| "the loader did not finish".to_owned())
+        .and_then(|result| result.map_err(|e| e.to_string()))
+    {
+        Ok(set) => set,
+        Err(why) => {
+            out.notes
+                .push(format!("AWS profiles could not be read: {why}"));
+            return;
+        }
+    };
 
-    let mut names: Vec<&str> = set.profiles().collect();
-    names.sort_unstable();
+    let mut listed: Vec<&Profile> = set.profiles().filter_map(|n| set.get_profile(n)).collect();
+    listed.sort_unstable_by_key(|profile| profile.name());
+    // The same for every profile.
+    let process_endpoint = host.any(&["AWS_ENDPOINT_URL"]);
+    let regions: Vec<(&'static str, String)> = REGION_VARS
+        .iter()
+        .filter_map(|key| Some((*key, host.var(key)?)))
+        .collect();
     let mut without = Vec::new();
-    for name in names {
-        let Some(profile) = set.get_profile(name) else {
-            continue;
-        };
+    for profile in listed {
+        let name = profile.name();
         if !CREDENTIAL_KEYS.iter().any(|key| profile.get(key).is_some()) {
             without.push(name);
             continue;
         }
-        if let Some(session) = profile.get("sso_session") {
-            let keys: Vec<&str> = ["sso_start_url", "sso_region"]
-                .into_iter()
-                .filter(|key| profile.get(key).is_some())
-                .collect();
-            if !keys.is_empty() {
-                out.notes.push(format!(
-                    "AWS profile {name} sets {} next to sso_session {session}; \
-                     remove them from the profile, they belong in [sso-session {session}]",
-                    keys.join(" and ")
-                ));
-            }
-        }
-        let sso = profile.get("sso_session").is_some() || profile.get("sso_start_url").is_some();
-        let hint = if sso {
-            " · SSO"
-        } else if profile.get("role_arn").is_some() {
-            " · role"
-        } else if profile.get("credential_process").is_some() {
-            " · process"
-        } else if profile.get("aws_access_key_id").is_some() {
-            " · keys"
-        } else {
-            ""
-        };
+        out.notes.extend(misplaced_sso_keys(name, profile));
+        let hint = HINTS
+            .iter()
+            .find(|(key, _)| profile.get(key).is_some())
+            .map_or("", |(_, hint)| hint);
         out.connections.push(Connection {
             id: format!("aws-profile:{name}"),
             label: format!("AWS · {name}{hint}"),
@@ -127,12 +116,10 @@ pub(super) fn profiles(host: &Host, out: &mut Discovery) {
                 name: name.to_owned(),
                 config: config.clone(),
                 credentials: credentials.clone(),
-                process_endpoint: host.any(&["AWS_ENDPOINT_URL"]),
-                regions: REGION_VARS
-                    .iter()
-                    .filter_map(|key| Some(((*key).to_owned(), host.var(key)?)))
-                    .collect(),
-                endpoint: profile_endpoint(name, &files),
+                process_endpoint,
+                regions: regions.clone(),
+                // Read now, so the TLS indicator never reads files while drawing.
+                endpoint: profile_settings_of(&set, name, false).s3_endpoint,
             },
             login: sso_login(&set, name).map(Login::AwsSso),
         });
@@ -145,13 +132,26 @@ pub(super) fn profiles(host: &Host, out: &mut Discovery) {
     }
 }
 
-/// The S3 `endpoint_url` of `name`, read now from the files the connection's
-/// client will read (the same `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE`
-/// paths), so the TLS indicator never reads files while drawing.
-fn profile_endpoint(name: &str, files: &EnvConfigFiles) -> Option<String> {
-    profile_settings(name, files, false)
-        .ok()
-        .and_then(|settings| settings.s3_endpoint)
+/// The note for a profile that sets `sso_start_url` or `sso_region` next to
+/// `sso_session`; they belong in the session section.
+fn misplaced_sso_keys(name: &str, profile: &Profile) -> Option<String> {
+    let session = profile.get("sso_session")?;
+    let keys: Vec<&str> = ["sso_start_url", "sso_region"]
+        .into_iter()
+        .filter(|key| profile.get(key).is_some())
+        .collect();
+    (!keys.is_empty()).then(|| {
+        format!(
+            "AWS profile {name} sets {} next to sso_session {session}; \
+             remove them from the profile, they belong in [sso-session {session}]",
+            keys.join(" and ")
+        )
+    })
+}
+
+/// Whether `profile` names SSO settings itself.
+fn is_sso(profile: &Profile) -> bool {
+    profile.get("sso_session").is_some() || profile.get("sso_start_url").is_some()
 }
 
 /// The device-login settings of an SSO profile, or of the SSO profile a role
@@ -159,13 +159,7 @@ fn profile_endpoint(name: &str, files: &EnvConfigFiles) -> Option<String> {
 /// from its `sso-session` section when it names one, else (legacy) from the
 /// profile itself.
 fn sso_login(set: &ProfileSet, name: &str) -> Option<SsoLogin> {
-    let mut profile = set.get_profile(name)?;
-    for _ in 0..4 {
-        if profile.get("sso_session").is_some() || profile.get("sso_start_url").is_some() {
-            break;
-        }
-        profile = set.get_profile(profile.get("source_profile")?)?;
-    }
+    let profile = profile_chain(set, name).take(5).find(|p| is_sso(p))?;
     if let Some(session_name) = profile.get("sso_session") {
         let session = set.sso_session(session_name)?;
         let scopes: Vec<String> = session
@@ -198,6 +192,7 @@ fn sso_login(set: &ProfileSet, name: &str) -> Option<SsoLogin> {
 mod tests {
     use super::super::tests::{host, write};
     use super::*;
+    use std::fmt::Write as _;
 
     const CONFIG: &str = "\
 [default]
@@ -534,6 +529,54 @@ sso_role_name = ReadOnly
     }
 
     #[test]
+    fn a_login_is_found_through_four_source_profile_hops_and_not_through_a_cycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = String::from(
+            "[sso-session corp]\nsso_start_url = https://corp.awsapps.com/start\n\
+             sso_region = eu-west-1\n[profile p4]\nsso_session = corp\n\
+             [profile p5]\nsso_session = corp\n",
+        );
+        for (from, to) in [("p0", "p1"), ("p1", "p2"), ("p2", "p3"), ("p3", "p4")] {
+            let _ = writeln!(
+                config,
+                "[profile {from}]\nrole_arn = r\nsource_profile = {to}"
+            );
+        }
+        config.push_str("[profile far]\nrole_arn = r\nsource_profile = p0\n");
+        config.push_str("[profile ca]\nrole_arn = r\nsource_profile = cb\n");
+        config.push_str("[profile cb]\nrole_arn = r\nsource_profile = ca\n");
+        write(&dir.path().join(".aws/config"), &config);
+        let found = scan(&host(dir.path(), &[]));
+        let reaches = |name| find(&found, name).login.is_some();
+        assert!(reaches("p0"), "p4 is four hops away");
+        assert!(!reaches("far"), "p4 is five hops away");
+        assert!(!reaches("ca") && !reaches("cb"));
+    }
+
+    #[test]
+    fn each_profile_reads_the_endpoint_of_its_own_section() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(
+            &dir.path().join(".aws/config"),
+            "[profile a]\nservices = local\nendpoint_url = http://global\n\
+             aws_access_key_id = k\naws_secret_access_key = s\n\
+             [profile b]\nendpoint_url = http://b\naws_access_key_id = k\n\
+             aws_secret_access_key = s\n\
+             [profile c]\nignore_configured_endpoint_urls = true\nendpoint_url = http://c\n\
+             aws_access_key_id = k\naws_secret_access_key = s\n\
+             [services local]\ns3 =\n  endpoint_url = http://a\n",
+        );
+        let found = scan(&host(dir.path(), &[]));
+        let endpoint = |name: &str| match &find(&found, name).source {
+            Source::AwsProfile { endpoint, .. } => endpoint.clone(),
+            other => panic!("not a profile: {other:?}"),
+        };
+        assert_eq!(endpoint("a").as_deref(), Some("http://a"));
+        assert_eq!(endpoint("b").as_deref(), Some("http://b"));
+        assert_eq!(endpoint("c"), None);
+    }
+
+    #[test]
     fn the_region_variables_are_recorded_on_each_profile() {
         let dir = tempfile::tempdir().expect("tempdir");
         write(
@@ -559,8 +602,8 @@ sso_role_name = ReadOnly
                 ("S3_REGION", ""),
             ]),
             [
-                ("AWS_REGION".to_owned(), "eu-north-1".to_owned()),
-                ("AWS_DEFAULT_REGION".to_owned(), "eu-west-2".to_owned()),
+                ("AWS_REGION", "eu-north-1".to_owned()),
+                ("AWS_DEFAULT_REGION", "eu-west-2".to_owned()),
             ]
         );
     }

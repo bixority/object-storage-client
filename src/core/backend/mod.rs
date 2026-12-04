@@ -30,7 +30,9 @@ use crate::client::{Error, Result};
 use crate::sign::{SignMethod, SignOptions};
 pub use aws_profile::AwsProfile;
 #[cfg(feature = "gui")]
-pub use aws_profile::{files_at as profile_files_at, settings as profile_settings};
+pub use aws_profile::{
+    files_at as profile_files_at, profile_chain, settings_of as profile_settings_of,
+};
 pub use body::FILE_BUF;
 pub use body::{body_stream, into_parts, read_prefix};
 #[cfg(feature = "gui")]

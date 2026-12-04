@@ -33,7 +33,7 @@ pub async fn list_page<C: Codec>(
     let page = client
         .list_dir(dir.as_str(), token, max)
         .await
-        .map_err(|err| display::text(&err.to_string()))?;
+        .map_err(|err| display::error(&err))?;
     let mut entries = page.entries;
     // A store without paged listing sends a whole directory as one page.
     // Sort and cap it here so the UI thread's reducer finds it ordered, and
@@ -125,15 +125,11 @@ pub async fn plan<C: Codec>(
             // folders are listed at once from one budget, so which of them ran
             // out is not meaningful: the failure names the source folder.
             Err(PlanError::TooMany) => {
-                return Plan {
+                return Plan::failed(
                     kind,
-                    items: Vec::new(),
-                    checked: true,
-                    failures: vec![Failure {
-                        name: display::text(&src_dir.display()),
-                        error: format!("more than {max_items} objects; select a deeper folder"),
-                    }],
-                };
+                    src_dir.display(),
+                    format!("more than {max_items} objects; select a deeper folder"),
+                );
             }
         }
     }
@@ -241,16 +237,18 @@ fn link_items(
 /// # Errors
 /// Returns display text when the URL is not a local path or the I/O fails.
 pub async fn make_folder(url: &str) -> Result<bool, String> {
-    let path = link_path(url).map_err(|err| display::text(&err.to_string()))?;
-    let io = |err: std::io::Error| display::text(&err.to_string());
-    if tokio::fs::try_exists(&path).await.map_err(io)? {
-        if tokio::fs::metadata(&path).await.map_err(io)?.is_dir() {
-            return Ok(false);
+    let path = link_path(url).map_err(|err| display::error(&err))?;
+    let io = |err: std::io::Error| display::error(&err);
+    // One stat: a missing path (a dangling link included) is made.
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) if meta.is_dir() => Ok(false),
+        Ok(_) => Err("a file with that name already exists".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tokio::fs::create_dir_all(&path).await.map_err(io)?;
+            Ok(true)
         }
-        return Err("a file with that name already exists".to_owned());
+        Err(err) => Err(io(err)),
     }
-    tokio::fs::create_dir_all(&path).await.map_err(io)?;
-    Ok(true)
 }
 
 fn is_file_dir(dir: &Location) -> bool {
@@ -308,7 +306,7 @@ async fn expand_folder<C: Codec>(
     let (Some(src), Some(dst)) = (src_dir.child_dir(name), dst_dir.child_dir(target)) else {
         return Err(PlanError::Entry(INVALID_NAME.to_owned()));
     };
-    let text = |err: crate::Error| PlanError::Entry(display::text(&err.to_string()));
+    let text = |err: crate::Error| PlanError::Entry(display::error(&err));
     let mut listing = client.list_meta_stream(src.as_str()).map_err(text)?;
     let mut items = Vec::new();
     while let Some((rel, size)) = listing.try_next().await.map_err(text)? {
@@ -498,7 +496,7 @@ fn record(
             .unwrap_or_else(PoisonError::into_inner)
             .push(Failure {
                 name: display::text(rel),
-                error: display::text(&err.to_string()),
+                error: display::error(&err),
             }),
     }
     let processed = progress.done.fetch_add(1, Ordering::SeqCst) + 1;

@@ -84,7 +84,7 @@ pub enum Source {
         /// The non-empty region variables (`S3_REGION`, `AWS_REGION`,
         /// `AWS_DEFAULT_REGION`) of the process environment at discovery, as
         /// (name, value). They take precedence over the profile's region.
-        regions: Vec<(String, String)>,
+        regions: Vec<(&'static str, String)>,
         /// The profile's S3 `endpoint_url`, read once at discovery from the
         /// same files the client reads. The environment's endpoint still wins.
         endpoint: Option<String>,
@@ -449,7 +449,7 @@ mod tests {
         let Source::AwsProfile { regions, .. } = &mut connection.source else {
             panic!("not a profile");
         };
-        *regions = vec![("AWS_REGION".into(), "eu-north-1".into())];
+        *regions = vec![("AWS_REGION", "eu-north-1".into())];
         assert_eq!(
             connection.vars(),
             Some(pairs(&[

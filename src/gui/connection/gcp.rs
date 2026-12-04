@@ -1,6 +1,7 @@
 //! GCS connections: the environment and the gcloud configurations.
 
 use super::{Connection, Discovery, Host, Login, Provider, Source};
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 /// What the user runs to create the application default credentials.
@@ -33,26 +34,37 @@ pub(super) fn configurations(host: &Host, out: &mut Discovery) {
     let Ok(entries) = std::fs::read_dir(dir.join("configurations")) else {
         return;
     };
-    let mut names: Vec<String> = entries
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter_map(|f| f.strip_prefix("config_").map(str::to_owned))
+    let mut found: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let file = e.file_name().into_string().ok()?;
+            let name = file.strip_prefix("config_")?.to_owned();
+            Some((name, e.path()))
+        })
         .collect();
-    names.sort_unstable();
+    found.sort_unstable();
     let adc = dir.join("application_default_credentials.json");
+    // The application default credentials are shared by the configurations
+    // without an override: look at the file once, on first use.
+    let adc_file = OnceCell::new();
+    let adc_type = OnceCell::new();
     let mut without = Vec::new();
-    for name in names {
-        let text =
-            std::fs::read_to_string(dir.join("configurations").join(format!("config_{name}")))
-                .unwrap_or_default();
+    for (name, path) in found {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
         let project = ini_get(&text, "core", "project");
-        let credentials = ini_get(&text, "auth", "credential_file_override")
-            .map(|p| host.path(&p))
-            .or_else(|| adc.is_file().then(|| adc.clone()));
-        let Some(credentials) = credentials else {
-            without.push(name);
-            continue;
-        };
-        match credential_type(&credentials) {
+        let (credentials, kind) =
+            if let Some(file) = ini_get(&text, "auth", "credential_file_override") {
+                let credentials = host.path(file);
+                let kind = credential_type(&credentials);
+                (credentials, kind)
+            } else if *adc_file.get_or_init(|| adc.is_file()) {
+                let kind = adc_type.get_or_init(|| credential_type(&adc)).clone();
+                (adc.clone(), kind)
+            } else {
+                without.push(name);
+                continue;
+            };
+        match kind {
             Some(t) if t == "authorized_user" || t == "service_account" => {}
             Some(t) => {
                 out.notes.push(format!(
@@ -69,6 +81,7 @@ pub(super) fn configurations(host: &Host, out: &mut Discovery) {
                 continue;
             }
         }
+        let project = project.map(str::to_owned);
         let label = project.as_ref().map_or_else(
             || format!("GCS · {name}"),
             |p| format!("GCS · {name} ({p})"),
@@ -112,7 +125,7 @@ fn credential_type(path: &Path) -> Option<String> {
 
 /// The value of `key` in `[section]` of an INI text: `key = value` lines, `#`
 /// and `;` comments. The first match wins.
-fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
+fn ini_get<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
     let mut current = "";
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with(['#', ';']) {
@@ -125,7 +138,7 @@ fn ini_get(text: &str, section: &str, key: &str) -> Option<String> {
             && k.trim() == key
             && !v.trim().is_empty()
         {
-            return Some(v.trim().to_owned());
+            return Some(v.trim());
         }
     }
     None
@@ -148,12 +161,12 @@ mod tests {
     fn the_ini_reader_handles_sections_comments_and_spacing() {
         let text = "# c\n; c\n[core]\nproject=p1\naccount = a\n\n[auth]\n  project = no\n\
                     credential_file_override =  /k.json \n[core]\nproject = later\n";
-        assert_eq!(ini_get(text, "core", "project").as_deref(), Some("p1"));
+        assert_eq!(ini_get(text, "core", "project"), Some("p1"));
         assert_eq!(
-            ini_get(text, "auth", "credential_file_override").as_deref(),
+            ini_get(text, "auth", "credential_file_override"),
             Some("/k.json")
         );
-        assert_eq!(ini_get(text, "auth", "project").as_deref(), Some("no"));
+        assert_eq!(ini_get(text, "auth", "project"), Some("no"));
         assert_eq!(ini_get(text, "core", "missing"), None);
         assert_eq!(ini_get(text, "other", "project"), None);
     }

@@ -1086,6 +1086,31 @@ async fn plan_caps_the_total_across_folders() {
     assert_eq!(plan.items.len(), 4);
 }
 
+/// The failure of a plan over the cap names the source folder once escaped,
+/// so a name past the display cap is cut once, not cut again.
+#[tokio::test]
+async fn a_plan_over_the_cap_names_a_long_source_folder_once_escaped() {
+    let client = ObjectStorageClient::new();
+    client.preload_store("s3://b/", Arc::new(object_store::memory::InMemory::new()));
+    let long = "d".repeat(crate::gui::model::DISPLAY_MAX + 100);
+    client
+        .put(&format!("s3://b/{long}/f/1"), b"x".to_vec())
+        .await
+        .expect("put");
+    let src = Location::parse(&format!("s3://b/{long}")).expect("src");
+    let dst = Location::parse("s3://b/dst").expect("dst");
+    let plan = super::plan(
+        &client,
+        &client,
+        batch(OpKind::Copy, &src, vec![folder("f")], &dst),
+        0,
+    )
+    .await;
+    assert_eq!(plan.failures.len(), 1);
+    assert_eq!(plan.failures[0].name, src.display());
+    assert!(plan.failures[0].name.ends_with(" bytes]"));
+}
+
 /// An `InMemory` store that also lists the console folder marker `p/sub/` the
 /// way S3 does: as `p/sub`, with size 0. The marker is not an addressable key.
 #[derive(Debug, Default)]

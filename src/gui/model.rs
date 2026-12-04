@@ -348,6 +348,17 @@ pub struct Failure {
     pub error: String,
 }
 
+impl Failure {
+    /// A failure of the job as a whole, not of one entry.
+    #[must_use]
+    pub fn job(error: String) -> Self {
+        Self {
+            name: "(job)".to_owned(),
+            error,
+        }
+    }
+}
+
 /// The worker's plan for a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -359,6 +370,18 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// A plan that failed as a whole: no items, one failure. `name` and
+    /// `error` are display text.
+    #[must_use]
+    pub fn failed(kind: OpKind, name: String, error: String) -> Self {
+        Self {
+            kind,
+            items: Vec::new(),
+            checked: true,
+            failures: vec![Failure { name, error }],
+        }
+    }
+
     /// How many destinations are known to exist already.
     #[must_use]
     pub fn existing(&self) -> usize {

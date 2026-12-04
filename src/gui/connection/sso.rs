@@ -142,6 +142,24 @@ async fn start_at(login: &SsoLogin, endpoint: Option<&str>) -> Result<Pending> {
     })
 }
 
+/// Runs a whole device login: starts it, hands the user code and the page to
+/// `on_code`, then waits for the approval and writes the token into the
+/// default cache directory.
+pub async fn login(
+    login: &SsoLogin,
+    host: &super::Host,
+    on_code: impl FnOnce(String, String),
+) -> Result<()> {
+    let mut pending = start(login).await?;
+    on_code(
+        std::mem::take(&mut pending.user_code),
+        std::mem::take(&mut pending.url),
+    );
+    let dir = default_cache_dir(host)
+        .ok_or_else(|| Error::InvalidInput("the home directory is unknown".to_owned()))?;
+    finish(pending, &dir).await
+}
+
 /// Waits for the user to approve the login and writes the token into
 /// `cache_dir` (see [`default_cache_dir`]).
 pub async fn finish(mut pending: Pending, cache_dir: &Path) -> Result<()> {

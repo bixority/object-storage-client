@@ -10,7 +10,8 @@ use super::action::{Command, Event};
 use super::display;
 use super::location::Location;
 use super::model::{
-    Batch, DRAIN_TIMEOUT, Failure, JobId, MAX_PLAN_ITEMS, Outcome, PAGE_SIZE, Plan, Side,
+    Batch, DRAIN_TIMEOUT, Failure, JobId, MAX_PLAN_ITEMS, OnExisting, Outcome, PAGE_SIZE, Plan,
+    Side,
 };
 use super::ops::{self, Progress};
 use crate::gui::connection::{self, Connection, Discovery, Host, Login, azure, sso};
@@ -144,7 +145,7 @@ struct Worker<C: Codec> {
     host: Arc<Host>,
     /// The client of each connection used so far, by connection id, with the
     /// definition it was built from: a changed definition builds a new one.
-    clients: HashMap<String, (Connection, Arc<Client<C>>)>,
+    clients: HashMap<String, (Arc<Connection>, Arc<Client<C>>)>,
     sink: Sink,
     /// The listing in flight per panel; a new one replaces it.
     listings: [Option<AbortHandle>; 2],
@@ -197,57 +198,14 @@ impl<C: Codec> Worker<C> {
                 batch,
                 src_conn,
                 dst_conn,
-            } => match self.pair(&src_conn, &dst_conn) {
-                Ok((src, dst)) => self.start(job, None, async move {
-                    let plan = ops::plan(&src, &dst, batch, MAX_PLAN_ITEMS).await;
-                    Event::Planned { job, plan }
-                }),
-                Err(error) => {
-                    let plan = failed_plan(&batch, error);
-                    self.sink.send(Event::Planned { job, plan });
-                }
-            },
+            } => self.plan_job(job, batch, &src_conn, &dst_conn),
             Command::Execute {
                 job,
                 src_conn,
                 dst_conn,
-                mut plan,
+                plan,
                 on_existing,
-            } => {
-                let (src, dst) = match self.pair(&src_conn, &dst_conn) {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        let outcome = Outcome {
-                            failures: vec![Failure {
-                                name: "(job)".to_owned(),
-                                error,
-                            }],
-                            ..Outcome::default()
-                        };
-                        self.sink.send(Event::Finished { job, outcome });
-                        return;
-                    }
-                };
-                let progress = Arc::new(Progress::new(std::mem::take(&mut plan.failures)));
-                let counters = Arc::clone(&progress);
-                let sink = self.sink.clone();
-                self.start(job, Some(progress), async move {
-                    let throttle = Throttle::new(PROGRESS_INTERVAL);
-                    let notify = move |done: usize, total: usize, current: &str| {
-                        if throttle.due(done == total) {
-                            sink.send(Event::Progress {
-                                job,
-                                done,
-                                total,
-                                current: display::text(current),
-                            });
-                        }
-                    };
-                    let outcome =
-                        ops::execute(&src, &dst, plan, on_existing, &counters, &notify).await;
-                    Event::Finished { job, outcome }
-                });
-            }
+            } => self.execute_job(job, &src_conn, &dst_conn, plan, on_existing),
             Command::Abort(job) => {
                 if let Some(running) = self.jobs.get(&job) {
                     running.task.abort();
@@ -271,21 +229,83 @@ impl<C: Codec> Worker<C> {
         }
     }
 
+    /// Plans `batch` as job `job`; a failed client build is the plan.
+    fn plan_job(
+        &mut self,
+        job: JobId,
+        batch: Batch,
+        src_conn: &Arc<Connection>,
+        dst_conn: &Arc<Connection>,
+    ) {
+        match self.pair(src_conn, dst_conn) {
+            Ok((src, dst)) => self.start(job, None, async move {
+                let plan = ops::plan(&src, &dst, batch, MAX_PLAN_ITEMS).await;
+                Event::Planned { job, plan }
+            }),
+            Err(error) => {
+                let plan = Plan::failed(batch.kind, batch.src_dir.display(), error);
+                self.sink.send(Event::Planned { job, plan });
+            }
+        }
+    }
+
+    /// Runs `plan` as job `job`; a failed client build ends the job at once.
+    fn execute_job(
+        &mut self,
+        job: JobId,
+        src_conn: &Arc<Connection>,
+        dst_conn: &Arc<Connection>,
+        mut plan: Plan,
+        on_existing: OnExisting,
+    ) {
+        let (src, dst) = match self.pair(src_conn, dst_conn) {
+            Ok(pair) => pair,
+            Err(error) => {
+                let outcome = Outcome {
+                    failures: vec![Failure::job(error)],
+                    ..Outcome::default()
+                };
+                self.sink.send(Event::Finished { job, outcome });
+                return;
+            }
+        };
+        let progress = Arc::new(Progress::new(std::mem::take(&mut plan.failures)));
+        let counters = Arc::clone(&progress);
+        let sink = self.sink.clone();
+        self.start(job, Some(progress), async move {
+            let throttle = Throttle::new(PROGRESS_INTERVAL);
+            let notify = move |done: usize, total: usize, current: &str| {
+                if throttle.due(done == total) {
+                    sink.send(Event::Progress {
+                        job,
+                        done,
+                        total,
+                        current: display::text(current),
+                    });
+                }
+            };
+            let outcome = ops::execute(&src, &dst, plan, on_existing, &counters, &notify).await;
+            Event::Finished { job, outcome }
+        });
+    }
+
     /// The client of `conn`, built on first use.
-    fn client(&mut self, conn: &Connection) -> Result<Arc<Client<C>>, String> {
+    fn client(&mut self, conn: &Arc<Connection>) -> Result<Arc<Client<C>>, String> {
+        // `Arc` equality is a pointer check first: the reducer reuses one
+        // `Arc` per definition, so a hit costs no field comparison.
         if let Some((built, client)) = self.clients.get(&conn.id)
             && built == conn
         {
             return Ok(Arc::clone(client));
         }
-        let client = Arc::new((self.factory)(conn).map_err(|err| display::text(&err.to_string()))?);
+        let client = Arc::new((self.factory)(conn).map_err(|err| display::error(&err))?);
         self.clients
-            .insert(conn.id.clone(), (conn.clone(), Arc::clone(&client)));
+            .insert(conn.id.clone(), (Arc::clone(conn), Arc::clone(&client)));
         Ok(client)
     }
 
     /// The source and destination clients; one client twice for one connection.
-    fn pair(&mut self, src: &Connection, dst: &Connection) -> Result<Clients<C>, String> {
+    fn pair(&mut self, src: &Arc<Connection>, dst: &Arc<Connection>) -> Result<Clients<C>, String> {
         Ok((self.client(src)?, self.client(dst)?))
     }
 
@@ -294,7 +314,7 @@ impl<C: Codec> Worker<C> {
         &mut self,
         side: Side,
         seq: u64,
-        conn: &Connection,
+        conn: &Arc<Connection>,
         dir: Location,
         token: Option<String>,
     ) {
@@ -360,7 +380,7 @@ impl<C: Codec> Worker<C> {
     /// Runs the device login of `conn`: reports the code to approve, then the
     /// end. The token lands in the cache `aws_profile.rs` re-reads on its next
     /// call, so no client is dropped.
-    fn log_in(&mut self, conn: &Connection) {
+    fn log_in(&mut self, conn: &Arc<Connection>) {
         let conn_id = conn.id.clone();
         let sink = self.sink.clone();
         let host = Arc::clone(&self.host);
@@ -368,33 +388,33 @@ impl<C: Codec> Worker<C> {
             .login
             .as_ref()
             .is_some_and(|login| !login.is_finished());
-        let Some(Login::AwsSso(login)) = conn.login.clone().filter(|_| !busy) else {
-            let error = if busy {
-                "another login is in progress"
-            } else {
-                "this connection has no device login"
-            };
-            sink.send(Event::LoginDone {
-                conn_id,
-                result: Err(error.to_owned()),
-            });
-            return;
+        let login = match &conn.login {
+            Some(Login::AwsSso(login)) if !busy => login.clone(),
+            _ => {
+                let error = if busy {
+                    "another login is in progress"
+                } else {
+                    "this connection has no device login"
+                };
+                sink.send(Event::LoginDone {
+                    conn_id,
+                    result: Err(error.to_owned()),
+                });
+                return;
+            }
         };
         let task = tokio::spawn(async move {
-            let result = async {
-                let pending = sso::start(&login).await?;
-                sink.send(Event::LoginCode {
-                    conn_id: conn_id.clone(),
-                    user_code: pending.user_code.clone(),
-                    url: pending.url.clone(),
+            let code_id = conn_id.clone();
+            let code_sink = sink.clone();
+            let result = sso::login(&login, &host, move |user_code, url| {
+                code_sink.send(Event::LoginCode {
+                    conn_id: code_id,
+                    user_code,
+                    url,
                 });
-                let dir = sso::default_cache_dir(&host).ok_or_else(|| {
-                    crate::Error::InvalidInput("the home directory is unknown".to_owned())
-                })?;
-                sso::finish(pending, &dir).await
-            }
+            })
             .await
-            .map_err(|err| display::text(&err.to_string()));
+            .map_err(|err| display::error(&err));
             sink.send(Event::LoginDone { conn_id, result });
         });
         self.login = Some(task.abort_handle());
@@ -420,10 +440,9 @@ impl<C: Codec> Worker<C> {
                     if err.is_cancelled() {
                         outcome.cancelled = true;
                     } else {
-                        outcome.failures.push(Failure {
-                            name: "(job)".to_owned(),
-                            error: "internal error".to_owned(),
-                        });
+                        outcome
+                            .failures
+                            .push(Failure::job("internal error".to_owned()));
                     }
                     Event::Finished { job: id, outcome }
                 }
@@ -463,19 +482,6 @@ impl<C: Codec> Worker<C> {
             drain_pending_aborts(DRAIN_TIMEOUT).await;
         };
         let _ = tokio::time::timeout(DRAIN_TIMEOUT, drained).await;
-    }
-}
-
-/// The plan of a batch whose clients could not be built.
-fn failed_plan(batch: &Batch, error: String) -> Plan {
-    Plan {
-        kind: batch.kind,
-        items: Vec::new(),
-        checked: true,
-        failures: vec![Failure {
-            name: batch.src_dir.display(),
-            error,
-        }],
     }
 }
 

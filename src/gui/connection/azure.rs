@@ -58,11 +58,10 @@ pub(super) fn subscriptions(host: &Host, out: &mut Discovery) -> Vec<Subscriptio
     let all = profile["subscriptions"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
-    let text = |s: &'static str, v: &serde_json::Value| v[s].as_str().map(str::to_owned);
     let Some(tenant) = all
         .iter()
         .find(|s| s["isDefault"].as_bool() == Some(true))
-        .and_then(|s| text("tenantId", s))
+        .and_then(|s| s["tenantId"].as_str())
     else {
         if !all.is_empty() {
             out.notes.push(
@@ -78,13 +77,13 @@ pub(super) fn subscriptions(host: &Host, out: &mut Discovery) -> Vec<Subscriptio
         .iter()
         .filter(|s| s["state"].as_str() == Some("Enabled"))
     {
-        let (Some(id), Some(name)) = (text("id", sub), text("name", sub)) else {
+        let (Some(id), Some(name)) = (sub["id"].as_str(), sub["name"].as_str()) else {
             continue;
         };
-        if !is_guid(&id) {
+        if !is_guid(id) {
             continue;
         }
-        if text("tenantId", sub).as_deref() != Some(&tenant) {
+        if sub["tenantId"].as_str() != Some(tenant) {
             elsewhere += 1;
             continue;
         }
@@ -95,7 +94,11 @@ pub(super) fn subscriptions(host: &Host, out: &mut Discovery) -> Vec<Subscriptio
             ));
             continue;
         };
-        found.push(Subscription { id, name, arm });
+        found.push(Subscription {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arm,
+        });
     }
     if elsewhere > 0 {
         out.notes.push(format!(

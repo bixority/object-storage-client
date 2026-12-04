@@ -18,6 +18,11 @@ pub fn text_fmt(value: &dyn std::fmt::Display) -> String {
     plain::escape_display(value, DISPLAY_MAX)
 }
 
+/// [`text`] for what an error formats to, without building that text first.
+pub fn error(err: &dyn std::fmt::Display) -> String {
+    text_fmt(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -27,6 +32,15 @@ mod tests {
         let shown = url("https://u:pw@h/x?sig=1");
         assert!(!shown.contains("pw"), "{shown}");
         assert!(!shown.contains("sig"), "{shown}");
+    }
+
+    #[test]
+    fn error_text_is_the_escaped_display_text() {
+        let err = std::io::Error::other("bad\u{1b}[31m thing");
+        assert_eq!(error(&err), text(&err.to_string()));
+        assert!(!error(&err).contains('\u{1b}'));
+        let long = "x".repeat(DISPLAY_MAX + 10);
+        assert_eq!(error(&long), text(&long));
     }
 
     #[test]

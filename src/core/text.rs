@@ -23,15 +23,22 @@ pub const fn is_unsafe_char(c: char) -> bool {
 /// Nothing is kept past the cap: the dropped bytes are only counted, so a huge
 /// input costs no more memory than `max_bytes`.
 pub fn escape(text: &str, max_bytes: usize) -> String {
-    escape_display(&text, max_bytes)
+    // Room for the text as it stands: one allocation unless it is cut or
+    // has characters to escape.
+    escape_sized(&text, max_bytes, text.len().min(max_bytes))
 }
 
 /// [`escape`] for the text a value formats to, without building that text
 /// first.
 pub fn escape_display(value: &dyn std::fmt::Display, max_bytes: usize) -> String {
+    escape_sized(value, max_bytes, 0)
+}
+
+/// [`escape_display`] with room for `capacity` bytes, at most `max_bytes`.
+fn escape_sized(value: &dyn std::fmt::Display, max_bytes: usize, capacity: usize) -> String {
     use std::fmt::Write;
     let mut capped = Capped {
-        out: String::new(),
+        out: String::with_capacity(capacity),
         max: max_bytes,
         total: 0,
         full: false,
@@ -92,6 +99,14 @@ mod tests {
             escape("a\x1b[2J\n\u{202E}b\u{85}", usize::MAX),
             "a\\u{1b}[2J\\u{a}\\u{202e}b\\u{85}"
         );
+    }
+
+    #[test]
+    fn plain_text_is_escaped_into_one_allocation() {
+        let out = escape("plain/name.txt", usize::MAX);
+        assert_eq!((out.as_str(), out.capacity()), ("plain/name.txt", 14));
+        // The room never exceeds the cap.
+        assert!(escape(&"x".repeat(10_000), 8).capacity() < 100);
     }
 
     #[test]

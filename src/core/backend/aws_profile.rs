@@ -27,12 +27,12 @@ use super::{Vars, flag, parse_bool};
 use crate::client::{Error, Result};
 use async_trait::async_trait;
 use aws_config::Region;
-use aws_config::profile::ProfileFileCredentialsProvider;
+use aws_config::profile::{Profile, ProfileFileCredentialsProvider, ProfileSet};
 use aws_config::provider_config::ProviderConfig;
 use aws_credential_types::provider::ProvideCredentials;
 use aws_credential_types::provider::error::CredentialsError;
-use aws_runtime::env_config::EnvConfigValue;
 use aws_runtime::env_config::file::{EnvConfigFileKind, EnvConfigFiles};
+use aws_runtime::env_config::property::PropertiesKey;
 use aws_types::os_shim_internal::{Env, Fs};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
@@ -573,41 +573,62 @@ pub fn settings(profile: &str, files: &EnvConfigFiles, ignore_endpoints: bool) -
         ))
     })?;
 
-    let mut region = None;
-    let mut seen = vec![profile.to_owned()];
-    let mut current = set.get_profile(profile);
-    while let Some(p) = current {
-        if let Some(r) = p.get("region") {
-            region = Some(r.to_owned());
-            break;
-        }
-        current = p
-            .get("source_profile")
-            .filter(|next| !seen.iter().any(|s| s == next))
-            .inspect(|next| seen.push((*next).to_owned()))
-            .and_then(|next| set.get_profile(next));
-    }
+    Ok(settings_of(&set, profile, ignore_endpoints))
+}
 
-    let profile_ignores = set
-        .get("ignore_configured_endpoint_urls")
-        .and_then(parse_bool)
-        .unwrap_or(false);
-    // The empty environment keeps `AWS_ENDPOINT_URL*` out of this lookup: the
-    // caller reads those through `Vars`.
-    let s3_endpoint = if ignore_endpoints || profile_ignores {
-        None
-    } else {
-        EnvConfigValue::new()
-            .profile("endpoint_url")
-            .service_id("S3")
-            .load(&Env::from_slice(&[]), Some(&set))
-            .map(|(value, _)| value.into_owned())
-            .filter(|v| !v.is_empty())
-    };
-    Ok(Settings {
+/// The profiles `name` takes settings from: itself, then each `source_profile`
+/// in turn. A profile is yielded once, so a cycle ends the chain. The names
+/// are borrowed from `set`.
+pub fn profile_chain<'a>(set: &'a ProfileSet, name: &str) -> impl Iterator<Item = &'a Profile> {
+    let mut seen: Vec<&'a str> = Vec::new();
+    std::iter::successors(set.get_profile(name), move |p| {
+        seen.push(p.name());
+        p.get("source_profile")
+            .filter(|next| !seen.contains(next))
+            .and_then(|next| set.get_profile(next))
+    })
+}
+
+/// What `set` says about S3 for the profile `profile`, which need not be the
+/// set's selected one. The endpoint is looked up as the SDK's `EnvConfigValue`
+/// does for the selected profile (service `S3`, key `endpoint_url`): the
+/// `services` section the profile names first, then the profile's own
+/// `endpoint_url`. The environment is left out of this lookup: the caller
+/// reads `AWS_ENDPOINT_URL*` through `Vars`. `ignore_endpoints` and the
+/// profile's own `ignore_configured_endpoint_urls` skip the endpoint.
+pub fn settings_of(set: &ProfileSet, profile: &str, ignore_endpoints: bool) -> Settings {
+    let region = profile_chain(set, profile)
+        .find_map(|p| p.get("region"))
+        .map(str::to_owned);
+    let s3_endpoint = set
+        .get_profile(profile)
+        .filter(|p| {
+            !ignore_endpoints
+                && !p
+                    .get("ignore_configured_endpoint_urls")
+                    .and_then(parse_bool)
+                    .unwrap_or(false)
+        })
+        .and_then(|p| {
+            p.get("services")
+                .and_then(|section| {
+                    let key = PropertiesKey::builder()
+                        .section_key("services")
+                        .section_name(section)
+                        .property_name("s3")
+                        .sub_property_name("endpoint_url")
+                        .build()
+                        .ok()?;
+                    set.other_sections().get(&key).map(String::as_str)
+                })
+                .or_else(|| p.get("endpoint_url"))
+        })
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    Settings {
         region,
         s3_endpoint,
-    })
+    }
 }
 
 /// What to tell the caller about a failed credential lookup.
@@ -1661,6 +1682,90 @@ mod tests {
         )
         .expect("settings");
         assert_eq!(got.s3_endpoint, None);
+    }
+
+    /// The set of `config`, loaded with `selected` as its selected profile.
+    fn load_set(config: &str, selected: Option<&str>) -> ProfileSet {
+        aws_config::profile::load(
+            &Fs::real(),
+            &Env::from_slice(&[]),
+            &files(config),
+            selected.map(|name| name.to_owned().into()),
+        )
+        .now_or_never()
+        .expect("one poll")
+        .expect("loads")
+    }
+
+    /// `settings_of` must agree with the SDK's own lookup, which reads the
+    /// selected profile of a set loaded for it.
+    #[test]
+    fn settings_of_matches_the_sdks_lookup_for_every_profile() {
+        use aws_runtime::env_config::EnvConfigValue;
+        let config = "\
+[profile global]\nendpoint_url = https://global.example\nregion = r-1\n\
+[profile service]\nservices = local\nendpoint_url = https://global.example\n\
+[profile service-only]\nservices = local\n\
+[profile missing-service]\nservices = nowhere\nendpoint_url = https://fallback.example\n\
+[profile empty]\nendpoint_url =\n\
+[profile empty-service]\nservices = blank\nendpoint_url = https://global.example\n\
+[profile ignored]\nignore_configured_endpoint_urls = true\nendpoint_url = https://global.example\n\
+[profile kept]\nignore_configured_endpoint_urls = false\nendpoint_url = https://global.example\n\
+[profile chained]\nsource_profile = global\n\
+[profile plain]\nregion = r-2\n\
+[services local]\ns3 =\n  endpoint_url = http://127.0.0.1:8\nec2 =\n  endpoint_url = http://ec2.example\n\
+[services blank]\ns3 =\n  endpoint_url =\n";
+        let whole = load_set(config, None);
+        for name in whole.profiles() {
+            let selected = load_set(config, Some(name));
+            let ignores = selected
+                .get("ignore_configured_endpoint_urls")
+                .and_then(parse_bool)
+                .unwrap_or(false);
+            let sdk = if ignores {
+                None
+            } else {
+                EnvConfigValue::new()
+                    .profile("endpoint_url")
+                    .service_id("S3")
+                    .load(&Env::from_slice(&[]), Some(&selected))
+                    .map(|(value, _)| value.into_owned())
+                    .filter(|v| !v.is_empty())
+            };
+            assert_eq!(settings_of(&whole, name, false).s3_endpoint, sdk, "{name}");
+            assert_eq!(settings_of(&whole, name, true).s3_endpoint, None, "{name}");
+        }
+        assert_eq!(
+            settings_of(&whole, "chained", false),
+            Settings {
+                region: Some("r-1".to_owned()),
+                s3_endpoint: None,
+            }
+        );
+        assert_eq!(
+            settings_of(&whole, "nowhere", false),
+            Settings {
+                region: None,
+                s3_endpoint: None,
+            }
+        );
+    }
+
+    #[test]
+    fn the_profile_chain_follows_source_profile_once_per_profile() {
+        let set = load_set(
+            "[profile a]\nsource_profile = b\n[profile b]\nsource_profile = c\n\
+             [profile c]\nsource_profile = a\n[profile lone]\n",
+            None,
+        );
+        let names = |from: &str| -> Vec<String> {
+            profile_chain(&set, from)
+                .map(|p| p.name().to_owned())
+                .collect()
+        };
+        assert_eq!(names("a"), ["a", "b", "c"]);
+        assert_eq!(names("lone"), ["lone"]);
+        assert_eq!(names("nowhere"), Vec::<String>::new());
     }
 
     #[test]

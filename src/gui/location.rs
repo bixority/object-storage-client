@@ -26,7 +26,7 @@ impl Location {
     /// # Errors
     /// Returns display-safe text when the URL or path does not parse.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut url = parse_url(text.trim()).map_err(|err| display::text(&err.to_string()))?;
+        let mut url = parse_url(text.trim()).map_err(|err| display::error(&err))?;
         if Provider::of_scheme(url.scheme()).is_none() {
             return Err(display::text(&format!(
                 "unsupported URL scheme `{}`",

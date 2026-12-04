@@ -8,7 +8,7 @@
 //! as in-flight upload staging files (`name#<digits>`). Directories are left
 //! in place, as `LocalFileSystem` without automatic cleanup does.
 
-use crate::backend::is_listed_name;
+use super::is_listed_name;
 use crate::error::{ERROR_PATH_CAP, ERROR_SOURCE_CAP, Error, Result};
 use object_store::path::Path as ObjectPath;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,7 @@ fn is_listed_in(dir: &Path, dir_valid: &mut Option<bool>, name: &std::ffi::CStr)
 pub async fn delete_by_prefix(root: PathBuf) -> Result<()> {
     let cancel = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(Arc::clone(&cancel));
-    crate::client::blocking("delete_by_prefix", move || walk_root(&root, &cancel)).await?
+    crate::error::blocking("delete_by_prefix", move || walk_root(&root, &cancel)).await?
 }
 
 #[cfg(unix)]

@@ -647,7 +647,7 @@ mod local {
             (opts.source_mode, opts.source_path.clone(), opts.move_source);
         // The closure owns the guard, so a dropped future cannot leak the file.
         // It hands `dest` back.
-        let (file, mut staging, last, dest) = crate::client::blocking("Local write", move || {
+        let (file, mut staging, last, dest) = crate::error::blocking("Local write", move || {
             open_staging(&dest, source_mode, source_path.as_deref(), moving)
                 .map(|(file, staging, last)| (file, staging, last, dest))
         })

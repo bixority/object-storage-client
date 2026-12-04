@@ -1,4 +1,5 @@
-//! The crate's error type and the conversion of store errors into it.
+//! The crate's error type, the conversion of store errors into it, and the
+//! helper that runs blocking work and reports a failed task as an error.
 
 use crate::text;
 use thiserror::Error;
@@ -197,5 +198,33 @@ impl From<object_store::Error> for Error {
                 }
             }
         })
+    }
+}
+
+/// Runs `f` on the blocking pool. A task that panicked or was cancelled is an
+/// [`Error::Generic`] saying that the `what` task failed.
+pub async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Generic(format!("{what} task failed: {e}")))
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn blocking_reports_a_panicked_task_by_name() {
+        assert_eq!(blocking("thing", || 7).await.expect("ran"), 7);
+        let err = blocking("thing", || -> u8 { panic!("boom") })
+            .await
+            .expect_err("panicked");
+        assert!(
+            matches!(&err, Error::Generic(m) if m.starts_with("thing task failed: ")),
+            "{err:?}"
+        );
     }
 }

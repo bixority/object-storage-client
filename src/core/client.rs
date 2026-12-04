@@ -18,20 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
-pub(crate) mod local_delete;
-
 pub use crate::error::{Error, Result};
-
-/// Runs `f` on the blocking pool. A task that panicked or was cancelled is an
-/// [`Error::Generic`] saying that the `what` task failed.
-pub(crate) async fn blocking<T: Send + 'static>(
-    what: &'static str,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Error::Generic(format!("{what} task failed: {e}")))
-}
 
 /// Metadata for an object in storage.
 ///
@@ -501,7 +488,7 @@ impl<C: Codec> Client<C> {
         if r.loc.url.scheme() == "file" {
             // object_store's local listing follows symlinked directories, so a
             // link below the prefix would redirect the deletes outside it.
-            return local_delete::delete_by_prefix(delete_root(&r.loc.path)?).await;
+            return crate::backend::delete_local_prefix(delete_root(&r.loc.path)?).await;
         }
         delete_listed(r.backend.store(), r.loc.path).await
     }
@@ -1776,18 +1763,6 @@ mod tests {
             assert_eq!(sent.last().map(String::as_str), Some("DELETE /a"));
             assert_eq!(sent.len(), 7, "{sent:?}");
         }
-    }
-
-    #[tokio::test]
-    async fn blocking_reports_a_panicked_task_by_name() {
-        assert_eq!(blocking("thing", || 7).await.expect("ran"), 7);
-        let err = blocking("thing", || -> u8 { panic!("boom") })
-            .await
-            .expect_err("panicked");
-        assert!(
-            matches!(&err, Error::Generic(m) if m.starts_with("thing task failed: ")),
-            "{err:?}"
-        );
     }
 
     #[test]

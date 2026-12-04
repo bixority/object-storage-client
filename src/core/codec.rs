@@ -556,7 +556,7 @@ async fn refuse_special_source(src: &Resolved) -> Result<()> {
     let Some(path) = src.backend.local_path(&src.loc.path)? else {
         return Ok(());
     };
-    crate::client::blocking("Local stat", move || {
+    crate::error::blocking("Local stat", move || {
         match std::fs::symlink_metadata(&path) {
             // A source that cannot be examined is left to the read to report.
             Ok(m) if !(m.is_file() || m.is_symlink()) => Err(Error::InvalidInput(format!(
@@ -667,7 +667,7 @@ async fn rename_file(src: &Resolved, dst: &Resolved) -> Result<bool> {
         src.backend.local_path(&src.loc.path)?,
         dst.backend.local_path(&dst.loc.path)?,
     ) {
-        let plain = crate::client::blocking("Local stat", move || plain_rename(&from, &to)).await?;
+        let plain = crate::error::blocking("Local stat", move || plain_rename(&from, &to)).await?;
         if !plain {
             return Ok(false);
         }

@@ -3,6 +3,8 @@
 //! "Buckets" map to directories: creation is `mkdir -p` and existence is an
 //! is-directory check on the URL path. Pre-signing is unsupported.
 
+pub(super) mod delete;
+
 use super::Backend;
 #[cfg(feature = "gui")]
 use super::{ListPage, ListedObject};

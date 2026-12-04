@@ -38,7 +38,8 @@ pub use body::{body_stream, into_parts, read_prefix};
 #[cfg(feature = "gui")]
 pub use connector::http_client;
 use connector::{BoundedConnector, BucketClient, ClientCache, SharedConnector, Transport};
-pub use local::{fs_path, is_listed_name};
+pub use local::delete::delete_by_prefix as delete_local_prefix;
+pub use local::fs_path;
 use object_store::aws::AwsCredentialProvider;
 #[cfg(feature = "azure")]
 use object_store::azure::AzureCredentialProvider;

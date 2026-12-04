@@ -832,7 +832,7 @@ impl sealed::CodecImpl for Envelope {
         if data.len() <= SLICE {
             return Ok(seal_all(&header, enc, &data));
         }
-        crate::client::blocking("encryption", move || seal_all(&header, enc, &data)).await
+        crate::error::blocking("encryption", move || seal_all(&header, enc, &data)).await
     }
 
     fn encode_stream(

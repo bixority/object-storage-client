@@ -2,9 +2,8 @@
 //! `Keyring` and the exception hierarchy.
 
 use super::client::{
-    ObjectStorageClient, bytes_from_py, client_pyclass, plain_client, stream_result, upload_options,
+    ObjectStorageClient, bytes_from_py, client_pyclass, plain_client, put_stream, stream_result,
 };
-use super::stream::{py_async_iter_to_stream, take_byte_stream};
 use super::{call, client_to_py_err, int_in};
 use crate::ReencryptOptions;
 use crate::client::EncryptedObjectStorageClient as InternalClient;
@@ -257,19 +256,14 @@ client_pyclass!(EncryptedObjectStorageClient, {
         context: Option<CallerContext>,
         size_hint: Option<i128>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
-        let opts = upload_options(size_hint)?;
-        // Refused calls (no running loop, a fork) leave the stream intact.
-        let locals = super::preflight(py)?;
-        let stream = match take_byte_stream(chunks)? {
-            Some(stream) => stream,
-            None => py_async_iter_to_stream(chunks, locals)?,
-        };
-        let ctx = context.unwrap_or_default();
-
-        call(py, async move {
-            inner.put_stream_inner(&url, stream, &ctx, &opts).await
-        })
+        put_stream(
+            py,
+            Arc::clone(&self.inner),
+            url,
+            chunks,
+            context.unwrap_or_default(),
+            size_hint,
+        )
     }
 
     /// Rewrite the object so its data key is wrapped by the active key, only
@@ -309,7 +303,7 @@ client_pyclass!(EncryptedObjectStorageClient, {
             inner
                 .reencrypt(&url, &opts)
                 .await
-                .map(|r| r.as_str().to_owned())
+                .map(crate::Reencrypted::as_str)
         })
     }
 

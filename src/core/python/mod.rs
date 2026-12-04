@@ -57,7 +57,8 @@ fn configure_runtime() {
 }
 
 /// Starts `fut` on the shared runtime and returns the awaitable. Every entry
-/// point goes through here. A process forked after the runtime started would
+/// point goes through here, or through `preflight` and `spawn_in` when it
+/// must check before taking an argument apart (`put_object_stream`). A process forked after the runtime started would
 /// hang (the runtime's threads do not exist in the child), so it gets a
 /// `RuntimeError` instead. The pid is claimed by the first call that actually
 /// starts work: a call made outside a running event loop fails first and
@@ -68,17 +69,31 @@ where
     F: std::future::Future<Output = PyResult<T>> + Send + 'static,
     T: for<'a> IntoPyObject<'a> + Send + 'static,
 {
-    let locals = preflight(py)?;
+    spawn_in(py, preflight(py)?, fut)
+}
+
+/// [`spawn`] after [`preflight`] ran, with its `locals`.
+fn spawn_in<'py, F, T>(
+    py: Python<'py>,
+    locals: pyo3_async_runtimes::TaskLocals,
+    fut: F,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    F: std::future::Future<Output = PyResult<T>> + Send + 'static,
+    T: for<'a> IntoPyObject<'a> + Send + 'static,
+{
     RUNTIME_CONFIG.call_once(configure_runtime);
     pyo3_async_runtimes::tokio::future_into_py_with_locals(py, locals, fut)
 }
 
 /// The checks a call makes before it claims anything: a running event loop,
 /// and no fork since the runtime started. Run them before taking an argument
-/// apart (a piped `ByteStream`), so a refused call leaves it intact.
+/// apart (a piped `ByteStream`), so a refused call leaves it intact. The
+/// returned locals hold the running loop but no copy of the caller's context:
+/// only the async-iterator upload reads the context, and it copies its own.
 fn preflight(py: Python<'_>) -> PyResult<pyo3_async_runtimes::TaskLocals> {
     // Fails without a running event loop, before anything is claimed.
-    let locals = pyo3_async_runtimes::tokio::get_current_locals(py)?;
+    let locals = pyo3_async_runtimes::TaskLocals::with_running_loop(py)?;
     let pid = std::process::id();
     if *RUNTIME_PID.get_or_init(|| pid) != pid {
         return Err(PyRuntimeError::new_err(

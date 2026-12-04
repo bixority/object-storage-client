@@ -1,8 +1,10 @@
 use super::encryption::{EncryptedObjectStorageClient, Keyring};
 use super::stream::{py_async_iter_to_stream, take_byte_stream};
 use super::{call, client_to_py_err, int_in};
-use crate::client::{EncryptionInfo, ObjectMetadata, ObjectStorageClient as InternalClient};
-use crate::codec::CallerContext;
+use crate::client::{
+    Client, EncryptionInfo, ObjectMetadata, ObjectStorageClient as InternalClient,
+};
+use crate::codec::{CallerContext, Codec};
 use crate::sign::{SignMethod, SignOptions};
 use crate::upload::UploadOptions;
 use bytes::Bytes;
@@ -16,9 +18,34 @@ use std::time::Duration;
 /// the part size, so an absurd value must not inflate it.
 pub(super) const MAX_SIZE_HINT: u64 = 5 << 40;
 
+/// Shared body of both clients' `put_object_stream`.
+pub(super) fn put_stream<'py, C: Codec>(
+    py: Python<'py>,
+    inner: Arc<Client<C>>,
+    url: String,
+    chunks: &Bound<'py, PyAny>,
+    ctx: CallerContext,
+    size_hint: Option<i128>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let opts = upload_options(size_hint)?;
+    // Refused calls (no running loop, a fork) leave the stream intact.
+    let locals = super::preflight(py)?;
+    let stream = match take_byte_stream(chunks)? {
+        Some(stream) => stream,
+        // Only this path reads the caller's context, so only it copies it.
+        None => py_async_iter_to_stream(chunks, locals.clone().copy_context(py)?)?,
+    };
+    super::spawn_in(py, locals, async move {
+        inner
+            .put_stream_inner(&url, stream, &ctx, &opts)
+            .await
+            .map_err(client_to_py_err)
+    })
+}
+
 /// Upload options carrying the caller's optional `size_hint`, which must be in
 /// `0..=MAX_SIZE_HINT`.
-pub(super) fn upload_options(size_hint: Option<i128>) -> PyResult<UploadOptions> {
+fn upload_options(size_hint: Option<i128>) -> PyResult<UploadOptions> {
     let size_hint = size_hint
         .map(|n| {
             let n = u64::try_from(n)
@@ -455,20 +482,14 @@ client_pyclass!(ObjectStorageClient, {
         chunks: &Bound<'py, PyAny>,
         size_hint: Option<i128>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
-        let opts = upload_options(size_hint)?;
-        // Refused calls (no running loop, a fork) leave the stream intact.
-        let locals = super::preflight(py)?;
-        let stream = match take_byte_stream(chunks)? {
-            Some(stream) => stream,
-            None => py_async_iter_to_stream(chunks, locals)?,
-        };
-
-        call(py, async move {
-            inner
-                .put_stream_inner(&url, stream, &CallerContext::new(), &opts)
-                .await
-        })
+        put_stream(
+            py,
+            Arc::clone(&self.inner),
+            url,
+            chunks,
+            CallerContext::new(),
+            size_hint,
+        )
     }
 
     /// Generate a pre-signed URL for ``url``.

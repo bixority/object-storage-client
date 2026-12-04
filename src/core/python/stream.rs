@@ -16,7 +16,6 @@ use pyo3_async_runtimes::TaskLocals;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -64,6 +63,14 @@ enum Terminal {
     Eof,
 }
 
+/// A fresh exception from the class and args of a failure raised before.
+fn reraise(py: Python<'_>, ty: &Py<PyType>, args: &Py<PyTuple>) -> PyErr {
+    ty.bind(py).call1(args.bind(py)).map_or_else(
+        |_| PyRuntimeError::new_err(format!("{}: {}", ty.bind(py), args.bind(py))),
+        PyErr::from_value,
+    )
+}
+
 /// Items pulled by a background fill and not yet handed to the consumer.
 struct Slot<T> {
     chunks: VecDeque<T>,
@@ -102,10 +109,6 @@ impl<T: Item> Slot<T> {
 struct Shared<T> {
     stream: Mutex<BoxStream<'static, crate::Result<T>>>,
     slot: std::sync::Mutex<Slot<T>>,
-    /// Set (under the stream mutex) once an error was pulled. A later fill
-    /// never touches the replaced, empty stream, so it cannot store an `Eof`
-    /// after a failure.
-    failed: AtomicBool,
 }
 
 impl<T: Item> Shared<T> {
@@ -118,7 +121,6 @@ impl<T: Item> Shared<T> {
                 carry: None,
                 terminal: None,
             }),
-            failed: AtomicBool::new(false),
         }
     }
 
@@ -138,22 +140,25 @@ impl<T: Item> Shared<T> {
     /// buffered.
     async fn fill(&self) {
         let mut stream = self.stream.lock().await;
-        if self.failed.load(Ordering::Acquire) || !self.lock_slot().is_empty() {
+        if !self.lock_slot().is_empty() {
             return;
         }
-        let mut deadline = None;
+        // One timer per fill, armed when the batch holds its first item, so
+        // each pending item does not register and cancel a timer of its own.
+        let mut sleep = std::pin::pin!(None::<tokio::time::Sleep>);
         let seeded = self.lock_slot().seed();
         match seeded {
             Some(true) => return,
-            Some(false) => deadline = Some(tokio::time::Instant::now() + BATCH_WAIT),
+            Some(false) => sleep.set(Some(tokio::time::sleep(BATCH_WAIT))),
             None => {}
         }
         loop {
-            let next = match deadline {
+            let next = match sleep.as_mut().as_pin_mut() {
                 None => stream.next().await,
-                Some(at) => match tokio::time::timeout_at(at, stream.next()).await {
-                    Ok(item) => item,
-                    Err(_) => break,
+                // The stream is polled first, the timer second.
+                Some(timer) => match futures::future::select(stream.next(), timer).await {
+                    futures::future::Either::Left((item, _)) => item,
+                    futures::future::Either::Right(_) => break,
                 },
             };
             let terminal = match next {
@@ -161,7 +166,9 @@ impl<T: Item> Shared<T> {
                     if self.lock_slot().add(item) {
                         break;
                     }
-                    deadline.get_or_insert_with(|| tokio::time::Instant::now() + BATCH_WAIT);
+                    if sleep.is_none() {
+                        sleep.set(Some(tokio::time::sleep(BATCH_WAIT)));
+                    }
                     continue;
                 }
                 Some(Err(e)) => Terminal::Err(e),
@@ -170,42 +177,10 @@ impl<T: Item> Shared<T> {
             // Terminal: release the file descriptor, connection and key
             // config now instead of when the stream object is dropped.
             *stream = futures::stream::empty().boxed();
-            if matches!(terminal, Terminal::Err(_)) {
-                self.failed.store(true, Ordering::Release);
-            }
             self.lock_slot().terminal = Some(terminal);
             break;
         }
         drop(stream);
-    }
-
-    /// Pops the parked batch without Python: the buffered items, `None` at
-    /// EOF, or the error. Buffered items come first. An error is yielded
-    /// once; `failed` stays set, and the owner is detached from Python, so no
-    /// reader can observe the slot afterwards. The one exception is a failure
-    /// a Python reader already raised before the hand-off: it is raised again
-    /// (this takes the GIL), never turned into a clean end.
-    fn take_native(&self) -> crate::Result<Option<VecDeque<T>>> {
-        let terminal = {
-            let mut slot = self.lock_slot();
-            if !slot.chunks.is_empty() {
-                slot.buffered = 0;
-                return Ok(Some(std::mem::take(&mut slot.chunks)));
-            }
-            slot.terminal.take()
-        };
-        // The slot lock is released first: `take` holds the GIL while it
-        // locks the slot, so taking the GIL under the lock could deadlock.
-        match terminal {
-            Some(Terminal::Err(e)) => Err(e),
-            Some(Terminal::Failed(ty, args)) => Err(crate::Error::Python(Python::attach(|py| {
-                ty.bind(py).call1(args.bind(py)).map_or_else(
-                    |_| PyRuntimeError::new_err(format!("{}: {}", ty.bind(py), args.bind(py))),
-                    PyErr::from_value,
-                )
-            }))),
-            Some(Terminal::Eof) | None => Ok(None),
-        }
     }
 
     /// Pops the parked batch and converts it with `convert` (given the items
@@ -218,7 +193,11 @@ impl<T: Item> Shared<T> {
         &self,
         py: Python<'py>,
         what: &str,
-        convert: impl FnOnce(Python<'py>, VecDeque<T>, usize) -> PyResult<R>,
+        convert: impl FnOnce(
+            Python<'py>,
+            std::collections::vec_deque::Drain<'_, T>,
+            usize,
+        ) -> PyResult<R>,
     ) -> PyResult<Option<R>> {
         // The guard is held to the end, so the slot is never observably empty
         // between an error being popped and `Failed` being parked. Fill never
@@ -227,8 +206,8 @@ impl<T: Item> Shared<T> {
         let mut slot = self.lock_slot();
         if !slot.chunks.is_empty() {
             let total = std::mem::take(&mut slot.buffered);
-            let items = std::mem::take(&mut slot.chunks);
-            return convert(py, items, total).map(Some);
+            // Draining keeps the deque's capacity for the next fill.
+            return convert(py, slot.chunks.drain(..), total).map(Some);
         }
         match slot.terminal.take() {
             Some(Terminal::Eof) => Ok(None),
@@ -244,10 +223,7 @@ impl<T: Item> Shared<T> {
                 Err(err)
             }
             Some(Terminal::Failed(ty, args)) => {
-                let fresh = ty.bind(py).call1(args.bind(py)).map_or_else(
-                    |_| PyRuntimeError::new_err(format!("{}: {}", ty.bind(py), args.bind(py))),
-                    PyErr::from_value,
-                );
+                let fresh = reraise(py, &ty, &args);
                 slot.terminal = Some(Terminal::Failed(ty, args));
                 Err(fresh)
             }
@@ -300,8 +276,8 @@ impl RawByteStream {
         self.shared.take(py, "ByteStream", |py, chunks, total| {
             // The writer does not zero-fill the buffer first.
             PyBytes::new_with_writer(py, total, |out| {
-                for c in &chunks {
-                    out.write_all(c)?;
+                for c in chunks {
+                    out.write_all(&c)?;
                 }
                 Ok(())
             })
@@ -312,23 +288,43 @@ impl RawByteStream {
 /// Adapts the native stream of a `ByteStream` to the crate's [`ByteStream`]
 /// without Python: no call per batch and no GIL while bytes move.
 ///
-/// Chunks already parked (from an earlier cancelled read) come first. The
-/// stream ends after the first error.
+/// The Python wrapper is detached by now, so this is the only consumer: it
+/// takes what an earlier, cancelled read left in the slot (chunks, the
+/// carry, or the end or error behind them) once, then forwards the source
+/// stream itself. The upload consumers stop at the first error, so this does
+/// not cut the source off after one.
 fn shared_to_stream(shared: Arc<Shared<Bytes>>) -> ByteStream {
-    futures::stream::unfold(Some((shared, VecDeque::new())), |state| async move {
-        let (shared, mut ready) = state?;
-        loop {
-            if let Some(b) = ready.pop_front() {
-                return Some((Ok(b), Some((shared, ready))));
+    futures::stream::once(async move {
+        // The source and the slot are taken under one stream guard: it waits
+        // out a fill still running for a cancelled read, which is cancel-safe,
+        // so the slot holds everything already pulled, in order, and no fill
+        // can run between the two takes. A fill that runs later polls the
+        // empty stream and parks an end in a slot nobody reads again. The
+        // lock order is stream, then slot, as in `fill`.
+        let (source, parked, carry, terminal) = {
+            let mut stream = shared.stream.lock().await;
+            let mut slot = shared.lock_slot();
+            (
+                std::mem::replace(&mut *stream, futures::stream::empty().boxed()),
+                std::mem::take(&mut slot.chunks),
+                slot.carry.take(),
+                slot.terminal.take(),
+            )
+        };
+        let tail = match terminal {
+            None => source,
+            Some(Terminal::Eof) => futures::stream::empty().boxed(),
+            Some(Terminal::Err(e)) => futures::stream::once(async { Err(e) }).boxed(),
+            // A failure a Python reader already raised is raised again,
+            // never turned into a clean end.
+            Some(Terminal::Failed(ty, args)) => {
+                let e = Python::attach(|py| reraise(py, &ty, &args));
+                futures::stream::once(async { Err(crate::Error::Python(e)) }).boxed()
             }
-            shared.fill().await;
-            match shared.take_native() {
-                Ok(Some(batch)) => ready = batch,
-                Ok(None) => return None,
-                Err(e) => return Some((Err(e), None)),
-            }
-        }
+        };
+        futures::stream::iter(parked.into_iter().chain(carry).map(Ok)).chain(tail)
     })
+    .flatten()
     .boxed()
 }
 
@@ -480,6 +476,13 @@ impl Drop for CancelOnDrop {
 static ANEXT_BATCH: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static RUN_COROUTINE_THREADSAFE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
+/// One batch read from a Python async iterator: the converted chunks and
+/// whether the iterator is exhausted.
+struct Batch {
+    chunks: Vec<Bytes>,
+    done: bool,
+}
+
 /// Schedules `_anext_batch(it, BATCH_BYTES)` as a task on the loop of
 /// `locals`, with the GIL held (call it from a blocking thread). The result
 /// is sent through `tx`, converted by the done callback on the event loop.
@@ -487,7 +490,7 @@ fn schedule_batch(
     py: Python<'_>,
     it: &Py<PyAny>,
     locals: &TaskLocals,
-    tx: tokio::sync::oneshot::Sender<PyResult<(Vec<Bytes>, bool)>>,
+    tx: tokio::sync::oneshot::Sender<PyResult<Batch>>,
 ) -> PyResult<CancelOnDrop> {
     let anext_batch = ANEXT_BATCH.import(py, STREAM_MODULE, "_anext_batch")?;
     let run_threadsafe =
@@ -502,12 +505,12 @@ fn schedule_batch(
         let fut = args.get_item(0)?;
         // Runs with the GIL held: convert here, not on a tokio worker.
         let res = fut.call_method0("result").and_then(|obj| {
-            let (items, done): (Vec<Bound<'_, PyAny>>, bool) = obj.extract()?;
-            let chunks = items
-                .iter()
-                .map(chunk_from_py)
-                .collect::<PyResult<Vec<_>>>()?;
-            Ok((chunks, done))
+            let (items, done): (Bound<'_, PyList>, bool) = obj.extract()?;
+            let mut chunks = Vec::with_capacity(items.len());
+            for item in &items {
+                chunks.push(chunk_from_py(&item)?);
+            }
+            Ok(Batch { chunks, done })
         });
         if let Some(tx) = tx.lock().ok().and_then(|mut t| t.take()) {
             let _ = tx.send(res);
@@ -523,10 +526,7 @@ fn schedule_batch(
 /// exhausted. Dropping the returned future cancels that task, also when it is
 /// dropped while the task is still being scheduled: the guard comes back
 /// through the join handle and cancels on drop.
-async fn anext_batch_cancellable(
-    it: Arc<Py<PyAny>>,
-    locals: TaskLocals,
-) -> PyResult<(Vec<Bytes>, bool)> {
+async fn anext_batch_cancellable(it: Arc<Py<PyAny>>, locals: TaskLocals) -> PyResult<Batch> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     // Waiting for the GIL happens on the blocking pool, never on a worker.
     let mut guard = tokio::task::spawn_blocking(move || {
@@ -576,9 +576,10 @@ pub fn py_async_iter_to_stream(
                 return None;
             }
             match anext_batch_cancellable(Arc::clone(&st.iter), st.locals.clone()).await {
-                Ok((chunks, done)) => {
-                    st.ready.extend(chunks);
-                    st.done = done;
+                Ok(batch) => {
+                    // `ready` is empty here, so this moves the buffer.
+                    st.ready = batch.chunks.into();
+                    st.done = batch.done;
                 }
                 Err(e) => return Some((Err(crate::Error::Python(e)), None)),
             }
@@ -590,7 +591,7 @@ pub fn py_async_iter_to_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
@@ -622,7 +623,7 @@ mod tests {
                 return batches;
             }
             slot.buffered = 0;
-            batches.push(std::mem::take(&mut slot.chunks).into());
+            batches.push(slot.chunks.drain(..).collect());
         }
     }
 
@@ -679,19 +680,18 @@ mod tests {
     }
 
     #[test]
-    fn the_native_adapter_yields_an_error_once_then_ends() {
+    fn the_native_adapter_forwards_an_error_after_the_chunks() {
         let shared = bytes_shared(vec![
             Ok(Bytes::from("ab")),
             Err(crate::Error::InvalidInput("boom".into())),
-            Ok(Bytes::from("never")),
+            Ok(Bytes::from("after")),
         ]);
         let got = collect(Arc::clone(&shared));
-        assert_eq!(got.len(), 2);
+        // Consumers stop at the first error, so nothing is cut off behind it.
+        assert_eq!(got.len(), 3);
         assert_eq!(got[0].as_ref().expect("chunk"), &Bytes::from("ab"));
         assert!(matches!(&got[1], Err(crate::Error::InvalidInput(m)) if m == "boom"));
-        assert!(shared.failed.load(Ordering::Acquire));
-        // A later take sees neither the error again nor a clean end.
-        assert!(matches!(shared.take_native(), Ok(None)));
+        assert_eq!(got[2].as_ref().expect("chunk"), &Bytes::from("after"));
     }
 
     #[test]
@@ -707,6 +707,108 @@ mod tests {
             .map(|r| r.expect("chunk"))
             .collect();
         assert_eq!(got, [Bytes::from("park"), Bytes::from("rest")]);
+    }
+
+    #[test]
+    fn the_native_adapter_yields_the_carry_and_a_parked_end() {
+        let shared = bytes_shared(vec![Ok(Bytes::from("after"))]);
+        {
+            let mut slot = shared.lock_slot();
+            slot.chunks.push_back(Bytes::from("a"));
+            slot.carry = Some(Bytes::from("b"));
+        }
+        let got: Vec<_> = collect(Arc::clone(&shared))
+            .into_iter()
+            .map(|r| r.expect("chunk"))
+            .collect();
+        assert_eq!(
+            got,
+            [Bytes::from("a"), Bytes::from("b"), Bytes::from("after")]
+        );
+
+        // An end parked behind the chunks hides the source.
+        let shared = bytes_shared(vec![Ok(Bytes::from("never"))]);
+        {
+            let mut slot = shared.lock_slot();
+            slot.chunks.push_back(Bytes::from("a"));
+            slot.terminal = Some(Terminal::Err(crate::Error::InvalidInput("boom".into())));
+        }
+        let got = collect(shared);
+        assert_eq!(got.len(), 2);
+        assert!(matches!(&got[1], Err(crate::Error::InvalidInput(m)) if m == "boom"));
+    }
+
+    #[test]
+    fn the_native_adapter_waits_out_a_fill_still_running() {
+        let shared = Arc::new(Shared::new(
+            futures::stream::unfold(0_u8, |i| async move {
+                if i == 4 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Some((Ok(Bytes::from(vec![i])), i + 1))
+            })
+            .boxed(),
+        ));
+        let got: Vec<u8> = runtime().block_on(async {
+            let fill = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move { shared.fill().await }
+            });
+            // Let the fill take the stream mutex before the adapter starts.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let got = shared_to_stream(Arc::clone(&shared))
+                .collect::<Vec<_>>()
+                .await;
+            fill.await.expect("fill");
+            got.into_iter().map(|r| r.expect("chunk")[0]).collect()
+        });
+        assert_eq!(got, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_slow_source_ends_the_batch_after_the_wait() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        let shared = Shared::new(
+            futures::stream::unfold(0_u32, |i| async move {
+                if i == 3 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(if i == 0 { 0 } else { 10 })).await;
+                Some((Ok(i.to_string()), i + 1))
+            })
+            .boxed(),
+        );
+        rt.block_on(shared.fill());
+        // The first item is taken at once; the second misses the 1 ms wait.
+        assert_eq!(shared.lock_slot().chunks, ["0"]);
+    }
+
+    #[test]
+    fn the_batch_deadline_counts_from_the_first_item() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("runtime");
+        let shared = Shared::new(
+            futures::stream::unfold(0_u32, |i| async move {
+                if i == 5 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_micros(if i == 0 { 0 } else { 600 })).await;
+                Some((Ok(i.to_string()), i + 1))
+            })
+            .boxed(),
+        );
+        rt.block_on(shared.fill());
+        // Items 0.6 ms apart: a timer re-armed per item would gather all
+        // five, one armed once at the first item ends the batch at 1 ms.
+        assert_eq!(shared.lock_slot().chunks, ["0", "1"]);
     }
 
     #[test]

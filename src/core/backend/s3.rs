@@ -3,8 +3,8 @@
 use super::aws_profile;
 use super::{
     AwsProfile, Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, default_timeouts, delete_plain, error_body,
-    parse_bool, read_document, redact_error_body, send_signed, send_with_retry,
+    conditional_delete_outcome, create_failed, delete_plain, error_body, flag, parse_bool,
+    read_document, redact_error_body, send_signed, send_with_retry,
 };
 #[cfg(feature = "gui")]
 use super::{
@@ -35,13 +35,13 @@ use url::Url;
 pub const PROFILE_ENDPOINT_REFUSED: &str = "AWS_ENDPOINT_URL also redirects the AWS profile's SSO and STS requests and \
      their tokens; set the S3 endpoint with S3_ENDPOINT or AWS_ENDPOINT_URL_S3";
 
-/// The settings behind [`S3Backend`]'s `provider_policy`.
-const POLICY_KEYS: [&str; 5] = [
+/// The encryption settings behind [`S3Backend`]'s `provider_policy`. They are
+/// names, because `object_store` does not export their key type.
+const ENCRYPTION_KEYS: [&str; 4] = [
     "aws_server_side_encryption",
     "aws_sse_kms_key_id",
     "aws_sse_bucket_key_enabled",
     "aws_sse_customer_key_base64",
-    "aws_s3_express",
 ];
 
 /// What [`S3Backend`]'s `provider_policy` found in the settings.
@@ -195,27 +195,16 @@ impl S3Backend {
         profile: Option<&AwsProfile>,
         shared: &Shared,
     ) -> Result<Self> {
-        let get_var = |k: &str| vars.get(k);
-        let s3_allow_http = get_var("S3_ALLOW_HTTP").unwrap_or_else(|| "false".into());
+        let s3_allow_http = vars.get("S3_ALLOW_HTTP").unwrap_or_else(|| "false".into());
         let bucket = host.ok_or_else(|| Error::InvalidInput("Missing bucket in S3 URL".into()))?;
         let addressing_override = Self::addressing_override(vars)?;
         // One boolean decides both this check and whether the profile signs. An
         // explicit profile is the only credential source.
         let uses_profile = profile.is_some();
-        if uses_profile && get_var("AWS_ENDPOINT_URL").is_some_and(|v| !v.is_empty()) {
+        if uses_profile && vars.get("AWS_ENDPOINT_URL").is_some_and(|v| !v.is_empty()) {
             return Err(Error::InvalidInput(PROFILE_ENDPOINT_REFUSED.into()));
         }
-        let mut builder = match vars {
-            Vars::Env => AmazonS3Builder::from_env(),
-            Vars::Map { .. } => vars
-                .config_entries::<AmazonS3ConfigKey>("AWS_")
-                .into_iter()
-                .fold(AmazonS3Builder::new(), |b, (k, v)| b.with_config(k, v)),
-        }
-        .with_bucket_name(bucket);
-        for (key, value) in default_timeouts(vars, "AWS_") {
-            builder = builder.with_config(AmazonS3ConfigKey::Client(key), value);
-        }
+        let mut builder = configured(vars).with_bucket_name(bucket);
 
         // The profile files are read once, and only when a setting is missing
         // from the variables: the region or the endpoint.
@@ -247,11 +236,7 @@ impl S3Backend {
         // The store reads the same setting for object calls, so writing the
         // resolved style back keeps bucket and object requests in agreement.
         let addressing = addressing_override.unwrap_or_else(|| {
-            let virtual_hosted = builder
-                .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
-                .and_then(|v| parse_bool(&v))
-                .unwrap_or(false);
-            if virtual_hosted {
+            if flag(builder.get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)) {
                 AddressingStyle::Virtual
             } else {
                 AddressingStyle::Path
@@ -291,10 +276,7 @@ impl S3Backend {
             builder = builder.with_credentials(Arc::clone(credentials));
         }
 
-        let request_payer = builder
-            .get_config_value(&AmazonS3ConfigKey::RequestPayer)
-            .and_then(|v| parse_bool(&v))
-            .unwrap_or(false);
+        let request_payer = flag(builder.get_config_value(&AmazonS3ConfigKey::RequestPayer));
         let provider_policy = Self::provider_policy(&builder);
         let client_key = |k| builder.get_config_value(&AmazonS3ConfigKey::Client(k));
         let http = BucketClient::new(Transport::read(client_key, vars), &shared.clients);
@@ -355,17 +337,14 @@ impl S3Backend {
 
     /// The setting behind `provider_policy` that `builder` holds, if any.
     fn provider_policy(builder: &AmazonS3Builder) -> Policy {
-        let value = |name: &str| {
+        if flag(builder.get_config_value(&AmazonS3ConfigKey::S3Express)) {
+            Policy::Express
+        } else if ENCRYPTION_KEYS.iter().any(|name| {
             name.parse::<AmazonS3ConfigKey>()
                 .ok()
                 .and_then(|key| builder.get_config_value(&key))
-        };
-        if value("aws_s3_express").is_some_and(|v| parse_bool(&v) == Some(true)) {
-            Policy::Express
-        } else if POLICY_KEYS
-            .iter()
-            .any(|name| *name != "aws_s3_express" && value(name).is_some())
-        {
+                .is_some()
+        }) {
             Policy::Encryption
         } else {
             Policy::None
@@ -425,7 +404,7 @@ impl S3Backend {
     /// own `S3_ENDPOINT`, then `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT` and
     /// `AWS_ENDPOINT_URL`; empty values are ignored. `None` means "no custom
     /// endpoint" — i.e. real AWS, where the IMDS credential fallback is valid.
-    pub(super) fn configured_endpoint(vars: &Vars) -> Option<String> {
+    fn configured_endpoint(vars: &Vars) -> Option<String> {
         [
             "S3_ENDPOINT",
             "AWS_ENDPOINT_URL_S3",
@@ -615,22 +594,25 @@ impl S3Backend {
 /// that only an AWS profile names is not read here (that takes file I/O).
 #[cfg(feature = "gui")]
 pub(super) fn tls(vars: &Vars) -> super::Tls {
-    let builder = match vars {
-        Vars::Env => AmazonS3Builder::from_env(),
-        Vars::Map { .. } => vars
-            .config_entries::<AmazonS3ConfigKey>("AWS_")
-            .into_iter()
-            .fold(AmazonS3Builder::new(), |b, (k, v)| b.with_config(k, v)),
-    };
+    let builder = configured(vars);
     super::Tls {
         https: !S3Backend::configured_endpoint(vars).is_some_and(|ep| super::is_plain(&ep)),
-        allow_invalid_certificates: builder
-            .get_config_value(&AmazonS3ConfigKey::Client(
-                object_store::ClientConfigKey::AllowInvalidCertificates,
-            ))
-            .and_then(|v| parse_bool(&v))
-            .unwrap_or(false),
+        allow_invalid_certificates: flag(builder.get_config_value(&AmazonS3ConfigKey::Client(
+            object_store::ClientConfigKey::AllowInvalidCertificates,
+        ))),
     }
+}
+
+/// The builder with `vars` and the crate's defaults applied; the bucket is the
+/// caller's to set.
+fn configured(vars: &Vars) -> AmazonS3Builder {
+    let start = if vars.is_env() {
+        AmazonS3Builder::from_env()
+    } else {
+        AmazonS3Builder::new()
+    };
+    vars.entries("AWS_", AmazonS3ConfigKey::Client)
+        .fold(start, |b, (k, v)| b.with_config(k, v))
 }
 
 /// Everything but unreserved characters and `/` is percent-encoded in the key

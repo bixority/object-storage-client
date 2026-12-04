@@ -2,7 +2,7 @@
 
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, default_timeouts, delete_plain, encode, error_body,
+    conditional_delete_outcome, create_failed, delete_plain, encode, error_body, read_capped,
     request_failed, send_with_retry,
 };
 #[cfg(feature = "gui")]
@@ -56,10 +56,7 @@ impl GcsBackend {
         let bucket = host.ok_or_else(|| Error::InvalidInput("Missing bucket in GCS URL".into()))?;
         let mut builder = configured(bucket, vars).with_http_connector(shared.connector());
         let base_url = base_url(vars, &builder);
-        let skip_signature = builder
-            .get_config_value(&GoogleConfigKey::SkipSignature)
-            .and_then(|v| super::parse_bool(&v))
-            .unwrap_or(false);
+        let skip_signature = super::flag(builder.get_config_value(&GoogleConfigKey::SkipSignature));
         let http = BucketClient::new(
             Transport::read(
                 |k| builder.get_config_value(&GoogleConfigKey::Client(k)),
@@ -210,7 +207,7 @@ impl GcsBackend {
             .map_err(|e| request_failed("GCS buckets.list request", e))?;
         let status = response.status();
         let listed = if status.is_success() {
-            let body = read_limited(response).await;
+            let body = read_capped(response, LIST_LIMIT).await;
             serde_json::from_slice::<serde_json::Value>(&body)
                 .is_ok_and(|v| v["items"][0]["name"].as_str() == Some(self.bucket.as_str()))
         } else {
@@ -239,36 +236,19 @@ const REWRITE_CALLS_MAX: usize = 1000;
 /// small; an emulator that ignores `maxResults` may send more.
 const LIST_LIMIT: usize = 256 * 1024;
 
-/// The first [`LIST_LIMIT`] bytes of `response`'s body, unescaped.
-async fn read_limited(mut response: reqwest::Response) -> Vec<u8> {
-    let mut body = Vec::new();
-    while body.len() < LIST_LIMIT
-        && let Ok(Some(chunk)) = response.chunk().await
-    {
-        body.extend_from_slice(&chunk);
-    }
-    body.truncate(LIST_LIMIT);
-    body
-}
-
 /// Default origin of the GCS JSON API.
 const DEFAULT_BASE_URL: &str = "https://storage.googleapis.com";
 
 /// The builder for `bucket` with `vars` and the crate's defaults applied.
 fn configured(bucket: &str, vars: &Vars) -> GoogleCloudStorageBuilder {
-    let mut builder = match vars {
-        Vars::Env => GoogleCloudStorageBuilder::from_env(),
-        Vars::Map { .. } => vars
-            .config_entries::<GoogleConfigKey>("GOOGLE_")
-            .into_iter()
-            .fold(GoogleCloudStorageBuilder::new(), |b, (k, v)| {
-                b.with_config(k, v)
-            }),
+    let start = if vars.is_env() {
+        GoogleCloudStorageBuilder::from_env()
+    } else {
+        GoogleCloudStorageBuilder::new()
     };
-    for (key, value) in default_timeouts(vars, "GOOGLE_") {
-        builder = builder.with_config(GoogleConfigKey::Client(key), value);
-    }
-    builder.with_bucket_name(bucket)
+    vars.entries("GOOGLE_", GoogleConfigKey::Client)
+        .fold(start, |b, (k, v)| b.with_config(k, v))
+        .with_bucket_name(bucket)
 }
 
 /// The JSON API origin (without a trailing slash): `GCS_BASE_URL`, else the
@@ -294,12 +274,9 @@ pub(super) fn tls(vars: &Vars) -> super::Tls {
     let builder = configured("", vars);
     super::Tls {
         https: !super::is_plain(&base_url(vars, &builder)),
-        allow_invalid_certificates: builder
-            .get_config_value(&GoogleConfigKey::Client(
-                object_store::ClientConfigKey::AllowInvalidCertificates,
-            ))
-            .and_then(|v| super::parse_bool(&v))
-            .unwrap_or(false),
+        allow_invalid_certificates: super::flag(builder.get_config_value(
+            &GoogleConfigKey::Client(object_store::ClientConfigKey::AllowInvalidCertificates),
+        )),
     }
 }
 
@@ -451,7 +428,7 @@ impl Backend for GcsBackend {
                 let text = error_body(response).await;
                 return Err(create_failed("GCS objects.rewrite", status, &text));
             }
-            let body = read_limited(response).await;
+            let body = read_capped(response, LIST_LIMIT).await;
             let answer = serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| {
                 Error::Generic("GCS objects.rewrite answered with a body that is not JSON".into())
             })?;

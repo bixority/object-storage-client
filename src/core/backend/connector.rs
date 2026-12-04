@@ -7,7 +7,7 @@
 //! that every response is safe to collect: successful bodies report a
 //! size hint that is capped, and error bodies are cut to a few KiB.
 
-use super::{Vars, parse_bool};
+use super::Vars;
 use crate::client::Error;
 use crate::codec::MAX_PREALLOC;
 use async_trait::async_trait;
@@ -187,7 +187,7 @@ pub struct Transport {
 impl Transport {
     /// The settings `get` returns for the builder's client keys.
     pub fn read(get: impl Fn(ClientConfigKey) -> Option<String>, vars: &Vars) -> Self {
-        let flag = |key| get(key).and_then(|v| parse_bool(&v)).unwrap_or(false);
+        let flag = |key| super::flag(get(key));
         Self {
             allow_http: flag(ClientConfigKey::AllowHttp),
             allow_invalid_certificates: flag(ClientConfigKey::AllowInvalidCertificates),
@@ -690,8 +690,7 @@ mod tests {
             ("AWS_DISABLE_SYSTEM_CERTIFICATES", "true"),
         ]);
         let builder = vars
-            .config_entries::<AmazonS3ConfigKey>("AWS_")
-            .into_iter()
+            .entries("AWS_", AmazonS3ConfigKey::Client)
             .fold(AmazonS3Builder::new(), |b, (k, v)| b.with_config(k, v));
         let got = Transport::read(
             |k| builder.get_config_value(&AmazonS3ConfigKey::Client(k)),

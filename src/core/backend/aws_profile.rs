@@ -23,7 +23,7 @@
 //! error: the cached credential is served and the refresh is retried after 30
 //! seconds.
 
-use super::{Vars, parse_bool};
+use super::{Vars, flag, parse_bool};
 use crate::client::{Error, Result};
 use async_trait::async_trait;
 use aws_config::Region;
@@ -479,10 +479,7 @@ impl AwsProfile {
     pub fn new(name: String, vars: &Vars) -> Self {
         let files = files(vars);
         let env_region = env_region(vars);
-        let ignore_endpoints = vars
-            .get("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
-            .and_then(|v| parse_bool(&v))
-            .unwrap_or(false);
+        let ignore_endpoints = flag(vars.get("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"));
         Self {
             credentials: Arc::new(ProfileCredentials::new(
                 name.clone(),

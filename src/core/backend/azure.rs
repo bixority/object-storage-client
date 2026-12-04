@@ -2,8 +2,8 @@
 
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
-    conditional_delete_outcome, create_failed, default_timeouts, delete_plain, error_body,
-    ms_error_code, send_signed, send_with_retry,
+    conditional_delete_outcome, create_failed, delete_plain, error_body, ms_error_code,
+    send_signed, send_with_retry,
 };
 #[cfg(feature = "gui")]
 use super::{
@@ -33,21 +33,12 @@ use url::Url;
 // connect is still pending on macOS, so it cannot be used for these.
 
 /// The first pause between two polls of a pending server-side copy.
-#[cfg(not(test))]
-const COPY_POLL_START: Duration = Duration::from_millis(250);
-#[cfg(test)]
-const COPY_POLL_START: Duration = Duration::from_millis(5);
+const COPY_POLL_START: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 250 });
 /// The longest pause between two polls; the pause doubles up to this.
-#[cfg(not(test))]
-const COPY_POLL_MAX: Duration = Duration::from_secs(4);
-#[cfg(test)]
-const COPY_POLL_MAX: Duration = Duration::from_millis(40);
+const COPY_POLL_MAX: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 4000 });
 /// How long a copy may stay pending before the call fails. The copy itself is
 /// not aborted and may still finish.
-#[cfg(not(test))]
-const COPY_WAIT_MAX: Duration = Duration::from_secs(120);
-#[cfg(test)]
-const COPY_WAIT_MAX: Duration = Duration::from_secs(1);
+const COPY_WAIT_MAX: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 120 });
 
 /// Azure backend. Retains the concrete [`MicrosoftAzure`] store so its storage
 /// credentials can be read for the `Create Container` call and for pre-signing.
@@ -81,8 +72,7 @@ struct Target {
 impl Target {
     fn read(builder: &MicrosoftAzureBuilder) -> Self {
         let get = |key: &AzureConfigKey| builder.get_config_value(key);
-        let flag =
-            |key: &AzureConfigKey| get(key).and_then(|v| super::parse_bool(&v)) == Some(true);
+        let flag = |key: &AzureConfigKey| super::flag(get(key));
         let mode = if flag(&AzureConfigKey::UseEmulator) {
             Some("AZURE_STORAGE_USE_EMULATOR")
         } else if flag(&AzureConfigKey::UseFabricEndpoint) {
@@ -93,9 +83,7 @@ impl Target {
         Self {
             account: get(&AzureConfigKey::AccountName),
             endpoint: get(&AzureConfigKey::Endpoint),
-            allow_http: get(&AzureConfigKey::Client(ClientConfigKey::AllowHttp))
-                .and_then(|v| super::parse_bool(&v))
-                .unwrap_or(false),
+            allow_http: flag(&AzureConfigKey::Client(ClientConfigKey::AllowHttp)),
             mode,
         }
     }
@@ -120,10 +108,7 @@ impl AzureBackend {
             host.ok_or_else(|| Error::InvalidInput("Missing container in Azure URL".into()))?;
         let mut builder = configured(container, vars).with_http_connector(shared.connector());
         let target = Target::read(&builder);
-        let skip_signature = builder
-            .get_config_value(&AzureConfigKey::SkipSignature)
-            .and_then(|v| super::parse_bool(&v))
-            .unwrap_or(false);
+        let skip_signature = super::flag(builder.get_config_value(&AzureConfigKey::SkipSignature));
         let customer_key = builder
             .get_config_value(&AzureConfigKey::EncryptionKey)
             .is_some();
@@ -676,19 +661,14 @@ fn listed_blob(block: &str, prefix_len: usize) -> Result<Option<ListedObject>> {
 
 /// The builder for `container` with `vars` and the crate's defaults applied.
 fn configured(container: &str, vars: &Vars) -> MicrosoftAzureBuilder {
-    let mut builder = match vars {
-        Vars::Env => MicrosoftAzureBuilder::from_env(),
-        Vars::Map { .. } => vars
-            .config_entries::<AzureConfigKey>("AZURE_")
-            .into_iter()
-            .fold(MicrosoftAzureBuilder::new(), |b, (k, v)| {
-                b.with_config(k, v)
-            }),
+    let start = if vars.is_env() {
+        MicrosoftAzureBuilder::from_env()
+    } else {
+        MicrosoftAzureBuilder::new()
     };
-    for (key, value) in default_timeouts(vars, "AZURE_") {
-        builder = builder.with_config(AzureConfigKey::Client(key), value);
-    }
-    builder.with_container_name(container)
+    vars.entries("AZURE_", AzureConfigKey::Client)
+        .fold(start, |b, (k, v)| b.with_config(k, v))
+        .with_container_name(container)
 }
 
 /// The TLS settings `vars` give an Azure store: the blob endpoint (the
@@ -696,12 +676,7 @@ fn configured(container: &str, vars: &Vars) -> MicrosoftAzureBuilder {
 #[cfg(feature = "gui")]
 pub(super) fn tls(vars: &Vars) -> super::Tls {
     let builder = configured("", vars);
-    let flag = |key: &AzureConfigKey| {
-        builder
-            .get_config_value(key)
-            .and_then(|v| super::parse_bool(&v))
-            .unwrap_or(false)
-    };
+    let flag = |key: &AzureConfigKey| super::flag(builder.get_config_value(key));
     let plain = builder
         .get_config_value(&AzureConfigKey::Endpoint)
         .map_or_else(

@@ -22,6 +22,7 @@ use object_store::client::{HttpRequest, HttpRequestBody};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
 use object_store::{ObjectMeta, ObjectStore, StaticCredentialProvider};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -76,6 +77,51 @@ impl AddressingStyle {
     }
 }
 
+/// The URLs a store targets, resolved once in [`S3Backend::with_shared`].
+struct Urls {
+    /// The endpoint path-style requests target: the configured custom endpoint
+    /// without a trailing `/`, else the regional AWS one. The AWS default
+    /// endpoint is always https, whatever `S3_ALLOW_HTTP` says: that setting is
+    /// for custom endpoints. A custom endpoint is used as configured (an
+    /// `http://` endpoint enables plain HTTP for the store, see
+    /// [`S3Backend::with_shared`]).
+    endpoint: Box<str>,
+    /// Whether `endpoint` is a configured custom endpoint rather than AWS.
+    custom: bool,
+    /// The URL of the bucket without a trailing `/`, as `object_store` forms
+    /// it: a custom endpoint is used as is in virtual-hosted style and gets the
+    /// bucket as a path otherwise; AWS gets the bucket as a subdomain in
+    /// virtual-hosted style and as a path otherwise.
+    bucket_url: Box<str>,
+}
+
+impl Urls {
+    fn resolve(
+        endpoint: Option<String>,
+        addressing: AddressingStyle,
+        bucket: &str,
+        region: &str,
+    ) -> Self {
+        let custom = endpoint.is_some();
+        let endpoint: Box<str> = endpoint.map_or_else(
+            || format!("https://s3.{region}.amazonaws.com").into(),
+            |ep| ep.trim_end_matches('/').into(),
+        );
+        let bucket_url = match (addressing, custom) {
+            (AddressingStyle::Virtual, true) => endpoint.clone(),
+            (AddressingStyle::Virtual, false) => {
+                format!("https://{bucket}.s3.{region}.amazonaws.com").into()
+            }
+            (AddressingStyle::Path, _) => format!("{endpoint}/{bucket}").into(),
+        };
+        Self {
+            endpoint,
+            custom,
+            bucket_url,
+        }
+    }
+}
+
 /// S3 backend. Retains the concrete [`AmazonS3`] store so credentials can be
 /// read for header-bound signing and `CreateBucket`, alongside the type-erased
 /// store used for generic object operations.
@@ -93,8 +139,8 @@ pub struct S3Backend {
     /// here, see [`Self::wrong_region`].
     #[cfg(feature = "gui")]
     regions: Arc<super::BucketRegions>,
-    /// The configured custom endpoint; `None` means AWS.
-    endpoint: Option<String>,
+    /// The endpoint and bucket URL, resolved once.
+    urls: Urls,
     /// How the bucket is addressed, for object and bucket requests alike.
     addressing: AddressingStyle,
     /// The client of the bucket calls, with the store's transport settings.
@@ -262,10 +308,10 @@ impl S3Backend {
             inner,
             skip_signature,
             bucket: bucket.to_string(),
+            urls: Urls::resolve(endpoint, addressing, bucket, &region),
             region,
             #[cfg(feature = "gui")]
             regions: Arc::clone(&shared.regions),
-            endpoint,
             addressing,
             http,
             request_payer,
@@ -443,15 +489,10 @@ impl S3Backend {
         Ok(Some(self.inner.credentials().get_credential().await?))
     }
 
-    /// The endpoint path-style requests target, resolved once in
-    /// [`S3Backend::new`]. The AWS default endpoint is always https, whatever
-    /// `S3_ALLOW_HTTP` says: that setting is for custom endpoints. A custom
-    /// endpoint is used as configured (an `http://` endpoint enables plain HTTP
-    /// for the store, see [`S3Backend::new`]).
-    fn endpoint(&self) -> String {
-        self.endpoint
-            .clone()
-            .unwrap_or_else(|| format!("https://s3.{}.amazonaws.com", self.region))
+    /// The endpoint path-style requests target, see [`Urls`].
+    #[cfg(any(test, feature = "gui"))]
+    fn endpoint(&self) -> &str {
+        &self.urls.endpoint
     }
 
     /// A bucket-level request (`/<bucket>`) carrying `body`, `SigV4`-signed
@@ -462,22 +503,21 @@ impl S3Backend {
     }
 
     /// The URI of the bucket (`/<bucket>`) in the addressing style of the
-    /// store.
-    fn bucket_uri(&self) -> String {
-        match (self.addressing, self.endpoint.as_deref()) {
-            // The store uses a custom endpoint as is in this mode.
-            (AddressingStyle::Virtual, Some(endpoint)) => {
-                format!("{}/", endpoint.trim_end_matches('/'))
-            }
-            (AddressingStyle::Virtual, None) => {
-                format!("https://{}.s3.{}.amazonaws.com/", self.bucket, self.region)
-            }
-            // Path-style addressing keeps the request endpoint-agnostic, which
-            // is what MinIO / SeaweedFS expect and AWS also accepts.
-            (AddressingStyle::Path, _) => {
-                format!("{}/{}", self.endpoint().trim_end_matches('/'), self.bucket)
-            }
+    /// store. Path-style addressing keeps the request endpoint-agnostic, which
+    /// is what `MinIO` / `SeaweedFS` expect and AWS also accepts.
+    fn bucket_uri(&self) -> Cow<'_, str> {
+        if self.addressing.is_virtual() {
+            Cow::Owned(format!("{}/", self.urls.bucket_url))
+        } else {
+            Cow::Borrowed(&self.urls.bucket_url)
         }
+    }
+
+    /// The header of a requester-pays store, for object and listing calls only:
+    /// bucket and account-level requests do not carry it.
+    fn payer(&self) -> Option<(&'static str, &'static str)> {
+        self.request_payer
+            .then_some(("x-amz-request-payer", "requester"))
     }
 
     /// A request to `uri` carrying `body`, `SigV4`-signed unless signing is
@@ -518,7 +558,7 @@ impl S3Backend {
     #[cfg(feature = "gui")]
     pub async fn list_buckets(&self) -> Result<Vec<String>> {
         collect_pages(|token| async move {
-            let mut uri = format!("{}/", self.endpoint().trim_end_matches('/'));
+            let mut uri = format!("{}/", self.endpoint());
             if let Some(token) = token {
                 uri = format!("{uri}?continuation-token={}", encode(&token));
             }
@@ -549,9 +589,10 @@ impl S3Backend {
             && self.provider_policy == Policy::None
             && other.provider_policy == Policy::None
             && self.region == other.region
-            && self.endpoint == other.endpoint
+            && self.urls.endpoint == other.urls.endpoint
+            && self.urls.custom == other.urls.custom
             && self.addressing == other.addressing
-            && !(self.addressing.is_virtual() && self.endpoint.is_some())
+            && !(self.addressing.is_virtual() && self.urls.custom)
             && Arc::ptr_eq(self.inner.credentials(), other.inner.credentials());
         usable.then_some(other)
     }
@@ -559,25 +600,16 @@ impl S3Backend {
     /// The URI of the object `path` in this bucket, in the addressing style of
     /// the store. The key is encoded as `object_store` encodes it.
     fn object_uri(&self, path: &ObjectPath) -> String {
-        let key = encode_key(path);
-        if self.addressing.is_virtual() {
-            // `copy_source` refused a custom endpoint in this mode.
-            format!(
-                "https://{}.s3.{}.amazonaws.com/{key}",
-                self.bucket, self.region
-            )
-        } else {
-            format!(
-                "{}/{}/{key}",
-                self.endpoint().trim_end_matches('/'),
-                self.bucket
-            )
-        }
+        // The spare room is for a few percent-encoded characters.
+        let mut uri =
+            String::with_capacity(self.urls.bucket_url.len() + 1 + path.as_ref().len() + 8);
+        uri.push_str(&self.urls.bucket_url);
+        uri.push('/');
+        uri.extend(percent_encoding::utf8_percent_encode(path.as_ref(), KEY));
+        uri
     }
 }
 
-/// The key of `path` as a URI path: everything but unreserved characters and
-/// `/` is percent-encoded, as `object_store` does for its own requests.
 /// The TLS settings `vars` give an S3 store: the endpoint [`S3Backend::with_shared`]
 /// picks from the variables, and the builder's certificate setting. An endpoint
 /// that only an AWS profile names is not read here (that takes file I/O).
@@ -601,13 +633,17 @@ pub(super) fn tls(vars: &Vars) -> super::Tls {
     }
 }
 
+/// Everything but unreserved characters and `/` is percent-encoded in the key
+/// of an object in a URI path, as `object_store` does for its own requests.
+const KEY: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'/');
+
+/// The key of `path` as a URI path, see [`KEY`].
 fn encode_key(path: &ObjectPath) -> String {
-    const KEY: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-        .remove(b'~')
-        .remove(b'/');
     percent_encoding::utf8_percent_encode(path.as_ref(), KEY).to_string()
 }
 
@@ -694,14 +730,19 @@ impl Backend for S3Backend {
         if let Some(token) = token {
             uri = format!("{uri}&continuation-token={}", encode(&token));
         }
-        let mut headers = vec![("x-amz-optional-object-attributes", "RestoreStatus")];
-        if self.request_payer {
-            headers.push(("x-amz-request-payer", "requester"));
-        }
+        let attrs = ("x-amz-optional-object-attributes", "RestoreStatus");
+        let with_payer;
+        let headers: &[_] = match self.payer() {
+            Some(payer) => {
+                with_payer = [attrs, payer];
+                &with_payer
+            }
+            None => &[attrs],
+        };
         let client = self.http.get()?;
         let response = send_with_retry(|| async {
             let request = self
-                .signed_request_with(Method::GET, &uri, Bytes::new(), &headers)
+                .signed_request_with(Method::GET, &uri, Bytes::new(), headers)
                 .await?;
             send_signed(client, request).await
         })
@@ -835,9 +876,14 @@ impl Backend for S3Backend {
     /// when a concurrent write or delete won, is [`Error::SourceChanged`], and
     /// `404` is success. Without an e-tag, with one that is no header value, or
     /// on a `501` or `NotImplemented` answer (a server without conditional
-    /// deletes) the delete is the plain one of the store. Transient failures
-    /// are retried, see [`send_with_retry`].
+    /// deletes) the delete is the plain one of the store, as it is for an S3
+    /// Express store, which has session auth only through the store. A
+    /// requester-pays store sends `x-amz-request-payer: requester`. Transient
+    /// failures are retried, see [`send_with_retry`].
     async fn delete_if_unchanged(&self, path: &ObjectPath, read: &ObjectMeta) -> Result<()> {
+        if self.provider_policy == Policy::Express {
+            return delete_plain(self.store().as_ref(), path).await;
+        }
         let Some(etag) = read
             .e_tag
             .as_deref()
@@ -846,10 +892,18 @@ impl Backend for S3Backend {
             return delete_plain(self.store().as_ref(), path).await;
         };
         let uri = self.object_uri(path);
+        let with_payer;
+        let headers: &[_] = match self.payer() {
+            Some(payer) => {
+                with_payer = [("if-match", etag), payer];
+                &with_payer
+            }
+            None => &[("if-match", etag)],
+        };
         let client = self.http.get()?;
         let response = send_with_retry(|| async {
             let request = self
-                .signed_request_with(Method::DELETE, &uri, Bytes::new(), &[("if-match", etag)])
+                .signed_request_with(Method::DELETE, &uri, Bytes::new(), headers)
                 .await?;
             send_signed(client, request).await
         })
@@ -2899,6 +2953,85 @@ mod tests {
                 .contains("if-match"),
             "{auth}"
         );
+    }
+
+    /// `delete_if_unchanged` on `bucket` against a stub, through a backend that
+    /// `extra` configures.
+    async fn conditional_delete_with(
+        bucket: &str,
+        extra: &[(&str, &str)],
+        replies: Vec<Reply>,
+    ) -> (Result<()>, Vec<Request>) {
+        let stub = serve(replies).await;
+        let mut all = vec![
+            ("S3_ENDPOINT", stub.base.as_str()),
+            ("S3_ALLOW_HTTP", "true"),
+            ("S3_REGION", "us-east-1"),
+            ("S3_ACCESS_KEY_ID", "k"),
+            ("S3_SECRET_ACCESS_KEY", "s"),
+        ];
+        all.extend_from_slice(extra);
+        let backend = S3Backend::new(Some(bucket), &Vars::from_pairs(&all), None).expect("build");
+        let (path, read) = (ObjectPath::from("a b/c"), meta(Some("\"abc\"")));
+        let result = backend.delete_if_unchanged(&path, &read).await;
+        (result, stub.requests())
+    }
+
+    #[tokio::test]
+    async fn a_virtual_hosted_conditional_delete_uses_the_custom_endpoint() {
+        let (done, requests) = conditional_delete_with(
+            "bkt",
+            &[("S3_ADDRESSING_STYLE", "virtual")],
+            vec![Reply::new(204, "")],
+        )
+        .await;
+        done.expect("delete");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].line, "DELETE /a%20b/c HTTP/1.1");
+        let headers = requests[0].headers.to_ascii_lowercase();
+        assert!(headers.contains("if-match: \"abc\""), "{headers}");
+    }
+
+    #[tokio::test]
+    async fn a_requester_pays_conditional_delete_carries_the_payer_header() {
+        let (done, requests) = conditional_delete_with(
+            "bkt",
+            &[("AWS_REQUEST_PAYER", "true")],
+            vec![Reply::new(204, "")],
+        )
+        .await;
+        done.expect("delete");
+        let headers = requests[0].headers.to_ascii_lowercase();
+        assert!(
+            headers.contains("x-amz-request-payer: requester"),
+            "{headers}"
+        );
+        assert!(headers.contains("if-match: \"abc\""), "{headers}");
+    }
+
+    /// An Express bucket deletes through the store, whose session auth the
+    /// hand-built request lacks. With signing skipped the store needs no
+    /// session, so the stub sees the store's own bulk delete, not the raw
+    /// conditional `DELETE`.
+    #[tokio::test]
+    async fn an_express_conditional_delete_falls_back_to_the_plain_delete() {
+        let (done, requests) = conditional_delete_with(
+            "bkt--use1-az4--x-s3",
+            &[("AWS_S3_EXPRESS", "true"), ("AWS_SKIP_SIGNATURE", "true")],
+            vec![delete_result()],
+        )
+        .await;
+        done.expect("delete");
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .line
+                .starts_with("POST /bkt--use1-az4--x-s3?delete"),
+            "{}",
+            requests[0].line
+        );
+        let headers = requests[0].headers.to_ascii_lowercase();
+        assert!(!headers.contains("if-match"), "{headers}");
     }
 
     #[tokio::test]

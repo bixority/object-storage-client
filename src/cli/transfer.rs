@@ -1,5 +1,6 @@
 //! `put`, `get` and `get-stream`: local files to and from the store.
 
+use super::budget::Budget;
 use super::output::{show_path, show_url};
 use super::tree::{SourceTree, destination_url};
 use super::{CliError, dir_root, to_url};
@@ -16,7 +17,6 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
-use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 
 // Read and write buffer size for local files: the local store's read chunk,
@@ -27,43 +27,8 @@ use crate::backend::FILE_BUF;
 /// Files `put -r` uploads at once.
 const FILES_IN_FLIGHT: usize = 8;
 
-/// Size from which a file counts as large for `put -r` (one upload part).
-const LARGE_FILE: u64 = 8 * 1024 * 1024;
-
-/// Permits a large file holds, so at most `FILES_IN_FLIGHT / 4` run together.
-const LARGE_FILE_WEIGHT: u32 = 4;
-
-/// Permits a file of `size` takes from a budget of `budget` permits: one for a
-/// small file, `LARGE_FILE_WEIGHT` (at most the whole budget) for a large one.
-pub(super) fn weight(size: u64, budget: usize) -> u32 {
-    if size < LARGE_FILE {
-        1
-    } else {
-        LARGE_FILE_WEIGHT.min(u32::try_from(budget).unwrap_or(u32::MAX))
-    }
-}
-
-/// Runs `job` while holding `weight` permits of `budget`. The callers' local
-/// semaphores are never closed, so acquiring cannot fail.
-pub(super) async fn run_weighted<T>(
-    budget: &Semaphore,
-    weight: u32,
-    job: impl Future<Output = T>,
-) -> T {
-    let _permit = budget.acquire_many(weight).await.ok();
-    job.await
-}
-
 /// Longest file name the common file systems accept, in bytes.
 const NAME_MAX: usize = 255;
-
-/// Wraps an I/O failure on the local source `path`.
-pub(super) fn read_err(path: &Path) -> impl Fn(std::io::Error) -> CliError {
-    |source| CliError::ReadFile {
-        path: path.display().to_string(),
-        source,
-    }
-}
 
 pub(super) async fn put<C: Codec>(
     client: &Client<C>,
@@ -71,7 +36,7 @@ pub(super) async fn put<C: Codec>(
     dst: &str,
     recursive: bool,
 ) -> Result<(), CliError> {
-    let src_metadata = fs::metadata(src).map_err(read_err(src))?;
+    let src_metadata = fs::metadata(src).map_err(|e| CliError::read_file(src, e))?;
 
     if src_metadata.is_dir() {
         if !recursive {
@@ -95,7 +60,9 @@ pub(super) async fn put<C: Codec>(
 
         let shown = show_path(src);
         outln!("Upload {shown} -> {}", show_url(&dst_url)).await?;
-        let file = tokio::fs::File::open(src).await.map_err(read_err(src))?;
+        let file = tokio::fs::File::open(src)
+            .await
+            .map_err(|e| CliError::read_file(src, e))?;
         put_file(client, file, &dst_url, shown).await?;
     }
 
@@ -180,13 +147,13 @@ fn refuse_destination_inside(src: &Path, dst_root: &url::Url) -> Result<(), CliE
     let Ok(dst) = dst_root.to_file_path() else {
         return Ok(());
     };
-    let src = fs::canonicalize(src).map_err(read_err(src))?;
-    let dst = canonicalize_lenient(&dst).map_err(read_err(&dst))?;
+    let src = fs::canonicalize(src).map_err(|e| CliError::read_file(src, e))?;
+    let dst = canonicalize_lenient(&dst).map_err(|e| CliError::read_file(&dst, e))?;
     if dst.starts_with(&src) {
-        return Err(CliError::UnsafePath {
-            path: dst.display().to_string(),
-            reason: "destination is inside the source directory",
-        });
+        return Err(CliError::unsafe_path(
+            &dst,
+            "destination is inside the source directory",
+        ));
     }
     Ok(())
 }
@@ -376,10 +343,7 @@ pub(super) async fn get<C: Codec>(
 /// depends on the codec.
 async fn download(stream: &mut ByteStream, dst: &Path) -> Result<(), CliError> {
     // Names the destination as the user gave it, also when it is a symlink.
-    let write_err = |source| CliError::WriteFile {
-        path: dst.display().to_string(),
-        source,
-    };
+    let write_err = |source| CliError::write_file(dst, source);
 
     let target = open_target(dst).await.map_err(write_err)?;
     let mut out = BufWriter::with_capacity(FILE_BUF, target.file);
@@ -475,7 +439,7 @@ async fn upload_dir_recursive<C: Codec>(
     // of at least one part buffers several parts while it uploads, so it takes
     // `LARGE_FILE_WEIGHT` of the `FILES_IN_FLIGHT` permits and only a couple of
     // them run together, which bounds memory to a few part buffers.
-    let budget = Semaphore::new(FILES_IN_FLIGHT);
+    let budget = Budget::new(FILES_IN_FLIGHT);
 
     // `try_collect` stops at the first failure: no further file is started and
     // the uploads still running are dropped, which aborts them. `main` then
@@ -499,12 +463,12 @@ async fn upload_dir_recursive<C: Codec>(
                 let source = tokio::fs::File::from_std(local.file);
                 // A regular file's mode is copied as it is on a `file://` destination.
                 let mode = cfg!(unix).then_some(local.mode);
-                run_weighted(
-                    budget,
-                    weight(size, FILES_IN_FLIGHT),
-                    put_opened(client, source, &dst_url, shown, Some(size), mode),
-                )
-                .await
+                budget
+                    .run(
+                        budget.weight(size),
+                        put_opened(client, source, &dst_url, shown, Some(size), mode),
+                    )
+                    .await
             }
         })
         .buffer_unordered(FILES_IN_FLIGHT)

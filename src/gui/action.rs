@@ -3,6 +3,7 @@
 mod close;
 mod conn;
 mod job;
+mod name;
 mod nav;
 #[cfg(test)]
 mod tests;
@@ -263,16 +264,13 @@ pub(super) fn update(state: &mut AppState, msg: Msg) -> Vec<Command> {
             }
             Action::Copy => job::transfer(state, OpKind::Copy),
             Action::Move => job::transfer(state, OpKind::Move),
-            Action::StartRename => job::start_rename(state),
-            Action::StartNewFolder => job::start_new_folder(state),
+            Action::StartRename => name::start_rename(state),
+            Action::StartNewFolder => name::start_new_folder(state),
             Action::Delete => job::delete(state),
-            Action::DialogText(text) => job::dialog_text(state, text),
+            Action::DialogText(text) => name::dialog_text(state, text),
             Action::DialogAnswer(answer) => match state.dialog {
                 Some(Dialog::Quit) => close::quit_answer(state, answer),
-                Some(Dialog::Login { .. }) if answer == Answer::Cancel => {
-                    state.dialog = None;
-                    vec![Command::CancelLogin]
-                }
+                Some(Dialog::Login { .. }) => conn::login_answer(state, answer),
                 _ => job::answer(state, answer),
             },
             Action::CancelJob => job::cancel(state),
@@ -297,7 +295,7 @@ pub(super) fn update(state: &mut AppState, msg: Msg) -> Vec<Command> {
         }) => job::progress(state, job, done, total, current),
         Msg::Event(Event::Finished { job, outcome }) => job::finished(state, job, outcome),
         Msg::Event(Event::FolderMade { side, dir, result }) => {
-            job::folder_made(state, side, dir, result)
+            name::folder_made(state, side, dir, result)
         }
         Msg::Event(Event::Connections { discovery, done }) => {
             conn::connections(state, discovery, done)

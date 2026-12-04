@@ -39,40 +39,6 @@ async fn a_dropped_target_creation_leaves_no_file() {
     assert!(left.is_empty(), "a cancelled create leaves nothing behind");
 }
 
-#[test]
-fn weight_counts_large_files_against_the_budget() {
-    assert_eq!(weight(0, 8), 1);
-    assert_eq!(weight(LARGE_FILE - 1, 8), 1);
-    assert_eq!(weight(LARGE_FILE, 8), LARGE_FILE_WEIGHT);
-    // Never more than the whole budget, or the job could not start.
-    assert_eq!(weight(LARGE_FILE, 1), 1);
-    assert_eq!(weight(LARGE_FILE, 3), 3);
-    assert_eq!(weight(u64::MAX, 8), LARGE_FILE_WEIGHT);
-}
-
-#[tokio::test(start_paused = true)]
-async fn large_jobs_share_the_budget() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let budget = Semaphore::new(8);
-    let (running, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let (budget, running, most) = (&budget, &running, &most);
-    let done = futures::stream::iter(0..8)
-        .map(|_| async move {
-            run_weighted(budget, weight(LARGE_FILE, 8), async {
-                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                most.fetch_max(now, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                running.fetch_sub(1, Ordering::SeqCst);
-            })
-            .await;
-        })
-        .buffer_unordered(8)
-        .count()
-        .await;
-    assert_eq!(done, 8);
-    assert_eq!(most.load(Ordering::SeqCst), 2);
-}
-
 /// The temp file of a destination we own is private like any other; the
 /// final mode is the destination's own.
 #[cfg(unix)]

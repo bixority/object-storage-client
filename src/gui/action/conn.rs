@@ -1,6 +1,6 @@
 //! Connection rules: choosing a panel's connection, scanning, SSO login.
 
-use super::{Command, nav};
+use super::{Answer, Command, nav};
 use crate::gui::connection::{Connection, Discovery, Login};
 use crate::gui::location::Location;
 use crate::gui::model::{AppState, Closing, Dialog, Side};
@@ -130,4 +130,14 @@ pub(super) fn login_done(
             Vec::new()
         }
     }
+}
+
+/// An answer to the login dialog: only `Cancel` does anything, and it stops
+/// the login.
+pub(super) fn login_answer(state: &mut AppState, answer: Answer) -> Vec<Command> {
+    if answer != Answer::Cancel {
+        return Vec::new();
+    }
+    state.dialog = None;
+    vec![Command::CancelLogin]
 }

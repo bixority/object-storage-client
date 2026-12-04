@@ -111,8 +111,8 @@ async fn a_large_object_takes_the_large_weight_only_when_it_is_rewritten() {
     let large = 16 * 1024 * 1024;
     let jobs = 4;
     // Three of the four permits are taken, so only a one-permit call can run.
-    let budget = Semaphore::new(jobs);
-    let held = budget.acquire_many(3).await.expect("permits");
+    let budget = Budget::new(jobs);
+    let held = budget.permits.acquire_many(3).await.expect("permits");
     let run = |url: &'static str| {
         let opts = ReencryptOptions {
             from: keys.old_id.clone(),
@@ -125,7 +125,7 @@ async fn a_large_object_takes_the_large_weight_only_when_it_is_rewritten() {
         };
         let (client, budget) = (&client, &budget);
         async move {
-            let got = reencrypt_one(client, budget, url, large, &opts, &probe, jobs);
+            let got = reencrypt_one(client, budget, url, large, &opts, &probe);
             tokio::time::timeout(Duration::from_millis(300), got).await
         }
     };

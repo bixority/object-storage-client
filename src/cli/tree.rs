@@ -2,8 +2,6 @@
 //! descriptors on Unix, and the mapping of its files to destination URLs.
 
 use super::CliError;
-#[cfg(not(unix))]
-use super::transfer::read_err;
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
@@ -62,26 +60,15 @@ const fn stat_id(st: &rustix::fs::Stat) -> FileId {
     (st.st_dev as u64, st.st_ino as u64)
 }
 
-#[cfg(unix)]
-fn io_err(path: &Path, e: rustix::io::Errno) -> CliError {
-    CliError::ReadFile {
-        path: path.display().to_string(),
-        source: e.into(),
-    }
-}
-
 /// Maps the errors `O_NOFOLLOW | O_DIRECTORY` gives for a swapped-in symlink
 /// or non-directory to a refusal, anything else to a read error.
 #[cfg(unix)]
 fn swapped_or_io(path: &Path, e: rustix::io::Errno) -> CliError {
     use rustix::io::Errno;
     if e == Errno::LOOP || e == Errno::NOTDIR {
-        CliError::UnsafePath {
-            path: path.display().to_string(),
-            reason: "path changed after the directory scan",
-        }
+        CliError::unsafe_path(path, "path changed after the directory scan")
     } else {
-        io_err(path, e)
+        CliError::read_file(path, e)
     }
 }
 
@@ -138,7 +125,7 @@ impl SourceTree {
             OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| io_err(root, e))?;
+        .map_err(|e| CliError::read_file(root, e))?;
         Ok(Self {
             root_path: root.to_path_buf(),
             root: fd,
@@ -179,10 +166,7 @@ impl SourceTree {
         use std::os::fd::{AsFd, OwnedFd};
         // The path is built only for an error.
         let shown = || self.display_path(file);
-        let changed = |reason| CliError::UnsafePath {
-            path: shown().display().to_string(),
-            reason,
-        };
+        let changed = |reason| CliError::unsafe_path(&shown(), reason);
         let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
 
         let mut parents = file.rel.components();
@@ -198,7 +182,7 @@ impl SourceTree {
             let cur = held.as_ref().map_or_else(|| self.root.as_fd(), AsFd::as_fd);
             let next = openat(cur, comp.as_os_str(), dir_flags, Mode::empty())
                 .map_err(|e| swapped_or_io(&shown(), e))?;
-            let st = rustix::fs::fstat(&next).map_err(|e| io_err(&shown(), e))?;
+            let st = rustix::fs::fstat(&next).map_err(|e| CliError::read_file(&shown(), e))?;
             if stat_id(&st) != *id {
                 return Err(changed("directory changed after the directory scan"));
             }
@@ -213,7 +197,7 @@ impl SourceTree {
             Mode::empty(),
         )
         .map_err(|e| swapped_or_io(&shown(), e))?;
-        let st = rustix::fs::fstat(&fd).map_err(|e| io_err(&shown(), e))?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| CliError::read_file(&shown(), e))?;
         if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
             return Err(changed("path is no longer a regular file"));
         }
@@ -247,17 +231,18 @@ fn scan_dir(
     use std::os::unix::ffi::OsStrExt;
 
     if dirs.len() >= MAX_TREE_DEPTH {
-        return Err(CliError::UnsafePath {
-            path: dir_path.display().to_string(),
-            reason: "directory nesting is too deep",
-        });
+        return Err(CliError::unsafe_path(
+            dir_path,
+            "directory nesting is too deep",
+        ));
     }
 
     let mut subdirs = Vec::new();
     {
-        let listing = rustix::fs::Dir::read_from(dir_fd).map_err(|e| io_err(dir_path, e))?;
+        let listing =
+            rustix::fs::Dir::read_from(dir_fd).map_err(|e| CliError::read_file(dir_path, e))?;
         for entry in listing {
-            let entry = entry.map_err(|e| io_err(dir_path, e))?;
+            let entry = entry.map_err(|e| CliError::read_file(dir_path, e))?;
             let raw = entry.file_name().to_bytes();
             if raw == b"." || raw == b".." {
                 continue;
@@ -267,7 +252,7 @@ fn scan_dir(
             // directory here and is skipped. The path is built only for an
             // error.
             let st = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| io_err(&dir_path.join(OsStr::from_bytes(raw)), e))?;
+                .map_err(|e| CliError::read_file(&dir_path.join(OsStr::from_bytes(raw)), e))?;
             match FileType::from_raw_mode(st.st_mode) {
                 FileType::Directory => subdirs.push((name.to_owned(), stat_id(&st))),
                 FileType::RegularFile => {
@@ -296,12 +281,12 @@ fn scan_dir(
             Mode::empty(),
         )
         .map_err(|e| swapped_or_io(&path, e))?;
-        let opened = stat_id(&rustix::fs::fstat(&fd).map_err(|e| io_err(&path, e))?);
+        let opened = stat_id(&rustix::fs::fstat(&fd).map_err(|e| CliError::read_file(&path, e))?);
         if opened != id {
-            return Err(CliError::UnsafePath {
-                path: path.display().to_string(),
-                reason: "directory changed during the scan",
-            });
+            return Err(CliError::unsafe_path(
+                &path,
+                "directory changed during the scan",
+            ));
         }
         rel.push(name_os);
         dirs.push(id);
@@ -342,16 +327,14 @@ impl SourceTree {
         _hook: &mut dyn FnMut(&Path),
         emit: &mut dyn FnMut(TreeFile) -> ControlFlow<()>,
     ) -> Result<(), CliError> {
-        let read_err = |path: &Path, source| CliError::ReadFile {
-            path: path.display().to_string(),
-            source,
-        };
         let mut stack = vec![self.root_path.clone()];
         while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir).map_err(|e| read_err(&dir, e))? {
-                let entry = entry.map_err(|e| read_err(&dir, e))?;
+            for entry in fs::read_dir(&dir).map_err(|e| CliError::read_file(&dir, e))? {
+                let entry = entry.map_err(|e| CliError::read_file(&dir, e))?;
                 let path = entry.path();
-                let meta = entry.metadata().map_err(|e| read_err(&path, e))?;
+                let meta = entry
+                    .metadata()
+                    .map_err(|e| CliError::read_file(&path, e))?;
                 if meta.is_dir() {
                     stack.push(path);
                 } else if meta.is_file() {
@@ -377,14 +360,14 @@ impl SourceTree {
     /// [`CliError::ReadFile`] when it cannot be opened.
     pub fn open(&self, file: &TreeFile) -> Result<OpenedFile, CliError> {
         let path = self.display_path(file);
-        let read_err = read_err(&path);
-        let opened = fs::File::open(&path).map_err(&read_err)?;
+        let read_err = |e| CliError::read_file(&path, e);
+        let opened = fs::File::open(&path).map_err(read_err)?;
         let meta = opened.metadata().map_err(read_err)?;
         if !meta.is_file() {
-            return Err(CliError::UnsafePath {
-                path: path.display().to_string(),
-                reason: "path is no longer a regular file",
-            });
+            return Err(CliError::unsafe_path(
+                &path,
+                "path is no longer a regular file",
+            ));
         }
         Ok(OpenedFile {
             file: opened,
@@ -406,10 +389,7 @@ impl SourceTree {
 /// [`CliError::UnsafePath`] for a non-normal or non-UTF-8 component, or a URL
 /// that leaves the destination prefix.
 pub(super) fn destination_url(dst_root: &url::Url, rel_path: &Path) -> Result<String, CliError> {
-    let unsafe_path = |reason| CliError::UnsafePath {
-        path: rel_path.display().to_string(),
-        reason,
-    };
+    let unsafe_path = |reason| CliError::unsafe_path(rel_path, reason);
 
     let mut components = 0;
     for component in rel_path.components() {

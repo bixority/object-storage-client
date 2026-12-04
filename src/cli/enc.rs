@@ -1,8 +1,8 @@
 //! `osc enc scan` and `osc enc reencrypt`: walk a prefix and inspect or
 //! rewrite each object, a bounded number at a time.
 
+use super::budget::Budget;
 use super::output::{out, sanitize, show_url};
-use super::transfer::{run_weighted, weight};
 use super::{CliError, keyring};
 use crate::client::Error as StorageError;
 use crate::encryption::envelope::inspect_encryption_raw;
@@ -15,7 +15,6 @@ use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use futures::{Stream, StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
-use tokio::sync::Semaphore;
 
 #[derive(Subcommand)]
 pub(super) enum EncCommand {
@@ -283,21 +282,20 @@ async fn drain<T>(
 /// permit is released before the weight is taken: holding both would deadlock.
 async fn reencrypt_one(
     client: &Client<Envelope>,
-    budget: &Semaphore,
+    budget: &Budget,
     url: &str,
     size: u64,
     opts: &ReencryptOptions,
     probe: &ReencryptOptions,
-    jobs: usize,
 ) -> Result<Reencrypted, StorageError> {
-    let weight = if opts.dry_run { 1 } else { weight(size, jobs) };
+    let weight = if opts.dry_run { 1 } else { budget.weight(size) };
     if weight > 1 {
-        let outcome = run_weighted(budget, 1, client.reencrypt(url, probe)).await;
+        let outcome = budget.run(1, client.reencrypt(url, probe)).await;
         if !matches!(outcome, Ok(Reencrypted::WouldRewrite)) {
             return outcome;
         }
     }
-    run_weighted(budget, weight, client.reencrypt(url, opts)).await
+    budget.run(weight, client.reencrypt(url, opts)).await
 }
 
 pub(super) async fn scan(
@@ -439,7 +437,7 @@ pub(super) async fn reencrypt(
 
     // A rewrite of a large object buffers several upload parts, so it draws
     // more of the `jobs` permits, as in `put -r`. A dry run uploads nothing.
-    let budget = Semaphore::new(jobs);
+    let budget = Budget::new(jobs);
     let probe = ReencryptOptions {
         dry_run: true,
         ..opts.clone()
@@ -453,7 +451,7 @@ pub(super) async fn reencrypt(
                 if size == 0 {
                     return Ok((url, Ok(Reencrypted::NotEncrypted)));
                 }
-                let outcome = reencrypt_one(client, budget, &url, size, opts, probe, jobs).await;
+                let outcome = reencrypt_one(client, budget, &url, size, opts, probe).await;
                 Ok::<_, StorageError>((url, outcome))
             }
         })

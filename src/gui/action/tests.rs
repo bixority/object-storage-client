@@ -4,6 +4,7 @@ use crate::backend::ObjectState;
 mod close;
 mod conn;
 mod jobs;
+mod name;
 mod nav;
 use crate::gui::connection::{Provider, Source};
 use crate::gui::model::{Entry, Item, MAX_ENTRIES};

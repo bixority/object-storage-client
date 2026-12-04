@@ -19,12 +19,12 @@ use super::header::{DecodeLimits, FormatError, Header};
 use super::keys::{KeyError, KeyProvider, Keyring};
 use super::suite::{DecryptError, fresh_message_material};
 use crate::backend::{Backend, MAX_PREALLOC, body_stream, into_parts};
-use crate::client::{EncryptionInfo, ObjectMetadata};
 use crate::codec::{
     ByteStream, CallerContext, Codec, Location, Resolved, Transfer, delete_unchanged_source,
     same_object, sealed,
 };
 use crate::error::{Error, Result};
+use crate::client::{EncryptionInfo, ObjectMetadata};
 use crate::upload::{UploadOptions, upload_stream};
 use crate::url::redacted;
 
@@ -161,7 +161,7 @@ impl Envelope {
         EncryptionContext::validate(None, required).map_err(|e| write_err(&e))
     }
 
-    /// Like [`CodecImpl::decode`], and the header must carry `required`.
+    /// Like [`CodecImpl::decode`](sealed::CodecImpl::decode), and the header must carry `required`.
     pub(crate) fn decode_requiring(
         &self,
         loc: Location,
@@ -174,7 +174,7 @@ impl Envelope {
         self.decode_with(dec, url, stored, None)
     }
 
-    /// Like [`CodecImpl::get_bytes`], and the header must carry `required`.
+    /// Like [`CodecImpl::get_bytes`](sealed::CodecImpl::get_bytes), and the header must carry `required`.
     pub(crate) async fn get_bytes_requiring(
         &self,
         loc: &Location,

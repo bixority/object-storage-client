@@ -354,6 +354,7 @@ fn edk_name(edk: &EncryptedDataKey) -> String {
 }
 
 /// An EDK for `ctx()` wrapped by a key with `id` and `material`.
+#[cfg(unix)]
 fn edk_for(id: &str, material: &[u8; 32]) -> EncryptedDataKey {
     RawAesKey::new(id.to_owned(), material)
         .wrap(NAMESPACE, &dek(), &ctx().serialize().expect("aad"))

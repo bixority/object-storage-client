@@ -28,10 +28,18 @@ pub struct UploadOptions {
     /// The permission bits of the local file a copy or move reads from. A new
     /// `file://` destination takes them (less the umask) instead of
     /// `0o666 & !umask`, so a streamed copy keeps a private file private.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only the Unix file writer reads it")
+    )]
     pub source_mode: Option<u32>,
     /// The local file a copy or move reads from, if any. Its permission bits
     /// are used as `source_mode` when that is `None`; they are read on a
     /// blocking thread, and only for a `file://` destination.
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "only the Unix file writer reads it")
+    )]
     pub source_path: Option<std::path::PathBuf>,
     /// The upload is a move. A `file://` destination then takes the source's
     /// bits even over a file you own, as a rename would keep them.
@@ -497,7 +505,7 @@ async fn upload_multipart(
 }
 
 /// Destinations whose next `file://` sync fails, for tests.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub static SYNC_FAULTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -562,7 +570,7 @@ mod local {
     }
 
     /// Looks at `dest`, decides the modes and creates the staging file: the
-    /// blocking first step of [`write`]. A regular file keeps its mode; a
+    /// blocking first step of [`write()`]. A regular file keeps its mode; a
     /// symlink is replaced, never followed, and counts as a new file; nothing
     /// else is touched. Returns the file, its staging guard and the mode it gets
     /// once complete.
@@ -688,6 +696,7 @@ mod local {
     }
 
     #[cfg(not(unix))]
+    #[expect(clippy::unused_async, reason = "same signature as the Unix writer")]
     pub(super) async fn write(
         _dest: PathBuf,
         _data: ByteStream,

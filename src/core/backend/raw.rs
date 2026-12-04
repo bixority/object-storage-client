@@ -418,8 +418,7 @@ impl BucketClient {
     }
 
     /// Sends the request `build` makes, built again for every attempt, with
-    /// [`send_with_retry`](super::send_with_retry) and
-    /// [`send_signed`](super::send_signed).
+    /// [`super::send_with_retry`] and [`super::send_signed`].
     ///
     /// # Errors
     ///

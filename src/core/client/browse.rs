@@ -203,6 +203,8 @@ impl DirPage {
             .collect()
     }
 
+    /// Only a Unix test makes links.
+    #[cfg(unix)]
     pub(crate) fn links(&self) -> Vec<&str> {
         self.entries
             .iter()

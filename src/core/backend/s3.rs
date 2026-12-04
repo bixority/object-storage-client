@@ -132,7 +132,7 @@ pub struct S3Backend {
     inner: Arc<AmazonS3>,
     /// When set, requests are sent unsigned (anonymous) and the credential
     /// provider is never consulted. This is what keeps a non-AWS store from
-    /// reaching for IMDS (`http://169.254.169.254`); see [`S3Backend::new`].
+    /// reaching for IMDS (`http://169.254.169.254`); see [`S3Backend::with_shared`].
     skip_signature: bool,
     bucket: String,
     /// The region, resolved once: it signs object and bucket requests alike.

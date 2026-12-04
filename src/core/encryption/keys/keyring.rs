@@ -879,7 +879,7 @@ fn check_access(path: &Path, meta: &std::fs::Metadata) -> Result<(), KeyError> {
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn check_access(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), KeyError> {
+const fn check_access(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), KeyError> {
     Ok(())
 }
 

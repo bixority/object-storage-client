@@ -86,7 +86,7 @@ impl SourceTree {
     /// # Errors
     ///
     /// As [`Self::open_root`] and [`Self::walk`].
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn scan_with_hook(
         root: &Path,
         hook: &mut dyn FnMut(&Path),
@@ -105,7 +105,7 @@ impl SourceTree {
     /// # Errors
     ///
     /// As [`Self::scan_with_hook`].
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn scan(root: &Path) -> Result<(Self, Vec<TreeFile>), CliError> {
         Self::scan_with_hook(root, &mut |_| {})
     }

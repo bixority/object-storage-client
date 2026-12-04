@@ -1,5 +1,6 @@
 use object_storage_client::{Error, ObjectStorageClient, Result, SignMethod, SignOptions};
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;

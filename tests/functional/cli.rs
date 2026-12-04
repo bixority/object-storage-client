@@ -9,7 +9,9 @@ use object_storage_client::Error;
 use object_storage_client::cli::{Cli, CliError};
 use object_storage_client::encryption::{Keyring, new_keyring, rotate_keyring};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Output;
 use tempfile::{TempDir, tempdir};
 
 /// The command without its env bindings, so an exported `OSC_KEYRING_FILE` or

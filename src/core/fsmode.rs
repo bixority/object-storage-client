@@ -38,9 +38,10 @@ impl Drop for RemoveOnDrop {
 /// It takes the path by value and cuts it down to the directory in place, so
 /// it allocates nothing. On failure the directory comes back with the error,
 /// for the message (empty if the blocking task itself failed).
-pub async fn sync_parent(mut path: PathBuf) -> Result<(), (std::io::Error, PathBuf)> {
+pub async fn sync_parent(path: PathBuf) -> Result<(), (std::io::Error, PathBuf)> {
     #[cfg(unix)]
     {
+        let mut path = path;
         if !path.pop() || path.as_os_str().is_empty() {
             path = PathBuf::from(".");
         }
@@ -61,6 +62,10 @@ pub async fn sync_parent(mut path: PathBuf) -> Result<(), (std::io::Error, PathB
 /// `/proc/self/status`, which avoids the racy set-and-restore of `umask(2)`,
 /// so it is available on Linux only: on other platforms, and where `/proc` is
 /// not mounted, this is `None`. [`umask_near`] then learns it from a probe.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(clippy::missing_const_for_fn, reason = "the body is Linux only")
+)]
 fn current_umask() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
@@ -130,6 +135,10 @@ fn nearest_dir(path: &std::path::Path) -> Option<&std::path::Path> {
 /// Whether the directory a file at `path` will be created in has a default
 /// POSIX ACL. The kernel then ignores the umask, so `/proc` cannot say what
 /// mode a new file gets and the probe must.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(clippy::missing_const_for_fn, reason = "the body is Linux only")
+)]
 fn has_default_acl(path: &std::path::Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -187,7 +196,7 @@ fn probe_umask(path: &std::path::Path) -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-fn probe_umask(_path: &std::path::Path) -> Option<u32> {
+const fn probe_umask(_path: &std::path::Path) -> Option<u32> {
     None
 }
 

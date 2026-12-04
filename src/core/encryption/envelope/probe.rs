@@ -4,7 +4,6 @@ use object_store::{Attributes, ObjectMeta};
 
 use super::read_err;
 use crate::backend::Backend;
-use crate::client::EncryptionInfo;
 use crate::codec::{Location, read_start};
 use crate::encryption::header::{
     CLASSIFY_LEN, DecodeLimits, FormatError, Header, HeaderCodec, HeaderParse,
@@ -13,6 +12,7 @@ use crate::encryption::keys::raw_aes::key_name_in;
 use crate::encryption::suite::DecryptError;
 use crate::error::Result;
 use crate::hex;
+use crate::client::EncryptionInfo;
 
 /// The `format` reported by [`EncryptionInfo`].
 const FORMAT_NAME: &str = "osc-esdk2-0478-v1";
@@ -100,8 +100,8 @@ pub async fn probe_header(
 /// [`Client::inspect_encryption`](crate::Client::<Envelope>::inspect_encryption).
 ///
 /// # Errors
-/// [`Error::NotEncrypted`] for objects that are not envelope messages,
-/// [`Error::Decryption`] for malformed headers, and storage errors.
+/// [`Error::NotEncrypted`](crate::error::Error::NotEncrypted) for objects that are not envelope messages,
+/// [`Error::Decryption`](crate::error::Error::Decryption) for malformed headers, and storage errors.
 #[cfg(feature = "cli")]
 pub async fn inspect_encryption_raw(
     client: &crate::ObjectStorageClient,

@@ -287,7 +287,7 @@ fn get_inode(metadata: &Metadata) -> u64 {
 }
 
 #[cfg(not(unix))]
-fn get_inode(_metadata: &Metadata) -> u64 {
+const fn get_inode(_metadata: &Metadata) -> u64 {
     0
 }
 

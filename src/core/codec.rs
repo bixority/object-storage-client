@@ -4,8 +4,8 @@
 //! provides implementations.
 
 use crate::backend::{Backend, MAX_PREALLOC, body_stream, into_parts};
-use crate::client::ObjectMetadata;
 use crate::error::{Error, Result};
+use crate::client::ObjectMetadata;
 use crate::upload::{UploadOptions, upload_stream};
 use crate::url::store_kind;
 use bytes::Bytes;
@@ -30,7 +30,8 @@ pub type CallerContext = BTreeMap<String, String>;
 /// A boxed stream of byte chunks.
 pub type ByteStream = BoxStream<'static, Result<Bytes>>;
 
-/// A boxed stream of listing results; see [`Client::list_stream`].
+/// A boxed stream of listing results; see
+/// [`Client::list_stream`](crate::client::Client::list_stream).
 pub(crate) type Listing<T> = BoxStream<'static, Result<T>>;
 
 pub(crate) mod sealed {
@@ -102,9 +103,9 @@ pub(crate) mod sealed {
             result: GetResult,
         ) -> impl Future<Output = Result<Bytes>> + Send;
 
-        /// Describes an object: a HEAD for [`Plain`]; for the encrypted codec,
-        /// one ranged read of the header, with `size_bytes` and `encryption` taken
-        /// from unauthenticated data.
+        /// Describes an object: a HEAD for [`Plain`](crate::Plain); for the
+        /// encrypted codec, one ranged read of the header, with `size_bytes`
+        /// and `encryption` taken from unauthenticated data.
         fn describe(
             &self,
             backend: &dyn Backend,

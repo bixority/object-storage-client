@@ -18,5 +18,6 @@ pub mod python;
 pub mod registry;
 pub mod sign;
 pub mod text;
+pub mod types;
 pub mod upload;
 pub mod url;

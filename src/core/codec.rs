@@ -5,7 +5,7 @@
 
 use crate::backend::{Backend, MAX_PREALLOC, body_stream, into_parts};
 use crate::error::{Error, Result};
-use crate::client::ObjectMetadata;
+use crate::types::ObjectMetadata;
 use crate::upload::{UploadOptions, upload_stream};
 use crate::url::store_kind;
 use bytes::Bytes;

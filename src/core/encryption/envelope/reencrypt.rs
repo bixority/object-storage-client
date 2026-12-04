@@ -8,7 +8,6 @@ use super::probe::StoredHeader;
 use super::stream::OnHeader;
 use super::{Envelope, caller_pairs, read_err};
 use crate::backend::body_stream;
-use crate::client::{ReencryptOptions, Reencrypted};
 use crate::codec::{Location, Resolved};
 use crate::encryption::context::KEY_OBJECT;
 use crate::encryption::header::Header;
@@ -16,6 +15,7 @@ use crate::encryption::keys::KeyError;
 use crate::encryption::keys::raw_aes::key_name_in;
 use crate::encryption::suite::DecryptError;
 use crate::error::{Error, Result};
+use crate::types::{ReencryptOptions, Reencrypted};
 use crate::upload::{UploadOptions, upload_stream};
 use crate::url::redacted;
 

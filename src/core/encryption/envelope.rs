@@ -24,7 +24,7 @@ use crate::codec::{
     same_object, sealed,
 };
 use crate::error::{Error, Result};
-use crate::client::{EncryptionInfo, ObjectMetadata};
+use crate::types::{EncryptionInfo, ObjectMetadata};
 use crate::upload::{UploadOptions, upload_stream};
 use crate::url::redacted;
 

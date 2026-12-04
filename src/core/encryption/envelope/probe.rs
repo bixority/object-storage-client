@@ -12,7 +12,7 @@ use crate::encryption::keys::raw_aes::key_name_in;
 use crate::encryption::suite::DecryptError;
 use crate::error::Result;
 use crate::hex;
-use crate::client::EncryptionInfo;
+use crate::types::EncryptionInfo;
 
 /// The `format` reported by [`EncryptionInfo`].
 const FORMAT_NAME: &str = "osc-esdk2-0478-v1";

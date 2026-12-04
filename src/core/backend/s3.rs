@@ -9,7 +9,7 @@ use super::{
 #[cfg(feature = "gui")]
 use super::{
     ListPage, ListedObject, ObjectState, collect_pages, encode, list_through_store, read_listing,
-    xml_blocks, xml_listing_page, xml_texts,
+    xml_elements, xml_last_text, xml_listing_page, xml_text,
 };
 use crate::client::{Error, Result};
 use crate::sign::{self, SignMethod, SignOptions};
@@ -23,6 +23,8 @@ use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
 use object_store::{ObjectMeta, ObjectStore, StaticCredentialProvider};
 use std::borrow::Cow;
+#[cfg(feature = "gui")]
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -560,7 +562,7 @@ impl S3Backend {
         collect_pages(|token| async move {
             let mut uri = format!("{}/", self.endpoint());
             if let Some(token) = token {
-                uri = format!("{uri}?continuation-token={}", encode(&token));
+                let _ = write!(uri, "?continuation-token={}", encode(&token));
             }
             let request = self.signed_request(Method::GET, &uri, Bytes::new()).await?;
             xml_listing_page(
@@ -695,7 +697,7 @@ fn object_state(class: Option<&str>, restore: Option<&str>) -> ObjectState {
     if !matches!(class, Some("GLACIER" | "DEEP_ARCHIVE")) {
         return ObjectState::Online;
     }
-    match restore.and_then(|r| xml_texts(r, "IsRestoreInProgress").pop()) {
+    match restore.and_then(|r| xml_last_text(r, "IsRestoreInProgress")) {
         Some(running) if running == "true" => ObjectState::Restoring,
         Some(_) => ObjectState::Online,
         None => ObjectState::Archived,
@@ -724,11 +726,11 @@ impl Backend for S3Backend {
         }
         let mut uri = format!("{}?list-type=2&delimiter=%2F", self.bucket_uri());
         if !dir.as_ref().is_empty() {
-            uri = format!("{uri}&prefix={}", encode(&format!("{dir}/")));
+            let _ = write!(uri, "&prefix={}", encode(&format!("{dir}/")));
         }
-        uri = format!("{uri}&max-keys={max}");
+        let _ = write!(uri, "&max-keys={max}");
         if let Some(token) = token {
-            uri = format!("{uri}&continuation-token={}", encode(&token));
+            let _ = write!(uri, "&continuation-token={}", encode(&token));
         }
         let attrs = ("x-amz-optional-object-attributes", "RestoreStatus");
         let with_payer;
@@ -754,15 +756,15 @@ impl Backend for S3Backend {
         let xml = String::from_utf8_lossy(&body);
         let bad = |what: &str, v: &str| Error::Generic(format!("S3 listing: bad {what} {v:?}"));
         let mut objects = Vec::new();
-        for block in xml_blocks(&xml, "Contents") {
-            let text = |tag| xml_texts(block, tag).into_iter().next();
+        for block in xml_elements(&xml, "Contents") {
+            let text = |tag| xml_text(block, tag);
             let (Some(key), Some(size), Some(modified)) =
                 (text("Key"), text("Size"), text("LastModified"))
             else {
                 continue;
             };
-            let class = text("StorageClass");
-            let restore = xml_blocks(block, "RestoreStatus").into_iter().next();
+            let class = text("StorageClass").map(Cow::into_owned);
+            let restore = xml_elements(block, "RestoreStatus").next();
             objects.push(ListedObject {
                 location: ObjectPath::parse(&key).map_err(object_store::Error::from)?,
                 size: size.parse().map_err(|_| bad("Size", &size))?,
@@ -773,15 +775,14 @@ impl Backend for S3Backend {
                 class,
             });
         }
-        let prefixes = xml_blocks(&xml, "CommonPrefixes")
-            .into_iter()
-            .filter_map(|block| xml_texts(block, "Prefix").pop())
+        let prefixes = xml_elements(&xml, "CommonPrefixes")
+            .filter_map(|block| xml_last_text(block, "Prefix"))
             .map(|p| ObjectPath::parse(p).map_err(object_store::Error::from))
             .collect::<std::result::Result<_, _>>()?;
-        let truncated = xml_texts(&xml, "IsTruncated").pop().as_deref() == Some("true");
-        let next = xml_texts(&xml, "NextContinuationToken")
-            .pop()
-            .filter(|t| truncated && !t.is_empty());
+        let truncated = xml_last_text(&xml, "IsTruncated").as_deref() == Some("true");
+        let next = xml_last_text(&xml, "NextContinuationToken")
+            .filter(|t| truncated && !t.is_empty())
+            .map(Cow::into_owned);
         Ok(ListPage {
             prefixes,
             objects,

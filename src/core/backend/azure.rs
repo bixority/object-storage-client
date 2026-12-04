@@ -7,8 +7,8 @@ use super::{
 };
 #[cfg(feature = "gui")]
 use super::{
-    ListPage, ListedObject, ObjectState, collect_pages, encode, read_listing, xml_blocks,
-    xml_listing_page, xml_texts,
+    ListPage, ListedObject, ObjectState, collect_pages, encode, read_listing, xml_elements,
+    xml_last_text, xml_listing_page, xml_text,
 };
 use crate::client::{Error, Result};
 use http::Method;
@@ -20,6 +20,10 @@ use object_store::client::{HttpRequest, HttpRequestBody};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
 use object_store::{ObjectMeta, ObjectStore};
+#[cfg(feature = "gui")]
+use std::borrow::Cow;
+#[cfg(feature = "gui")]
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -228,7 +232,7 @@ impl AzureBackend {
             let (account, endpoint) = self.account_and_endpoint()?;
             let mut uri = format!("{}/?comp=list", endpoint.trim_end_matches('/'));
             if let Some(marker) = marker {
-                uri = format!("{uri}&marker={}", encode(&marker));
+                let _ = write!(uri, "&marker={}", encode(&marker));
             }
             let request = self
                 .signed_request(Method::GET, &uri, &account, &[])
@@ -397,10 +401,10 @@ impl Backend for AzureBackend {
             self.container
         );
         if !prefix.is_empty() {
-            uri = format!("{uri}&prefix={}", encode(&prefix));
+            let _ = write!(uri, "&prefix={}", encode(&prefix));
         }
         if let Some(token) = token {
-            uri = format!("{uri}&marker={}", encode(&token));
+            let _ = write!(uri, "&marker={}", encode(&token));
         }
         let client = self.http.get()?;
         let response = send_with_retry(|| async {
@@ -413,57 +417,16 @@ impl Backend for AzureBackend {
         let body = read_listing(response, "Azure List Blobs").await?;
         let xml = String::from_utf8_lossy(&body);
         let invalid = |e: object_store::path::Error| object_store::Error::from(e);
-        let mut objects = Vec::new();
-        for block in xml_blocks(&xml, "Blob") {
-            let Some(name) = xml_texts(block, "Name").into_iter().next() else {
-                continue;
-            };
-            let props = xml_blocks(block, "Properties")
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let text = |tag| xml_texts(props, tag).into_iter().next();
-            if text("ResourceType").as_deref() == Some("directory") || name.len() <= prefix.len() {
-                continue;
-            }
-            let bad =
-                |what: &str, v: &str| Error::Generic(format!("Azure listing: bad {what} {v:?}"));
-            let (Some(size), Some(modified)) = (text("Content-Length"), text("Last-Modified"))
-            else {
-                return Err(Error::Generic(
-                    "Azure listing: a blob has no properties".into(),
-                ));
-            };
-            let class = text("AccessTier");
-            let state = if text("ArchiveStatus").is_some_and(|s| s.starts_with("rehydrate-pending"))
-            {
-                ObjectState::Restoring
-            } else if class.as_deref() == Some("Archive") {
-                ObjectState::Archived
-            } else {
-                ObjectState::Online
-            };
-            objects.push(ListedObject {
-                location: ObjectPath::parse(&name).map_err(invalid)?,
-                size: size.parse().map_err(|_| bad("Content-Length", &size))?,
-                modified: chrono::NaiveDateTime::parse_from_str(
-                    &modified,
-                    "%a, %d %b %Y %H:%M:%S GMT",
-                )
-                .map_err(|_| bad("Last-Modified", &modified))?
-                .and_utc(),
-                state,
-                class,
-            });
-        }
-        let prefixes = xml_blocks(&xml, "BlobPrefix")
-            .into_iter()
-            .filter_map(|block| xml_texts(block, "Name").into_iter().next())
+        let objects = xml_elements(&xml, "Blob")
+            .filter_map(|block| listed_blob(block, prefix.len()).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        let prefixes = xml_elements(&xml, "BlobPrefix")
+            .filter_map(|block| xml_text(block, "Name"))
             .map(|p| ObjectPath::parse(p).map_err(invalid))
             .collect::<std::result::Result<_, _>>()?;
-        let next = xml_texts(&xml, "NextMarker")
-            .pop()
-            .filter(|t| !t.is_empty());
+        let next = xml_last_text(&xml, "NextMarker")
+            .filter(|t| !t.is_empty())
+            .map(Cow::into_owned);
         Ok(ListPage {
             prefixes,
             objects,
@@ -672,6 +635,44 @@ impl Backend for AzureBackend {
         }
         Ok(())
     }
+}
+
+/// The object of one `<Blob>` element of a listing, or `None` for a blob that
+/// is a directory marker or the prefix itself.
+#[cfg(feature = "gui")]
+fn listed_blob(block: &str, prefix_len: usize) -> Result<Option<ListedObject>> {
+    let invalid = |e: object_store::path::Error| object_store::Error::from(e);
+    let Some(name) = xml_text(block, "Name") else {
+        return Ok(None);
+    };
+    let props = xml_elements(block, "Properties").next().unwrap_or_default();
+    let text = |tag| xml_text(props, tag);
+    if text("ResourceType").as_deref() == Some("directory") || name.len() <= prefix_len {
+        return Ok(None);
+    }
+    let bad = |what: &str, v: &str| Error::Generic(format!("Azure listing: bad {what} {v:?}"));
+    let (Some(size), Some(modified)) = (text("Content-Length"), text("Last-Modified")) else {
+        return Err(Error::Generic(
+            "Azure listing: a blob has no properties".into(),
+        ));
+    };
+    let class = text("AccessTier").map(Cow::into_owned);
+    let state = if text("ArchiveStatus").is_some_and(|s| s.starts_with("rehydrate-pending")) {
+        ObjectState::Restoring
+    } else if class.as_deref() == Some("Archive") {
+        ObjectState::Archived
+    } else {
+        ObjectState::Online
+    };
+    Ok(Some(ListedObject {
+        location: ObjectPath::parse(&name).map_err(invalid)?,
+        size: size.parse().map_err(|_| bad("Content-Length", &size))?,
+        modified: chrono::NaiveDateTime::parse_from_str(&modified, "%a, %d %b %Y %H:%M:%S GMT")
+            .map_err(|_| bad("Last-Modified", &modified))?
+            .and_utc(),
+        state,
+        class,
+    }))
 }
 
 /// The builder for `container` with `vars` and the crate's defaults applied.

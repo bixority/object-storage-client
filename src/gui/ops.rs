@@ -327,18 +327,19 @@ async fn expand_folder<C: Codec>(
             return Err(PlanError::TooMany);
         }
         let full = format!("{name}/{rel}");
-        match src.child_object(&rel).zip(dst.child_object(&rel)) {
-            Some((src, dst)) => items.push(Item::Transfer {
-                src,
-                dst,
+        if Location::valid_rel(&rel) {
+            items.push(Item::Transfer {
+                src: src.child_object_unchecked(&rel),
+                dst: dst.child_object_unchecked(&rel),
                 rel: full,
                 size,
                 exists: None,
-            }),
-            None => failures.push(Failure {
+            });
+        } else {
+            failures.push(Failure {
                 name: display::text(&full),
                 error: INVALID_NAME.to_owned(),
-            }),
+            });
         }
     }
     Ok(items)

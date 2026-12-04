@@ -15,6 +15,8 @@ use object_store::gcp::{GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleCon
 use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
 use object_store::{ObjectMeta, ObjectStore};
+#[cfg(feature = "gui")]
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
@@ -148,7 +150,7 @@ impl GcsBackend {
                     encode(project)
                 );
                 if let Some(token) = token {
-                    uri = format!("{uri}&pageToken={}", encode(&token));
+                    let _ = write!(uri, "&pageToken={}", encode(&token));
                 }
                 let response = with_bearer(self.http.get()?.get(uri), &self.base_url, bearer)
                     .send()

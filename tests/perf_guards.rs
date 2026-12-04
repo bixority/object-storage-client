@@ -1,5 +1,6 @@
 //! Deterministic performance guards: allocation counts and peak heap of the
-//! public streaming paths on `file://`, measured with a counting allocator
+//! public streaming paths on `file://` (and a listing over a local HTTP
+//! stub server), measured with a counting allocator
 //! that is installed in this test binary only.
 //!
 //! Ceilings are the numbers measured at the time of writing (release and
@@ -295,5 +296,89 @@ fn many_small_objects_cost_a_bounded_number_of_allocations() {
         at_most("plain small objects allocs", plain_use.allocs, 90 * n);
         at_most("enc small objects allocs", enc_use.allocs, 175 * n);
         at_most("small objects peak", enc_use.peak_above_base, 4 * MIB);
+    });
+}
+
+/// A canned `ListObjectsV2` page of `n` objects.
+#[cfg(all(feature = "gui", feature = "s3"))]
+fn s3_page(n: usize) -> String {
+    use std::fmt::Write as _;
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>\
+         <Name>guard</Name><IsTruncated>false</IsTruncated>",
+    );
+    for i in 0..n {
+        let _ = write!(
+            xml,
+            "<Contents><Key>object-{i:05}.bin</Key>\
+             <LastModified>2026-01-02T03:04:05.000Z</LastModified>\
+             <ETag>&quot;d41d8cd98f00b204e9800998ecf8427e&quot;</ETag>\
+             <Size>{i}</Size><StorageClass>STANDARD</StorageClass></Contents>"
+        );
+    }
+    xml.push_str("</ListBucketResult>");
+    xml
+}
+
+/// Serves `body` to every request on a local port until the runtime ends.
+#[cfg(all(feature = "gui", feature = "s3"))]
+async fn serve_listing(body: String) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut buf = [0_u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let _ = socket.write_all(&reply).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+#[cfg(all(feature = "gui", feature = "s3"))]
+#[test]
+fn listing_a_page_allocates_a_bounded_number_per_entry() {
+    use object_storage_client::gui::{location::Location, ops::list_page};
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = 1000;
+    runtime().block_on(async {
+        let port = serve_listing(s3_page(n)).await;
+        let client = ObjectStorageClient::with_vars(std::collections::HashMap::from([
+            ("S3_ENDPOINT".into(), format!("http://127.0.0.1:{port}")),
+            ("S3_REGION".into(), "us-east-1".into()),
+            ("S3_ACCESS_KEY_ID".into(), "guard".into()),
+            ("S3_SECRET_ACCESS_KEY".into(), "guard-secret".into()),
+            ("S3_ALLOW_HTTP".into(), "true".into()),
+        ]));
+        let dir = Location::parse("s3://guard/").expect("location");
+        // Warm the signer and the client, so the count is the page.
+        list_page(&client, &dir, None).await.expect("warm-up");
+        let (page, used) = measure(async || list_page(&client, &dir, None).await).await;
+        assert_eq!(page.expect("page").entries.len(), n);
+        show("list_page of 1000 S3 entries", &used);
+        // Measured: about 3.2 allocations per entry (the key, the path and the
+        // class); parsing allocated about 35 per entry before it borrowed.
+        at_most("S3 listing allocs", used.allocs, 5 * n);
     });
 }

@@ -424,7 +424,7 @@ pub(super) fn destination_url(dst_root_url: &str, rel_path: &Path) -> Result<Str
     if segments.is_empty() {
         return Err(unsafe_path("path is empty"));
     }
-    let dst_url = crate::registry::child_url(dst_root_url, segments);
+    let dst_url = crate::registry::child_url(dst_root_url, segments.iter().copied());
 
     let root = url::Url::parse(dst_root_url).map_err(|_| unsafe_path("invalid destination"))?;
     let parsed = url::Url::parse(&dst_url).map_err(|_| unsafe_path("invalid destination"))?;

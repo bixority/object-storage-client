@@ -1,7 +1,9 @@
 //! The GUI's address model: always a folder URL.
 
 use super::display;
-use crate::registry::{child_url, is_bucket_scheme, origin, parse_url, provider_root};
+use crate::registry::{
+    child_url, child_url_reserving, is_bucket_scheme, origin, parse_url, provider_root,
+};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
@@ -109,7 +111,9 @@ impl Location {
         }
         // Built on the path, so it cannot fail: the segment is percent-encoded.
         let mut url = self.url.clone();
-        url.set_path(&format!("{}/", child_url(self.url.path(), [name])));
+        let mut path = child_url_reserving(self.url.path(), [name], 1);
+        path.push('/');
+        url.set_path(&path);
         Some(Self { url })
     }
 
@@ -117,9 +121,19 @@ impl Location {
     /// `None` when any `/`-separated segment is empty, `.` or `..`.
     #[must_use]
     pub fn child_object(&self, name: &str) -> Option<String> {
-        name.split('/')
-            .all(plain_segment)
-            .then(|| child_url(self.as_str(), name.split('/')))
+        Self::valid_rel(name).then(|| child_url(self.as_str(), name.split('/')))
+    }
+
+    /// Whether every `/`-separated segment of `rel` is plain, that is, whether
+    /// [`Self::child_object`] accepts it.
+    pub(crate) fn valid_rel(rel: &str) -> bool {
+        rel.split('/').all(plain_segment)
+    }
+
+    /// [`Self::child_object`] for a `rel` that [`Self::valid_rel`] accepted.
+    pub(crate) fn child_object_unchecked(&self, rel: &str) -> String {
+        debug_assert!(Self::valid_rel(rel));
+        child_url(self.as_str(), rel.split('/'))
     }
 
     /// The origin and percent-decoded path, so `(` and `%28` compare equal.

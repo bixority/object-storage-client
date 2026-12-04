@@ -48,6 +48,8 @@ use object_store::signer::Signer;
 use object_store::{ClientConfigKey, ObjectMeta, ObjectStore, ObjectStoreExt};
 #[cfg(feature = "gui")]
 pub use s3::{PROFILE_ENDPOINT_REFUSED, S3Backend};
+#[cfg(feature = "gui")]
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::str::FromStr;
@@ -781,7 +783,9 @@ async fn xml_listing_page(
 ) -> Result<(Vec<String>, Option<String>)> {
     let body = read_listing(send_signed(http, request).await?, what).await?;
     let xml = String::from_utf8_lossy(&body);
-    let next = xml_texts(&xml, next_tag).pop().filter(|t| !t.is_empty());
+    let next = xml_last_text(&xml, next_tag)
+        .filter(|t| !t.is_empty())
+        .map(Cow::into_owned);
     Ok((xml_texts(&xml, "Name"), next))
 }
 
@@ -815,10 +819,53 @@ where
 }
 
 /// `text` as one path segment or query value: everything but unreserved
-/// characters is percent-encoded.
+/// characters is percent-encoded. The result only formats; it holds no copy.
 #[cfg(any(feature = "gcs", all(feature = "azure", feature = "gui")))]
-pub fn encode(text: &str) -> String {
-    percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC).to_string()
+pub fn encode(text: &str) -> percent_encoding::PercentEncode<'_> {
+    percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC)
+}
+
+/// The byte range of the first `<tag>` (or `</tag>` when `closing`) in `xml`.
+/// Searches for the tag name, then checks the bytes around it, so it skips
+/// ahead without building the pattern.
+#[cfg(feature = "gui")]
+fn find_tag(xml: &str, tag: &str, closing: bool) -> Option<(usize, usize)> {
+    let lead = if closing { "</" } else { "<" };
+    let bytes = xml.as_bytes();
+    xml.match_indices(tag).find_map(|(at, _)| {
+        let start = at.checked_sub(lead.len())?;
+        let end = at + tag.len();
+        (bytes.get(start..at) == Some(lead.as_bytes()) && bytes.get(end) == Some(&b'>'))
+            .then_some((start, end + 1))
+    })
+}
+
+/// The inner text of every `<tag>` element of `xml` (one without attributes),
+/// in document order, entities not resolved. An element that is not closed
+/// ends the scan. Nothing is copied.
+#[cfg(feature = "gui")]
+fn xml_elements<'a>(xml: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    let mut rest = xml;
+    std::iter::from_fn(move || {
+        let (_, open_end) = find_tag(rest, tag, false)?;
+        let after = &rest[open_end..];
+        let (close_at, close_end) = find_tag(after, tag, true)?;
+        rest = &after[close_end..];
+        Some(&after[..close_at])
+    })
+}
+
+/// The text of the first `<tag>` element of `xml`, with entities resolved.
+/// Borrowed unless an entity had to be resolved.
+#[cfg(feature = "gui")]
+fn xml_text<'a>(xml: &'a str, tag: &'a str) -> Option<Cow<'a, str>> {
+    xml_elements(xml, tag).next().map(xml_unescape)
+}
+
+/// The text of the last `<tag>` element of `xml`, with entities resolved.
+#[cfg(feature = "gui")]
+fn xml_last_text<'a>(xml: &'a str, tag: &'a str) -> Option<Cow<'a, str>> {
+    xml_elements(xml, tag).last().map(xml_unescape)
 }
 
 /// The text of every `<tag>` element of `xml` (one without attributes), in
@@ -826,40 +873,19 @@ pub fn encode(text: &str) -> String {
 /// element (`<tag />`) has no text and is skipped.
 #[cfg(feature = "gui")]
 fn xml_texts(xml: &str, tag: &str) -> Vec<String> {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-    let mut texts = Vec::new();
-    let mut rest = xml;
-    while let Some((_, after)) = rest.split_once(&open) {
-        let Some((text, tail)) = after.split_once(&close) else {
-            break;
-        };
-        texts.push(xml_unescape(text));
-        rest = tail;
-    }
-    texts
-}
-
-/// The inner text of every `<tag>` element of `xml` (one without attributes),
-/// in document order, entities not resolved.
-#[cfg(feature = "gui")]
-fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
-    let mut blocks = Vec::new();
-    let mut rest = xml;
-    while let Some((_, after)) = rest.split_once(&open) {
-        let Some((block, tail)) = after.split_once(&close) else {
-            break;
-        };
-        blocks.push(block);
-        rest = tail;
-    }
-    blocks
+    xml_elements(xml, tag)
+        .map(|t| xml_unescape(t).into_owned())
+        .collect()
 }
 
 /// `text` with `&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;` and numeric
-/// character references resolved; any other `&` is kept.
+/// character references resolved; any other `&` is kept. Borrowed when `text`
+/// has no `&`.
 #[cfg(feature = "gui")]
-fn xml_unescape(text: &str) -> String {
+fn xml_unescape(text: &str) -> Cow<'_, str> {
+    if !text.contains('&') {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some((before, after)) = rest.split_once('&') {
@@ -890,7 +916,7 @@ fn xml_unescape(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// The plain, unconditional delete of `path`; an object that is gone is fine.
@@ -1133,6 +1159,41 @@ mod tests {
         assert_eq!(
             xml_texts("<NextMarker />", "NextMarker"),
             Vec::<String>::new()
+        );
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn xml_lookups_borrow_unless_an_entity_is_resolved() {
+        let xml = "<a><Key>plain</Key><Key>x&amp;y</Key><Keyed>no</Keyed></a>";
+        assert!(matches!(xml_text(xml, "Key"), Some(Cow::Borrowed("plain"))));
+        assert_eq!(xml_last_text(xml, "Key").as_deref(), Some("x&y"));
+        assert_eq!(xml_text(xml, "Keyed").as_deref(), Some("no"));
+        assert_eq!(
+            xml_elements(xml, "Key").collect::<Vec<_>>(),
+            ["plain", "x&amp;y"]
+        );
+        assert_eq!(
+            xml_text("<Key>éSize</Key><Size>1</Size>", "Size").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            xml_text("<Name>日本Name</Name>", "Name").as_deref(),
+            Some("日本Name")
+        );
+        assert_eq!(
+            xml_text("<Name>😀Name</Name>", "Name").as_deref(),
+            Some("😀Name")
+        );
+        assert!(xml_text(xml, "Missing").is_none());
+        assert!(xml_text("<Key>cut", "Key").is_none());
+        assert_eq!(
+            xml_text("<Keyed>no</Keyed><Key>yes</Key>", "Key").as_deref(),
+            Some("yes")
+        );
+        assert_eq!(
+            xml_elements("<Key>a</Keyed></Key>", "Key").collect::<Vec<_>>(),
+            ["a</Keyed>"]
         );
     }
 

@@ -54,13 +54,40 @@ pub const URL_PATH_SEGMENTS: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b
 /// `dir` (ending in `/`) followed by each segment percent-encoded with
 /// [`URL_PATH_SEGMENTS`] and joined by `/`.
 #[cfg_attr(not(feature = "cli"), allow(dead_code))]
-pub fn child_url<'a>(dir: &str, segments: impl IntoIterator<Item = &'a str>) -> String {
+pub fn child_url<'a, I>(dir: &str, segments: I) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
+{
+    child_url_reserving(dir, segments, 0)
+}
+
+/// [`child_url`] in a `String` with room for `extra` more bytes. The capacity
+/// is exact, so a URL that is kept (as in a plan of many items) holds no slack.
+pub fn child_url_reserving<'a, I>(dir: &str, segments: I, extra: usize) -> String
+where
+    I: IntoIterator<Item = &'a str>,
+    I::IntoIter: Clone,
+{
     debug_assert!(dir.ends_with('/'), "directory URL must end in `/`: {dir}");
-    let encoded: Vec<String> = segments
-        .into_iter()
-        .map(|s| utf8_percent_encode(s, URL_PATH_SEGMENTS).to_string())
-        .collect();
-    format!("{dir}{}", encoded.join("/"))
+    let segments = segments.into_iter();
+    // One pass to size the string, so the build is a single allocation.
+    let mut size = dir.len() + extra;
+    for (i, segment) in segments.clone().enumerate() {
+        size += usize::from(i > 0)
+            + utf8_percent_encode(segment, URL_PATH_SEGMENTS)
+                .map(str::len)
+                .sum::<usize>();
+    }
+    let mut url = String::with_capacity(size);
+    url.push_str(dir);
+    for (i, segment) in segments.enumerate() {
+        if i > 0 {
+            url.push('/');
+        }
+        url.extend(utf8_percent_encode(segment, URL_PATH_SEGMENTS));
+    }
+    url
 }
 
 /// How many backends a registry keeps. An application that addresses many

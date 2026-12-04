@@ -6,7 +6,7 @@
 use super::Backend;
 #[cfg(feature = "gui")]
 use super::{ListPage, ListedObject};
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};

@@ -4,7 +4,7 @@
 //! fall back to the [`Backend`] trait's "unsupported" defaults.
 
 use super::{Backend, BucketClient, READ_TIMEOUT, Shared, Transport, request_failed};
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use object_store::http::HttpBuilder;
 use object_store::path::Path as ObjectPath;
 use object_store::{ClientOptions, ObjectStore};

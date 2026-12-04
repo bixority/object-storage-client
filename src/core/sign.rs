@@ -9,7 +9,7 @@
 //! with a 403 signature mismatch — pushing size/type enforcement down to the
 //! object store.
 
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use aws_credential_types::Credentials;
 use aws_sigv4::http_request::{
     PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation, SigningSettings,

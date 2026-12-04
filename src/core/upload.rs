@@ -1,8 +1,8 @@
 //! Streaming uploads: one `put` for small input, bounded multipart otherwise.
 
 use crate::backend::Backend;
-use crate::client::{Error, Result};
 use crate::codec::ByteStream;
+use crate::error::{Error, Result};
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
 use object_store::{
@@ -508,7 +508,7 @@ pub static SYNC_FAULTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
 mod local {
     use super::{ByteStream, Guard, Result, UploadOptions};
     #[cfg(unix)]
-    use crate::client::Error;
+    use crate::error::Error;
     #[cfg(unix)]
     use crate::fsmode::{self, RemoveOnDrop};
     #[cfg(unix)]
@@ -703,7 +703,7 @@ mod local {
 mod tests {
     use super::*;
     use crate::backend::TestBackend;
-    use crate::client::Error;
+    use crate::error::Error;
     use async_trait::async_trait;
     use futures::stream;
     use object_store::memory::InMemory;

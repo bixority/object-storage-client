@@ -9,7 +9,7 @@
 //! in place, as `LocalFileSystem` without automatic cleanup does.
 
 use crate::backend::is_listed_name;
-use crate::client::{ERROR_PATH_CAP, ERROR_SOURCE_CAP, Error, Result};
+use crate::error::{ERROR_PATH_CAP, ERROR_SOURCE_CAP, Error, Result};
 use object_store::path::Path as ObjectPath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

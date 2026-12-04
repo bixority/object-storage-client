@@ -10,6 +10,7 @@ pub mod client;
 pub mod codec;
 #[cfg(feature = "encryption")]
 pub mod encryption;
+pub mod error;
 pub mod fsmode;
 pub mod hex;
 #[cfg(feature = "python")]

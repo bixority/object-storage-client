@@ -24,7 +24,7 @@
 //! seconds.
 
 use super::{Vars, flag, parse_bool};
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use async_trait::async_trait;
 use aws_config::Region;
 use aws_config::profile::{Profile, ProfileFileCredentialsProvider, ProfileSet};

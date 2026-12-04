@@ -25,7 +25,7 @@ pub use core::encryption;
 #[cfg(feature = "python")]
 pub(crate) use core::python;
 pub use core::sign;
-pub(crate) use core::{backend, fsmode, hex, registry, text, upload};
+pub(crate) use core::{backend, error, fsmode, hex, registry, text, upload};
 
 #[cfg(feature = "encryption")]
 pub use client::EncryptedObjectStorageClient;

@@ -232,7 +232,7 @@ mod tests {
         assert!(d.len() < 300, "{}", d.len());
         let d = format!(
             "{:?}",
-            crate::client::Error::Decryption(long_binding_mismatch())
+            crate::error::Error::Decryption(long_binding_mismatch())
         );
         assert!(d.len() < 300, "{}", d.len());
     }

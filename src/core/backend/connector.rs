@@ -8,8 +8,8 @@
 //! size hint that is capped, and error bodies are cut to a few KiB.
 
 use super::Vars;
-use crate::client::Error;
 use crate::codec::MAX_PREALLOC;
+use crate::error::Error;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -217,7 +217,7 @@ impl Transport {
     /// request 30, whatever timeouts the store has. It does not follow
     /// redirects: a signed request is never re-sent elsewhere, so a 3xx is an
     /// error.
-    fn client(&self) -> crate::client::Result<reqwest::Client> {
+    fn client(&self) -> crate::error::Result<reqwest::Client> {
         let failed =
             |e: reqwest::Error| Error::Generic(format!("HTTP client: {}", e.without_url()));
         let mut builder = reqwest::Client::builder()
@@ -270,7 +270,7 @@ impl Transport {
 ///
 /// Returns [`Error::Generic`] if the client cannot be built.
 #[cfg(feature = "gui")]
-pub fn http_client(allow_http: bool) -> crate::client::Result<reqwest::Client> {
+pub fn http_client(allow_http: bool) -> crate::error::Result<reqwest::Client> {
     Transport {
         allow_http,
         ..Transport::default()
@@ -313,10 +313,10 @@ impl BucketClient {
     pub async fn send_retrying<F, Fut>(
         &self,
         mut build: F,
-    ) -> crate::client::Result<reqwest::Response>
+    ) -> crate::error::Result<reqwest::Response>
     where
         F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = crate::client::Result<HttpRequest>>,
+        Fut: std::future::Future<Output = crate::error::Result<HttpRequest>>,
     {
         let client = self.get()?;
         super::send_with_retry(|| {
@@ -332,7 +332,7 @@ impl BucketClient {
     ///
     /// Returns [`Error::Generic`] if the client cannot be built: an invalid
     /// proxy URL or certificate, or TLS or resolver initialisation fails.
-    pub fn get(&self) -> crate::client::Result<&reqwest::Client> {
+    pub fn get(&self) -> crate::error::Result<&reqwest::Client> {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }

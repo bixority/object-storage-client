@@ -1,7 +1,7 @@
 //! Shared backend cache and HTTP client used by every [`Client`](crate::Client).
 
 use crate::backend::{self, AwsProfile, Backend, Shared, Vars};
-use crate::client::{ERROR_SOURCE_CAP, Error, Result};
+use crate::error::{ERROR_SOURCE_CAP, Error, Result};
 use object_store::path::Path as ObjectPath;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use std::collections::HashMap;

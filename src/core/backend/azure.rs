@@ -9,7 +9,7 @@ use super::{
     ListPage, ListedObject, ObjectState, collect_pages, encode, read_listing, xml_elements,
     xml_last_text, xml_listing_page, xml_text,
 };
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use http::Method;
 #[cfg(feature = "gui")]
 use object_store::ClientConfigKey;

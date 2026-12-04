@@ -26,7 +26,7 @@ mod s3;
 #[cfg(test)]
 pub mod stub;
 
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use crate::sign::{SignMethod, SignOptions};
 pub use aws_profile::AwsProfile;
 #[cfg(feature = "gui")]
@@ -637,7 +637,7 @@ pub async fn bucket_exists_from_response(
 /// answered with `status` and the error text `text`. An archived object is
 /// [`Error::Archived`], HTTP 401 and 403 are [`Error::Denied`], every other status [`Error::Generic`].
 pub fn create_failed(what: &str, status: reqwest::StatusCode, text: &str) -> Error {
-    crate::client::archived(status.as_u16(), text, text).unwrap_or_else(|| {
+    crate::error::archived(status.as_u16(), text, text).unwrap_or_else(|| {
         if matches!(status.as_u16(), 401 | 403) {
             Error::Denied(format!("{what} was denied (HTTP {status}): {text}"))
         } else {

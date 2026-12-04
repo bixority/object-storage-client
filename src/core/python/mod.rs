@@ -5,8 +5,8 @@ mod client;
 mod encryption;
 mod stream;
 
-use crate::client::Error;
 use crate::encryption::keys::KeyError;
+use crate::error::Error;
 use encryption::{DecryptionError, EncryptionError, NotEncryptedError, UnknownKeyError};
 use pyo3::exceptions::{
     PyFileNotFoundError, PyImportError, PyPermissionError, PyRuntimeError, PyValueError,

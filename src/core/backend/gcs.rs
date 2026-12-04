@@ -7,7 +7,7 @@ use super::{
 };
 #[cfg(feature = "gui")]
 use super::{collect_pages, read_listing};
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use crate::sign::{SignMethod, SignOptions};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};

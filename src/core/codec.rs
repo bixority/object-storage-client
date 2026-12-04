@@ -4,7 +4,8 @@
 //! provides implementations.
 
 use crate::backend::{Backend, Family, body_stream, into_parts, read_prefix};
-use crate::client::{Error, ObjectMetadata, Result};
+use crate::client::ObjectMetadata;
+use crate::error::{Error, Result};
 use crate::upload::{UploadOptions, upload_stream};
 use bytes::Bytes;
 use futures::StreamExt;

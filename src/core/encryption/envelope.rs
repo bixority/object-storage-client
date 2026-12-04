@@ -19,11 +19,12 @@ use super::keys::raw_aes::key_name_in;
 use super::keys::{KeyError, KeyProvider, Keyring};
 use super::suite::{DecryptError, fresh_message_material};
 use crate::backend::{Backend, body_stream, into_parts};
-use crate::client::{EncryptionInfo, Error, ObjectMetadata, ReencryptOptions, Reencrypted, Result};
+use crate::client::{EncryptionInfo, ObjectMetadata, ReencryptOptions, Reencrypted};
 use crate::codec::{
     ByteStream, CallerContext, Codec, Location, MAX_PREALLOC, Resolved, Transfer,
     delete_unchanged_source, read_start, redacted, same_object, sealed,
 };
+use crate::error::{Error, Result};
 use crate::hex;
 use crate::upload::{UploadOptions, upload_stream};
 

@@ -11,7 +11,7 @@ use super::{
     ListPage, ListedObject, ObjectState, collect_pages, encode, list_through_store, read_listing,
     xml_elements, xml_last_text, xml_listing_page, xml_text,
 };
-use crate::client::{Error, Result};
+use crate::error::{Error, Result};
 use crate::sign::{self, SignMethod, SignOptions};
 use bytes::Bytes;
 use http::Method;

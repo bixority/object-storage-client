@@ -2,7 +2,7 @@ use crate::backend::{Backend, body_stream};
 use crate::codec::{ByteStream, CallerContext, Codec, Location, Plain, Resolved, same_name};
 #[cfg(feature = "encryption")]
 use crate::encryption::{EncryptionConfig, Envelope};
-use crate::registry::{StoreRegistry, object_path, origin, parse_url};
+use crate::registry::{StoreRegistry, object_path, origin, parse_url, parse_url_form};
 use crate::sign::{MAX_PRESIGN_EXPIRY, SignMethod, SignOptions};
 use crate::text;
 use crate::upload::{UploadOptions, put_bytes, upload_stream};
@@ -260,8 +260,10 @@ impl<C: Codec> Client<C> {
     /// - The URL scheme is unsupported.
     /// - The URL is missing required components (e.g., bucket name for S3/GCS).
     /// - There is an error building the underlying `ObjectStore`.
+    #[cfg(test)]
     pub(crate) fn get_backend(&self, url: &Url) -> Result<(Arc<dyn Backend>, ObjectPath)> {
-        self.registry.resolve(url)
+        let path = object_path(url)?;
+        Ok((self.registry.backend(url)?, path))
     }
 
     /// Serves the origin of `url` from `store`, for unit tests.
@@ -291,7 +293,8 @@ impl<C: Codec> Client<C> {
     /// - There is an error building the underlying `ObjectStore`.
     #[doc(hidden)]
     pub fn get_store(&self, url: &Url) -> Result<(Arc<dyn ObjectStore>, ObjectPath)> {
-        let (backend, path) = self.get_backend(url)?;
+        let path = object_path(url)?;
+        let backend = self.registry.backend(url)?;
         Ok((Arc::clone(backend.store()), path))
     }
 
@@ -316,14 +319,19 @@ impl<C: Codec> Client<C> {
         Arc::as_ptr(&self.registry) as usize
     }
 
-    /// Resolves the checked `url`.
-    fn resolve_url(&self, url: Url) -> Result<Resolved> {
-        let (backend, path) = self.registry.resolve(&url)?;
-        Ok(Resolved {
+    /// Resolves the checked `loc`.
+    fn resolve_url(&self, loc: Location) -> Result<Resolved> {
+        let backend = self.registry.backend(&loc.url)?;
+        Ok(self.resolved(backend, loc))
+    }
+
+    /// `loc` served by `backend` of this client's registry.
+    fn resolved(&self, backend: Arc<dyn Backend>, loc: Location) -> Resolved {
+        Resolved {
             backend,
             registry: self.registry_id(),
-            loc: Location { url, path },
-        })
+            loc,
+        }
     }
 
     /// Resolves the prefix of a recursive delete, refusing the inputs that
@@ -350,25 +358,8 @@ impl<C: Codec> Client<C> {
     fn resolve_pair(&self, from: &str, to: &str) -> Result<(Resolved, Resolved)> {
         let from = parse_checked(from, Dots::OffFile, true)?;
         let to = parse_checked(to, Dots::OffFile, true)?;
-        let ((src, src_path), (dst, dst_path)) = self.registry.resolve_pair(&from, &to)?;
-        Ok((
-            Resolved {
-                backend: src,
-                registry: self.registry_id(),
-                loc: Location {
-                    url: from,
-                    path: src_path,
-                },
-            },
-            Resolved {
-                backend: dst,
-                registry: self.registry_id(),
-                loc: Location {
-                    url: to,
-                    path: dst_path,
-                },
-            },
-        ))
+        let (src, dst) = self.registry.backends(&from.url, &to.url)?;
+        Ok((self.resolved(src, from), self.resolved(dst, to)))
     }
 
     /// Stream object's data from the given URL.
@@ -657,8 +648,8 @@ impl<C: Codec> Client<C> {
         page_token: Option<String>,
         max: usize,
     ) -> Result<DirPage> {
-        let url = parse_checked(url, Dots::OffFile, false)?;
-        if let Some(scheme) = crate::registry::provider_root(&url) {
+        let loc = parse_checked(url, Dots::OffFile, false)?;
+        if let Some(scheme) = crate::registry::provider_root(&loc.url) {
             if page_token.is_some() {
                 return Ok(DirPage::default());
             }
@@ -667,15 +658,15 @@ impl<C: Codec> Client<C> {
                 ..DirPage::default()
             });
         }
-        let r = self.resolve_url(url)?;
+        let r = self.resolve_url(loc)?;
         let path = r.loc.path;
         let first = page_token.is_none();
         let listed = match r.backend.list_page(&path, max, page_token.clone()).await {
             Err(_) if self.registry.evict_for_learned_region(&r.loc.url) => {
                 // S3 named the bucket's region: retry once with a backend that
                 // signs for it. A second failure is reported as it is.
-                let retry = self.resolve_url(r.loc.url.clone())?;
-                retry.backend.list_page(&path, max, page_token).await?
+                let retry = self.registry.backend(&r.loc.url)?;
+                retry.list_page(&path, max, page_token).await?
             }
             other => other?,
         };
@@ -1263,21 +1254,21 @@ impl Client<Plain> {
         let first = self.resolve_checked(first, Dots::Everywhere, true)?;
 
         let mut paths = Vec::with_capacity(urls.len());
-        paths.push(first.loc.path.clone());
+        let Resolved { backend, loc, .. } = first;
+        paths.push(loc.path);
 
         for url in rest {
             let parsed = parse_checked(url, Dots::Everywhere, true)?;
-            if origin(&parsed) != origin(&first.loc.url) {
+            if origin(&parsed.url) != origin(&loc.url) {
                 return Err(Error::InvalidInput(
                     "All URLs must belong to the same backend (scheme, userinfo, host and port)"
                         .into(),
                 ));
             }
-            paths.push(object_path(&parsed)?);
+            paths.push(parsed.path);
         }
 
-        first
-            .backend
+        backend
             .pre_signed_urls(&paths, method, expires_in, options)
             .await
     }
@@ -1400,22 +1391,40 @@ fn check_presign_expiry(expires_in: Duration) -> Result<()> {
 }
 
 /// Parses `raw` and runs [`check_input`] on it, so no entry point can parse a
-/// URL without checking it.
-fn parse_checked(raw: &str, dots: Dots, needs_object: bool) -> Result<Url> {
-    let url = parse_url(raw)?;
-    check_input(raw, &url, dots, needs_object)?;
-    Ok(url)
+/// URL without checking it. The URL is parsed once and its object path built
+/// once.
+fn parse_checked(raw: &str, dots: Dots, needs_object: bool) -> Result<Location> {
+    let (url, is_url) = parse_url_form(raw)?;
+    check_input(raw, &url, is_url, dots)?;
+    // A trailing `/` would be dropped from the object path, so the operation
+    // would address a different object than the one typed.
+    if needs_object && url.path().ends_with('/') {
+        return Err(not_an_object(&url));
+    }
+    let path = object_path(&url)?;
+    if needs_object && path.as_ref().is_empty() {
+        return Err(not_an_object(&url));
+    }
+    Ok(Location { url, path })
+}
+
+/// The error for a URL that names a bucket or a prefix where an object is
+/// needed.
+fn not_an_object(url: &Url) -> Error {
+    Error::InvalidInput(format!(
+        "{} names a bucket or a prefix, not an object",
+        crate::codec::redacted(url)
+    ))
 }
 
 /// Rejects input the `url` crate would silently rewrite, before any backend is
 /// built or request sent: tabs, newlines and surrounding whitespace, a query or
-/// fragment (they would be cut off the key), user names and passwords, a `.` or
-/// `..` segment in any spelling (`%2e%2E`) where `dots` says so, and, if
-/// `needs_object`, a URL that names no object (a bucket only, or a path ending
-/// in `/`). The checks run
-/// on the raw string; the messages never quote it, as it may carry tokens.
-fn check_input(raw: &str, url: &Url, dots: Dots, needs_object: bool) -> Result<()> {
-    check_raw_url(raw)?;
+/// fragment (they would be cut off the key), user names and passwords, and a
+/// `.` or `..` segment in any spelling (`%2e%2E`) where `dots` says so. The
+/// checks run on the raw string; the messages never quote it, as it may carry
+/// tokens. `is_url` tells whether `raw` was taken as a URL, not a local path.
+fn check_input(raw: &str, url: &Url, is_url: bool, dots: Dots) -> Result<()> {
+    check_raw(raw, url, is_url)?;
     // Local paths never have either: `Url::from_file_path` escapes `?` and `#`.
     if url.query().is_some() || url.fragment().is_some() {
         return Err(Error::InvalidInput(
@@ -1429,29 +1438,30 @@ fn check_input(raw: &str, url: &Url, dots: Dots, needs_object: bool) -> Result<(
                 .into(),
         ));
     }
-    // `check_raw_url` has refused dots in every URL but `file:`.
+    // `check_raw` has refused dots in every URL but `file:`.
     if matches!(dots, Dots::Everywhere) && url.scheme() == "file" {
-        check_dot_segments(raw, crate::registry::url_form(raw).is_some())?;
-    }
-    // A trailing `/` would be dropped from the object path, so the operation
-    // would address a different object than the one typed.
-    if needs_object && (url.path().ends_with('/') || object_path(url)?.as_ref().is_empty()) {
-        return Err(Error::InvalidInput(format!(
-            "{} names a bucket or a prefix, not an object",
-            crate::codec::redacted(url)
-        )));
+        check_dot_segments(raw, is_url)?;
     }
     Ok(())
 }
 
+/// Parses a URL or local path operand and runs the checks of [`check_raw`], as
+/// the CLI needs before it hands the operand to the library.
+#[cfg(feature = "cli")]
+pub(crate) fn parse_operand(raw: &str) -> Result<Url> {
+    let (url, is_url) = parse_url_form(raw)?;
+    check_raw(raw, &url, is_url)?;
+    Ok(url)
+}
+
 /// The checks of [`check_input`] that need only the raw string, which the URL
 /// parser would rewrite: tabs, newlines and surrounding whitespace, and a `.`
-/// or `..` segment in a URL that is not `file:`. A local path passes. The CLI
-/// runs it on each operand before it parses the operand.
-pub(crate) fn check_raw_url(raw: &str) -> Result<()> {
-    let Some(url) = crate::registry::url_form(raw) else {
+/// or `..` segment in a URL that is not `file:`. A local path passes. `url` is
+/// `raw` parsed, and `is_url` whether it was taken as a URL.
+fn check_raw(raw: &str, url: &Url, is_url: bool) -> Result<()> {
+    if !is_url {
         return Ok(());
-    };
+    }
     // The URL parser drops tabs and newlines anywhere, and the C0 controls
     // and spaces around the input.
     if raw.contains(['\t', '\n', '\r'])
@@ -1470,7 +1480,7 @@ pub(crate) fn check_raw_url(raw: &str) -> Result<()> {
 
 /// Refuses a `.` or `..` path segment in `raw`, also percent-encoded, and a
 /// `.` or `..` bucket or host. `is_url` tells a URL (see
-/// [`registry::url_form`](crate::registry::url_form)) from a local path.
+/// [`registry::parse_url_form`](crate::registry::parse_url_form)) from a local path.
 fn check_dot_segments(raw: &str, is_url: bool) -> Result<()> {
     // Borrows unless `s` has a percent escape or invalid UTF-8, so the common
     // case allocates nothing. A closure could not return a borrow of `s`.
@@ -1718,6 +1728,47 @@ mod tests {
             );
         }
         client().with_s3_profile("dev").expect("a named profile");
+    }
+
+    /// The message of the error `parse_checked` gives for `raw`.
+    fn refusal(raw: &str, dots: Dots, needs_object: bool) -> String {
+        match parse_checked(raw, dots, needs_object) {
+            Err(Error::InvalidInput(m)) => m,
+            other => panic!("{raw:?}: expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_checked_returns_the_url_and_its_object_path() {
+        let loc = parse_checked("s3://bkt/a%20b/c", Dots::OffFile, true).expect("object");
+        assert_eq!(loc.url.as_str(), "s3://bkt/a%20b/c");
+        assert_eq!(loc.path.as_ref(), "a b/c");
+        // A bucket is fine where no object is needed, and has the root path.
+        let loc = parse_checked("s3://bkt", Dots::OffFile, false).expect("bucket");
+        assert_eq!(loc.path.as_ref(), "");
+        let loc = parse_checked("s3://bkt/dir/", Dots::OffFile, false).expect("prefix");
+        assert_eq!(loc.path.as_ref(), "dir");
+    }
+
+    #[test]
+    fn parse_checked_keeps_the_order_and_text_of_its_refusals() {
+        let named = "names a bucket or a prefix, not an object";
+        assert!(refusal("s3://bkt", Dots::OffFile, true).ends_with(named));
+        assert!(refusal("s3://bkt/dir/", Dots::OffFile, true).ends_with(named));
+        // The raw string checks come before the object checks.
+        assert!(refusal("s3://bkt/a\tb/", Dots::OffFile, true).contains("tabs, newlines"));
+        assert!(refusal("s3://bkt/../x", Dots::OffFile, true).contains("'.' or '..' path segment"));
+        assert!(refusal("s3://bkt/x?q=1", Dots::OffFile, true).contains("query or fragment"));
+        assert!(refusal("s3://u:p@bkt/x", Dots::OffFile, true).contains("user names"));
+        // The trailing '/' is refused before the path is built, so a bad path
+        // under it is not reported.
+        assert!(refusal("file:///a/%00/", Dots::OffFile, true).ends_with(named));
+        assert!(refusal("file:///a/%00", Dots::OffFile, false).contains("Invalid object path"));
+        // `file:` allows dots, but not where a rewritten path acts on other objects.
+        assert!(parse_checked("file:///a/../b", Dots::OffFile, true).is_ok());
+        assert!(
+            refusal("file:///a/../b", Dots::Everywhere, true).contains("'.' or '..' path segment")
+        );
     }
 
     #[cfg(feature = "http")]
@@ -2734,9 +2785,9 @@ mod tests {
                 auth(1)
             );
             // Later calls reuse the rebuilt backend and its region.
-            let (backend, _) = c
+            let backend = c
                 .registry
-                .resolve(&"s3://bkt/x".parse().expect("url"))
+                .backend(&"s3://bkt/x".parse().expect("url"))
                 .expect("r");
             assert_eq!(backend.s3_signing().expect("s3").1, "eu-central-1");
         }

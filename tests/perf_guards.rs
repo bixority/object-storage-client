@@ -291,7 +291,7 @@ fn many_small_objects_cost_a_bounded_number_of_allocations() {
         .await;
         show("plain 1000 x 4 KiB put+get", &plain_use);
         show("enc 1000 x 4 KiB put+get", &enc_use);
-        // Measured: 60 (plain) and 115 (enc) allocations per object.
+        // Measured: 66 (plain) and 121 (enc) allocations per object.
         at_most("plain small objects allocs", plain_use.allocs, 90 * n);
         at_most("enc small objects allocs", enc_use.allocs, 175 * n);
         at_most("small objects peak", enc_use.peak_above_base, 4 * MIB);

@@ -63,9 +63,6 @@ pub fn child_url<'a>(dir: &str, segments: impl IntoIterator<Item = &'a str>) -> 
     format!("{dir}{}", encoded.join("/"))
 }
 
-/// A resolved backend and the object path within it.
-type Located = (Arc<dyn Backend>, ObjectPath);
-
 /// How many backends a registry keeps. An application that addresses many
 /// origins would otherwise grow the cache without bound; at the cap the least recently
 /// used backend is dropped to make room (calls already holding it keep it).
@@ -130,15 +127,14 @@ impl StoreRegistry {
     /// - The URL scheme is unsupported.
     /// - The URL is missing required components (e.g., bucket name for S3/GCS).
     /// - There is an error building the underlying `ObjectStore`.
-    pub fn resolve(&self, url: &Url) -> Result<Located> {
-        let object_path = object_path(url)?;
+    pub fn backend(&self, url: &Url) -> Result<Arc<dyn Backend>> {
         let key = origin(url);
         let cached = self.lock().get(key);
         if let Some(backend) = cached {
-            return Ok((backend, object_path));
+            return Ok(backend);
         }
         let built = backend::build(url, &self.vars, self.profile.as_deref(), &self.shared)?;
-        Ok((self.keep(key, built), object_path))
+        Ok(self.keep(key, built))
     }
 
     /// Resolves the two ends of a copy or move. URLs with the same origin get
@@ -148,13 +144,14 @@ impl StoreRegistry {
     ///
     /// # Errors
     ///
-    /// As [`Self::resolve`].
-    pub fn resolve_pair(&self, from: &Url, to: &Url) -> Result<(Located, Located)> {
-        let first = self.resolve(from)?;
+    /// As [`Self::backend`].
+    pub fn backends(&self, from: &Url, to: &Url) -> Result<(Arc<dyn Backend>, Arc<dyn Backend>)> {
+        let first = self.backend(from)?;
         if origin(from) == origin(to) {
-            return Ok((first.clone(), (first.0, object_path(to)?)));
+            let second = Arc::clone(&first);
+            return Ok((first, second));
         }
-        Ok((first, self.resolve(to)?))
+        Ok((first, self.backend(to)?))
     }
 
     /// The names of all buckets or containers that this registry's credentials
@@ -170,7 +167,7 @@ impl StoreRegistry {
 
     /// For an S3 `url`: drops the cached backend when this registry has learned
     /// a region for its bucket that differs from the backend's, so the next
-    /// [`Self::resolve`] builds one that signs with it. Returns whether it did.
+    /// [`Self::backend`] builds one that signs with it. Returns whether it did.
     #[cfg(feature = "gui")]
     pub(crate) fn evict_for_learned_region(&self, url: &Url) -> bool {
         if url.scheme() != "s3" {
@@ -279,35 +276,37 @@ impl StoreRegistry {
 /// without a scheme as `file://` URLs. A local path is treated exactly like
 /// the `file://` URL of its absolute path, so `..` is resolved lexically.
 pub fn parse_url(url: &str) -> Result<Url> {
+    parse_url_form(url).map(|(url, _)| url)
+}
+
+/// [`parse_url`], and whether the input was taken as a URL: it parses and its
+/// scheme has more than one character (`C:\x` is a Windows path). Anything
+/// else is a local path.
+pub fn parse_url_form(url: &str) -> Result<(Url, bool)> {
     parse_url_with(url, std::env::home_dir, std::env::current_dir)
 }
 
-/// The parsed `raw` if [`parse_url`] takes it as a URL: it parses and its
-/// scheme has more than one character (`C:\x` is a Windows path). Anything
-/// else is a local path.
-pub fn url_form(raw: &str) -> Option<Url> {
-    Url::parse(raw).ok().filter(|u| u.scheme().len() > 1)
-}
-
-/// [`parse_url`] with the home and working directories supplied by the caller;
-/// each is asked for only when a local path needs it.
+/// [`parse_url_form`] with the home and working directories supplied by the
+/// caller; each is asked for only when a local path needs it.
 fn parse_url_with(
     url: &str,
     home: impl FnOnce() -> Option<PathBuf>,
     cwd: impl FnOnce() -> std::io::Result<PathBuf>,
-) -> Result<Url> {
+) -> Result<(Url, bool)> {
     match Url::parse(url) {
         Ok(parsed) => {
             // On Windows, an absolute path like `C:\path` might be parsed
             // as having scheme `c`. If the scheme is a single character,
             // we treat it as a local filesystem path instead.
             if parsed.scheme().len() == 1 {
-                path_to_file_url(url, home, cwd)
+                path_to_file_url(url, home, cwd).map(|u| (u, false))
             } else {
-                Ok(parsed)
+                Ok((parsed, true))
             }
         }
-        Err(url::ParseError::RelativeUrlWithoutBase) => path_to_file_url(url, home, cwd),
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            path_to_file_url(url, home, cwd).map(|u| (u, false))
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -425,7 +424,7 @@ mod tests {
 
     fn parts(url: &str) -> Result<Vec<String>> {
         let url = Url::parse(url).expect("url");
-        let (_, path) = StoreRegistry::default().resolve(&url)?;
+        let path = object_path(&url)?;
         Ok(path.parts().map(|p| p.as_ref().to_owned()).collect())
     }
 
@@ -478,7 +477,7 @@ mod tests {
         );
         let registry = StoreRegistry::with_vars(vars);
         let url = Url::parse("s3://bkt").expect("url");
-        let (backend, _) = registry.resolve(&url).expect("resolve");
+        let backend = registry.backend(&url).expect("resolve");
         let err = backend.bucket_exists(&url).await.expect_err("302");
         assert!(err.to_string().contains("302"), "{err}");
         let err = backend.create_bucket(&url).await.expect_err("302");
@@ -499,7 +498,7 @@ mod tests {
         let registry = StoreRegistry::default();
         let build = |url: &str| {
             registry
-                .resolve(&Url::parse(url).expect("url"))
+                .backend(&Url::parse(url).expect("url"))
                 .expect("resolve");
             registry.len()
         };
@@ -529,7 +528,7 @@ mod tests {
 
     fn s3(registry: &StoreRegistry, bucket: &str) -> Arc<dyn Backend> {
         let url = Url::parse(&format!("s3://{bucket}/x")).expect("url");
-        registry.resolve(&url).expect("resolve").0
+        registry.backend(&url).expect("resolve")
     }
 
     #[test]
@@ -633,18 +632,17 @@ mod tests {
     fn a_pair_of_one_origin_shares_a_backend_in_a_full_cache() {
         let registry = StoreRegistry::with_capacity(1, Vars::map(HashMap::new()));
         let url = |u: &str| Url::parse(u).expect("url");
-        registry.resolve(&url("http://full/x")).expect("fill");
+        registry.backend(&url("http://full/x")).expect("fill");
 
-        // A pair shares one backend, and keeps its own paths.
-        let ((a, pa), (b, pb)) = registry
-            .resolve_pair(&url("http://c/x"), &url("http://c/y%20z"))
+        // A pair of one origin shares one backend.
+        let (a, b) = registry
+            .backends(&url("http://c/x"), &url("http://c/y%20z"))
             .expect("pair");
         assert!(Arc::ptr_eq(&a, &b));
-        assert_eq!((pa.as_ref(), pb.as_ref()), ("x", "y z"));
 
         // Other origins stay separate: no normalisation beyond the cache key.
-        let ((a, _), (b, _)) = registry
-            .resolve_pair(&url("http://c/x"), &url("http://d/x"))
+        let (a, b) = registry
+            .backends(&url("http://c/x"), &url("http://d/x"))
             .expect("pair");
         assert!(!Arc::ptr_eq(&a, &b));
         assert_eq!(registry.len(), 1);
@@ -656,9 +654,8 @@ mod tests {
         let registry = StoreRegistry::with_capacity(2, Vars::map(HashMap::new()));
         let resolve = |url: &str| {
             registry
-                .resolve(&Url::parse(url).expect("url"))
+                .backend(&Url::parse(url).expect("url"))
                 .expect("resolve")
-                .0
         };
         let (a, b) = (resolve("http://a/x"), resolve("http://b/x"));
         // Using `a` again makes `b` the oldest.
@@ -686,18 +683,18 @@ mod tests {
     #[test]
     fn s3_bucket_only_urls_have_an_empty_path() {
         // This used to panic on `&url.path()[1..]`.
-        let (backend, path) = mapped()
-            .resolve(&Url::parse("s3://bucket").expect("url"))
-            .expect("resolve");
+        let url = Url::parse("s3://bucket").expect("url");
+        let backend = mapped().backend(&url).expect("resolve");
+        let path = object_path(&url).expect("path");
         assert_eq!(backend.scheme(), "s3");
         assert_eq!(path.as_ref(), "");
     }
 
     #[test]
     fn s3_keys_drop_the_leading_slash() {
-        let (backend, path) = mapped()
-            .resolve(&Url::parse("s3://bucket/path").expect("url"))
-            .expect("resolve");
+        let url = Url::parse("s3://bucket/path").expect("url");
+        let backend = mapped().backend(&url).expect("resolve");
+        let path = object_path(&url).expect("path");
         assert_eq!(backend.scheme(), "s3");
         assert_eq!(path.as_ref(), "path");
     }
@@ -707,9 +704,8 @@ mod tests {
         let registry = mapped();
         let resolve = |url: &str| {
             registry
-                .resolve(&Url::parse(url).expect("url"))
+                .backend(&Url::parse(url).expect("url"))
                 .expect("resolve")
-                .0
         };
         let (a, b) = (resolve("s3://bucket"), resolve("s3://bucket/path"));
         assert!(Arc::ptr_eq(&a, &b));
@@ -721,9 +717,9 @@ mod tests {
     fn file_urls_ignore_the_host() {
         // The authority ("tmp") is the host and "/path" the path; the file
         // backend ignores the host.
-        let (backend, path) = mapped()
-            .resolve(&Url::parse("file://tmp/path").expect("url"))
-            .expect("resolve");
+        let url = Url::parse("file://tmp/path").expect("url");
+        let backend = mapped().backend(&url).expect("resolve");
+        let path = object_path(&url).expect("path");
         assert_eq!(backend.scheme(), "file");
         assert_eq!(path.as_ref(), "path");
     }
@@ -736,7 +732,7 @@ mod tests {
     #[test]
     fn tilde_paths_use_the_given_home() {
         let home = || Some(PathBuf::from("/home/u"));
-        let parse = |p| parse_url_with(p, home, no_cwd).expect("parse");
+        let parse = |p| parse_url_with(p, home, no_cwd).expect("parse").0;
         assert_eq!(parse("~").as_str(), "file:///home/u");
         assert_eq!(parse("~/t.txt").as_str(), "file:///home/u/t.txt");
         assert!(matches!(
@@ -750,7 +746,7 @@ mod tests {
     fn relative_paths_use_the_given_cwd() {
         let cwd = || Ok(PathBuf::from("/w"));
         let no_home = || -> Option<PathBuf> { panic!("the home directory was read") };
-        let parse = |p| parse_url_with(p, no_home, cwd).expect("parse");
+        let parse = |p| parse_url_with(p, no_home, cwd).expect("parse").0;
         assert_eq!(parse("rel/x").as_str(), "file:///w/rel/x");
         assert_eq!(parse("../x").as_str(), "file:///x");
         assert_eq!(parse("out/").as_str(), "file:///w/out/");
@@ -760,22 +756,37 @@ mod tests {
     #[test]
     fn a_single_letter_scheme_is_a_local_path() {
         // `c:/x` is not the URL scheme `c`: below the working directory on Unix.
-        let url = parse_url_with("c:/x", || None, || Ok(PathBuf::from("/w"))).expect("parse");
+        let (url, is_url) =
+            parse_url_with("c:/x", || None, || Ok(PathBuf::from("/w"))).expect("parse");
         assert_eq!(url.as_str(), "file:///w/c:/x");
+        assert!(!is_url);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_single_letter_scheme_is_a_local_path() {
-        let url = parse_url_with("c:/x", || None, || Ok(PathBuf::from("c:/w"))).expect("parse");
+        let (url, is_url) =
+            parse_url_with("c:/x", || None, || Ok(PathBuf::from("c:/w"))).expect("parse");
         assert_eq!(url.as_str(), "file:///C:/x");
+        assert!(!is_url);
+    }
+
+    #[test]
+    fn the_form_tells_a_url_from_a_local_path() {
+        assert!(!parse_url_form("/a/b").expect("path").1);
+        assert!(!parse_url_form("rel/x").expect("path").1);
+        let (url, is_url) = parse_url_form("file:///a/b").expect("url");
+        assert_eq!((url.as_str(), is_url), ("file:///a/b", true));
+        assert!(parse_url_form("s3://b/k").expect("url").1);
+        assert!(parse_url_form("http://[::").is_err());
     }
 
     #[test]
     fn urls_never_read_home_or_cwd() {
         let no_home = || -> Option<PathBuf> { panic!("the home directory was read") };
-        let url = parse_url_with("s3://b/k", no_home, no_cwd).expect("parse");
+        let (url, is_url) = parse_url_with("s3://b/k", no_home, no_cwd).expect("parse");
         assert_eq!(url.as_str(), "s3://b/k");
+        assert!(is_url);
     }
 
     #[test]

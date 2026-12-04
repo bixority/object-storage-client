@@ -259,8 +259,8 @@ fn reencrypting_copy_streams_in_bounded_memory() {
         // `enc_b` has a different active key, so this is a re-encryption.
         let ((), usage) = measure(async || f.enc_b.copy(&src, &dst).await.expect("copy")).await;
         show("enc copy (re-encrypt) 64 MiB", &usage);
-        // Measured: 3155 allocations (with a 64-entry caller context).
-        at_most("copy allocs", usage.allocs, 4100);
+        // Measured: 1874 allocations (with a 64-entry caller context).
+        at_most("copy allocs", usage.allocs, 2800);
         at_most("copy peak", usage.peak_above_base, 4 * MIB);
 
         let n = drain_len(f.enc_b.get_stream(&dst).await.expect("stream")).await;

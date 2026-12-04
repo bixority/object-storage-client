@@ -295,10 +295,7 @@ impl Envelope {
     /// Checks `required` like a write context (reserved keys are rejected
     /// with [`Error::InvalidInput`]), before any I/O.
     pub(crate) fn check_required(required: &CallerContext) -> Result<()> {
-        EncryptionContext::new_reserved(None)
-            .with_caller(required)
-            .map(drop)
-            .map_err(|e| write_err(&e))
+        EncryptionContext::validate(None, required).map_err(|e| write_err(&e))
     }
 
     /// Like [`CodecImpl::decode`], and the header must carry `required`.
@@ -510,7 +507,14 @@ impl Envelope {
         }
 
         // Before any write: a context that cannot be written fails here.
-        let context = self.context_bound(binding.as_deref(), &caller_context(&stored.header))?;
+        let context = self.context_bound(
+            binding.as_deref(),
+            stored
+                .header
+                .context
+                .iter()
+                .filter(|(k, _)| !is_reserved(k)),
+        )?;
 
         // The body is pinned to the version whose header was just read.
         let version = UpdateVersion {
@@ -569,20 +573,40 @@ impl Envelope {
 
     /// The context of a message written to `loc`. Fails on reserved caller
     /// keys, before any I/O.
-    fn context(&self, loc: &Location, ctx: &CallerContext) -> Result<EncryptionContext> {
+    fn context<K, V>(
+        &self,
+        loc: &Location,
+        ctx: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<EncryptionContext>
+    where
+        K: AsRef<str> + Into<String>,
+        V: Into<String>,
+    {
         self.context_bound(self.cfg.bind_object_key.then(|| loc.bound_key()), ctx)
     }
 
     /// Like [`Self::context`] with the `osc:key` binding given explicitly.
-    fn context_bound(&self, bound: Option<&str>, ctx: &CallerContext) -> Result<EncryptionContext> {
-        // `limits()` set after `frame_length()` can leave the pair inconsistent;
-        // fail here, before any I/O.
+    fn context_bound<K, V>(
+        &self,
+        bound: Option<&str>,
+        ctx: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<EncryptionContext>
+    where
+        K: AsRef<str> + Into<String>,
+        V: Into<String>,
+    {
+        self.check_frame_length()?;
+        EncryptionContext::new_reserved(bound)
+            .with_caller(ctx)
+            .map_err(|e| write_err(&e))
+    }
+
+    /// `limits()` set after `frame_length()` can leave the pair inconsistent;
+    /// fail here, before any I/O.
+    fn check_frame_length(&self) -> Result<()> {
         self.cfg
             .limits
             .check_frame_length(self.cfg.frame_length)
-            .map_err(|e| write_err(&e))?;
-        EncryptionContext::new_reserved(bound)
-            .with_caller(ctx)
             .map_err(|e| write_err(&e))
     }
 
@@ -659,8 +683,13 @@ impl EncodeState {
                 };
                 // An empty plaintext ends the stream only after its header
                 // verified, so an empty slot here is a bug, not an input.
-                let context = slot
-                    .get()
+                // The decoder dropped its handle with the header, so the map
+                // moves out; a handle left over costs a clone.
+                let caller = match Arc::try_unwrap(slot) {
+                    Ok(cell) => cell.into_inner(),
+                    Err(shared) => shared.get().cloned(),
+                };
+                let context = caller
                     .ok_or_else(|| Error::Generic("source header was not verified".to_owned()))
                     .and_then(|ctx| envelope.context(&loc, ctx));
                 let begun = match context {
@@ -902,7 +931,12 @@ impl sealed::CodecImpl for Envelope {
         if in_place && (!self.cfg.bind_object_key || src.loc.path == dst.loc.path) {
             return Ok(());
         }
-        self.context(&dst.loc, &CallerContext::new())?;
+        self.check_frame_length()?;
+        EncryptionContext::validate(
+            self.cfg.bind_object_key.then(|| dst.loc.bound_key()),
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .map_err(|e| write_err(&e))?;
         let got = src.backend.store().get(&src.loc.path).await?;
         let read = got.meta.clone();
         let slot = Arc::new(OnceLock::new());

@@ -40,28 +40,57 @@ impl EncryptionContext {
     ///
     /// # Errors
     /// [`FormatError::ReservedContextKey`] or [`FormatError::Malformed`].
-    pub fn with_caller(mut self, caller: &CallerContext) -> Result<Self, FormatError> {
+    pub fn with_caller<K, V>(
+        mut self,
+        caller: impl IntoIterator<Item = (K, V)>,
+    ) -> Result<Self, FormatError>
+    where
+        K: AsRef<str> + Into<String>,
+        V: Into<String>,
+    {
         for (key, value) in caller {
-            if is_reserved(key) {
-                return Err(FormatError::ReservedContextKey(key.clone()));
+            if is_reserved(key.as_ref()) {
+                return Err(FormatError::ReservedContextKey(key.into()));
             }
-            self.0.insert(key.clone(), value.clone());
+            self.0.insert(key.into(), value.into());
         }
-        self.check_size()?;
+        let mut size = Size::default();
+        for (key, value) in self.iter() {
+            size.add(key, value);
+        }
+        size.finish()?;
         Ok(self)
     }
 
-    fn check_size(&self) -> Result<(), FormatError> {
-        let fits = |n: usize| u16::try_from(n).is_ok();
-        for (key, value) in &self.0 {
-            if !fits(key.len()) || !fits(value.len()) {
-                return Err(FormatError::Malformed("context entry too long"));
+    /// Runs the checks of [`Self::with_caller`] on the context of `bound` and
+    /// `caller` without building it. Keys of `caller` must be distinct, as
+    /// those of a map are.
+    ///
+    /// # Errors
+    /// As [`Self::with_caller`].
+    pub(crate) fn validate<K, V>(
+        bound: Option<&str>,
+        caller: impl IntoIterator<Item = (K, V), IntoIter: Clone>,
+    ) -> Result<(), FormatError>
+    where
+        K: AsRef<str>,
+        V: AsRef<str>,
+    {
+        let caller = caller.into_iter();
+        for (key, _) in caller.clone() {
+            if is_reserved(key.as_ref()) {
+                return Err(FormatError::ReservedContextKey(key.as_ref().to_owned()));
             }
         }
-        if !fits(self.0.len()) || self.encoded_len() > MAX_CONTEXT_LEN {
-            return Err(FormatError::Malformed("context too large"));
+        let mut size = Size::default();
+        size.add(KEY_FORMAT, FORMAT_V1);
+        if let Some(bound) = bound {
+            size.add(KEY_OBJECT, bound);
         }
-        Ok(())
+        for (key, value) in caller {
+            size.add(key.as_ref(), value.as_ref());
+        }
+        size.finish()
     }
 
     /// Value for `key`.
@@ -159,6 +188,35 @@ impl EncryptionContext {
             return Err(FormatError::Malformed("trailing bytes in context"));
         }
         Ok(Self(map))
+    }
+}
+
+/// Running size of a context, the one place of the length rules.
+#[derive(Default)]
+struct Size {
+    pairs: usize,
+    bytes: usize,
+    too_long: bool,
+}
+
+impl Size {
+    fn add(&mut self, key: &str, value: &str) {
+        let fits = |n: usize| u16::try_from(n).is_ok();
+        self.too_long |= !fits(key.len()) || !fits(value.len());
+        self.pairs += 1;
+        self.bytes += 4 + key.len() + value.len();
+    }
+
+    /// Fails on an entry too long for its 16-bit field first, then on a
+    /// serialization over the pair count or [`MAX_CONTEXT_LEN`].
+    fn finish(&self) -> Result<(), FormatError> {
+        if self.too_long {
+            return Err(FormatError::Malformed("context entry too long"));
+        }
+        if u16::try_from(self.pairs).is_err() || 2 + self.bytes > MAX_CONTEXT_LEN {
+            return Err(FormatError::Malformed("context too large"));
+        }
+        Ok(())
     }
 }
 
@@ -317,6 +375,58 @@ mod tests {
             EncryptionContext::new_reserved(None).with_caller(&over),
             Err(FormatError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn validate_agrees_with_with_caller() {
+        let at_cap = MAX_CONTEXT_LEN - 19;
+        let cases: Vec<CallerContext> = vec![
+            CallerContext::new(),
+            [("a".to_owned(), "b".to_owned())].into(),
+            [("k".to_owned(), "v".repeat(at_cap))].into(),
+            [("k".to_owned(), "v".repeat(at_cap + 1))].into(),
+            [("k".to_owned(), "v".repeat(70_000))].into(),
+            [("osc:x".to_owned(), "v".to_owned())].into(),
+            // A reserved key wins over an oversized entry sorted before it.
+            [
+                ("big".to_owned(), "v".repeat(70_000)),
+                ("osc:x".to_owned(), "v".to_owned()),
+            ]
+            .into(),
+        ];
+        for bound in [None, Some("some/object")] {
+            for caller in &cases {
+                let built = EncryptionContext::new_reserved(bound)
+                    .with_caller(caller)
+                    .map(drop);
+                assert_eq!(EncryptionContext::validate(bound, caller), built);
+            }
+        }
+    }
+
+    #[test]
+    fn validate_counts_the_bound_key() {
+        // Without a binding the value fits, with it the pair no longer does.
+        let at_cap = MAX_CONTEXT_LEN - 19;
+        let caller: CallerContext = [("k".to_owned(), "v".repeat(at_cap))].into();
+        assert_eq!(EncryptionContext::validate(None, &caller), Ok(()));
+        assert!(matches!(
+            EncryptionContext::validate(Some("x"), &caller),
+            Err(FormatError::Malformed("context too large"))
+        ));
+    }
+
+    #[test]
+    fn with_caller_takes_borrowed_pairs_and_moves_owned_ones() {
+        let from_strs = EncryptionContext::new_reserved(None)
+            .with_caller([("a", "1")])
+            .expect("strs");
+        let caller: CallerContext = [("a".to_owned(), "1".to_owned())].into();
+        let from_owned = EncryptionContext::new_reserved(None)
+            .with_caller(caller)
+            .expect("owned");
+        assert_eq!(from_strs, from_owned);
+        assert_eq!(from_strs.get("a"), Some("1"));
     }
 
     #[test]

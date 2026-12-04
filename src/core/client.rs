@@ -1472,12 +1472,12 @@ pub(crate) fn check_raw_url(raw: &str) -> Result<()> {
 /// `.` or `..` bucket or host. `is_url` tells a URL (see
 /// [`registry::url_form`](crate::registry::url_form)) from a local path.
 fn check_dot_segments(raw: &str, is_url: bool) -> Result<()> {
-    let decode = |s: &str| {
-        percent_encoding::percent_decode_str(s)
-            .decode_utf8_lossy()
-            .into_owned()
-    };
-    let is_dot = |segment: &str| matches!(decode(segment).as_str(), "." | "..");
+    // Borrows unless `s` has a percent escape or invalid UTF-8, so the common
+    // case allocates nothing. A closure could not return a borrow of `s`.
+    fn decode(s: &str) -> std::borrow::Cow<'_, str> {
+        percent_encoding::percent_decode_str(s).decode_utf8_lossy()
+    }
+    let is_dot = |segment: &str| matches!(&*decode(segment), "." | "..");
     let path = if is_url {
         // The scheme ends at the first `:`. The URL parser skips any run of
         // `/` and `\` after it (`file:/a`, `http:\\h/a`, `s3:///b`).
@@ -1487,7 +1487,8 @@ fn check_dot_segments(raw: &str, is_url: bool) -> Result<()> {
         // for s3/gs/az, and the signed URL is re-parsed with `{bucket}/{key}`,
         // so a `.`/`..` bucket would move the request to another bucket.
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if is_dot(authority) || decode(authority).contains('\\') {
+        let host = decode(authority);
+        if matches!(&*host, "." | "..") || host.contains('\\') {
             return Err(Error::InvalidInput(
                 "URLs must not have a '.' or '..' bucket or host".into(),
             ));

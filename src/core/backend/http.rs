@@ -58,10 +58,13 @@ impl HttpBackend {
             store: Arc::new(store),
             scheme: scheme.to_string(),
             base: base_url(url),
-            http: BucketClient::new(Transport {
-                allow_http: url.scheme() == "http",
-                ..Transport::default()
-            }),
+            http: BucketClient::new(
+                Transport {
+                    allow_http: url.scheme() == "http",
+                    ..Transport::default()
+                },
+                &shared.clients,
+            ),
         })
     }
 }

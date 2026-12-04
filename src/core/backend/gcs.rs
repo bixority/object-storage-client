@@ -60,10 +60,13 @@ impl GcsBackend {
             .get_config_value(&GoogleConfigKey::SkipSignature)
             .and_then(|v| super::parse_bool(&v))
             .unwrap_or(false);
-        let http = BucketClient::new(Transport::read(
-            |k| builder.get_config_value(&GoogleConfigKey::Client(k)),
-            vars,
-        ));
+        let http = BucketClient::new(
+            Transport::read(
+                |k| builder.get_config_value(&GoogleConfigKey::Client(k)),
+                vars,
+            ),
+            &shared.clients,
+        );
         // The registry's one pair of providers, except for a store that skips
         // signing, whose provider must never be called. A service-account key
         // is still parsed on every build; it also sets the base URL.

@@ -67,12 +67,26 @@ impl<C: HttpConnector> HttpConnector for BoundedConnector<C> {
 #[derive(Default)]
 pub struct ClientCache {
     clients: Mutex<HashMap<String, HttpClient>>,
+    /// The bucket-call clients, see [`BucketClient`]. The key is the whole
+    /// [`Transport`], so the same cap policy applies.
+    bucket: Mutex<HashMap<Transport, reqwest::Client>>,
 }
 
 impl std::fmt::Debug for ClientCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never the keys.
         f.debug_struct("ClientCache").finish_non_exhaustive()
+    }
+}
+
+impl ClientCache {
+    /// How many bucket-call clients are cached.
+    #[cfg(test)]
+    pub fn bucket_clients(&self) -> usize {
+        self.bucket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 
@@ -149,7 +163,7 @@ async fn error_text(body: HttpResponseBody) -> Bytes {
 /// The transport settings of a store that its bucket calls follow: the
 /// `ClientConfigKey`s of the store's builder that `reqwest` supports. They are
 /// read before the store is built, because a built store does not expose them.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "a mirror of independent on/off client settings"
@@ -260,16 +274,20 @@ pub fn http_client(allow_http: bool) -> crate::client::Result<reqwest::Client> {
 }
 
 /// A store's own client for its bucket calls (`create_bucket`,
-/// `bucket_exists`), built from the store's [`Transport`] on first use.
+/// `bucket_exists`), built from the store's [`Transport`] on first use. Stores
+/// of one registry with the same transport share one client: building it loads
+/// the system CA store, and it owns a connection pool.
 pub struct BucketClient {
     transport: Transport,
+    cache: Arc<ClientCache>,
     client: OnceLock<reqwest::Client>,
 }
 
 impl BucketClient {
-    pub const fn new(transport: Transport) -> Self {
+    pub fn new(transport: Transport, cache: &Arc<ClientCache>) -> Self {
         Self {
             transport,
+            cache: Arc::clone(cache),
             client: OnceLock::new(),
         }
     }
@@ -290,7 +308,28 @@ impl BucketClient {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
-        let client = self.transport.client()?;
+        let lock = || {
+            self.cache
+                .bucket
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let cached = lock().get(&self.transport).cloned();
+        let client = if let Some(client) = cached {
+            client
+        } else {
+            // Built outside the lock: it reads the CA store. A racing build is
+            // dropped and both callers get the first one stored.
+            let client = self.transport.client()?;
+            let mut clients = lock();
+            if clients.len() >= MAX_SHARED_CLIENTS && !clients.contains_key(&self.transport) {
+                clients.clear();
+            }
+            clients
+                .entry(self.transport.clone())
+                .or_insert(client)
+                .clone()
+        };
         // A racing builder simply loses; `OnceLock::get_or_try_init` is unstable.
         Ok(self.client.get_or_init(|| client))
     }
@@ -695,7 +734,7 @@ mod tests {
             user_agent: Some("agent/1".into()),
             ..plain()
         };
-        let client = BucketClient::new(transport);
+        let client = BucketClient::new(transport, &Arc::default());
         let response = client
             .get()
             .expect("client")
@@ -718,20 +757,26 @@ mod tests {
 
     #[test]
     fn a_bad_proxy_is_an_error_when_the_client_is_first_needed() {
-        let client = BucketClient::new(Transport {
-            proxy_url: Some("not a url".into()),
-            ..plain()
-        });
+        let client = BucketClient::new(
+            Transport {
+                proxy_url: Some("not a url".into()),
+                ..plain()
+            },
+            &Arc::default(),
+        );
         let err = client.get().expect_err("bad proxy");
         assert!(err.to_string().contains("HTTP client"), "{err}");
     }
 
     #[tokio::test]
     async fn plain_http_needs_allow_http() {
-        let client = BucketClient::new(Transport {
-            no_system_proxy: true,
-            ..Transport::default()
-        });
+        let client = BucketClient::new(
+            Transport {
+                no_system_proxy: true,
+                ..Transport::default()
+            },
+            &Arc::default(),
+        );
         let err = client
             .get()
             .expect("client")
@@ -760,7 +805,7 @@ mod tests {
         let target = serve(vec![Reply::new(200, "")]).await;
         let location: &'static str = Box::leak(format!("{}/x", target.base).into_boxed_str());
         let first = serve(vec![Reply::new(302, "").header("Location", location)]).await;
-        let client = BucketClient::new(plain());
+        let client = BucketClient::new(plain(), &Arc::default());
         let response = client
             .get()
             .expect("client")
@@ -784,7 +829,7 @@ mod tests {
             std::future::pending::<()>().await;
             drop(conn);
         });
-        let client = BucketClient::new(plain());
+        let client = BucketClient::new(plain(), &Arc::default());
         let err = client
             .get()
             .expect("client")

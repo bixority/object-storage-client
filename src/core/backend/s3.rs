@@ -296,10 +296,8 @@ impl S3Backend {
             .and_then(|v| parse_bool(&v))
             .unwrap_or(false);
         let provider_policy = Self::provider_policy(&builder);
-        let http = BucketClient::new(Transport::read(
-            |k| builder.get_config_value(&AmazonS3ConfigKey::Client(k)),
-            vars,
-        ));
+        let client_key = |k| builder.get_config_value(&AmazonS3ConfigKey::Client(k));
+        let http = BucketClient::new(Transport::read(client_key, vars), &shared.clients);
         let inner = Arc::new(builder.with_http_connector(shared.connector()).build()?);
         if share {
             // A racing store loses; both hold equivalent providers.
@@ -1132,6 +1130,28 @@ mod tests {
             proxy.requests()[0].line,
             "HEAD http://bucket.invalid:9/bkt HTTP/1.1"
         );
+    }
+
+    #[test]
+    fn buckets_with_the_same_transport_share_a_bucket_client() {
+        let shared = Shared::default();
+        let build = |bucket: &str, agent: &str| {
+            let vars = Vars::from_pairs(&[
+                ("S3_ENDPOINT", "http://bucket.invalid:9"),
+                ("S3_REGION", "us-east-1"),
+                ("S3_ACCESS_KEY_ID", "k"),
+                ("S3_SECRET_ACCESS_KEY", "s"),
+                ("AWS_USER_AGENT", agent),
+            ]);
+            S3Backend::with_shared(Some(bucket), &vars, None, &shared).expect("build")
+        };
+        let (a, b, c) = (build("a", "x/1"), build("b", "x/1"), build("c", "x/2"));
+        a.http.get().expect("a");
+        assert_eq!(shared.clients.bucket_clients(), 1);
+        b.http.get().expect("b");
+        assert_eq!(shared.clients.bucket_clients(), 1, "same transport");
+        c.http.get().expect("c");
+        assert_eq!(shared.clients.bucket_clients(), 2, "other transport");
     }
 
     #[tokio::test]

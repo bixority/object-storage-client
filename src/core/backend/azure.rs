@@ -127,10 +127,13 @@ impl AzureBackend {
         let customer_key = builder
             .get_config_value(&AzureConfigKey::EncryptionKey)
             .is_some();
-        let http = BucketClient::new(Transport::read(
-            |k| builder.get_config_value(&AzureConfigKey::Client(k)),
-            vars,
-        ));
+        let http = BucketClient::new(
+            Transport::read(
+                |k| builder.get_config_value(&AzureConfigKey::Client(k)),
+                vars,
+            ),
+            &shared.clients,
+        );
         // The registry's one provider, except for a store that skips signing,
         // whose provider must never be called.
         let share = !skip_signature;

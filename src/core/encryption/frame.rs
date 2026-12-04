@@ -183,6 +183,7 @@ impl Encryptor {
         }
         let tag = header_tag(&keys, &bytes);
         bytes.extend_from_slice(&tag);
+        debug_assert_eq!(bytes.len(), bytes.capacity());
         let frame_length = to_usize(frame_length);
         Ok((
             Bytes::from(bytes),

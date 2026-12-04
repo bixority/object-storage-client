@@ -363,13 +363,23 @@ impl HeaderCodec {
         if h.edks.is_empty() {
             return Err(FormatError::Malformed("no encrypted data keys"));
         }
-        let ctx = h.context.serialize()?;
-        let mut out = Vec::with_capacity(128 + ctx.len());
+        let ctx_len = h.context.encoded_len();
+        // Fixed fields (76 B, with the context and EDK count fields), the
+        // context, each EDK and the 16-byte tag, so the buffer never grows and
+        // `Bytes::from` takes it without another allocation.
+        let size = 76
+            + ctx_len
+            + h.edks
+                .iter()
+                .map(|e| 6 + e.provider_id.len() + e.provider_info.len() + e.ciphertext.len())
+                .sum::<usize>()
+            + 16;
+        let mut out = Vec::with_capacity(size);
         out.push(VERSION_2);
         out.extend_from_slice(&SUITE_0478.to_be_bytes());
         out.extend_from_slice(&h.message_id);
-        put_len(&mut out, ctx.len())?;
-        out.extend_from_slice(&ctx);
+        put_len(&mut out, ctx_len)?;
+        h.context.serialize_into(&mut out)?;
         put_len(&mut out, h.edks.len())?;
         for edk in &h.edks {
             put_len(&mut out, edk.provider_id.len())?;
@@ -382,6 +392,7 @@ impl HeaderCodec {
         out.push(CONTENT_FRAMED);
         out.extend_from_slice(&h.frame_length.to_be_bytes());
         out.extend_from_slice(&h.commitment);
+        debug_assert_eq!(out.len() + 16, size);
         Ok(out)
     }
 
@@ -491,6 +502,13 @@ mod tests {
             HeaderCodec::serialize_unauthenticated(&h),
             Ok(bytes[..bytes.len() - 16].to_vec())
         );
+    }
+
+    #[test]
+    fn serialization_is_sized_exactly_with_room_for_the_tag() {
+        let h = sample();
+        let bytes = HeaderCodec::serialize_unauthenticated(&h).expect("serialize");
+        assert_eq!(bytes.capacity(), bytes.len() + 16);
     }
 
     #[test]

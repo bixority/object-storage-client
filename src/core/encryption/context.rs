@@ -53,14 +53,12 @@ impl EncryptionContext {
 
     fn check_size(&self) -> Result<(), FormatError> {
         let fits = |n: usize| u16::try_from(n).is_ok();
-        let mut total = 2usize;
         for (key, value) in &self.0 {
             if !fits(key.len()) || !fits(value.len()) {
                 return Err(FormatError::Malformed("context entry too long"));
             }
-            total += 4 + key.len() + value.len();
         }
-        if !fits(self.0.len()) || total > MAX_CONTEXT_LEN {
+        if !fits(self.0.len()) || self.encoded_len() > MAX_CONTEXT_LEN {
             return Err(FormatError::Malformed("context too large"));
         }
         Ok(())
@@ -98,18 +96,41 @@ impl EncryptionContext {
     /// [`FormatError::Malformed`] when the pair count or a key or value length
     /// does not fit its 16-bit field (never silently truncated).
     pub fn serialize(&self) -> Result<Vec<u8>, FormatError> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.serialize_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Exact size of the serialization: zero when empty, else the count plus
+    /// four length bytes and the key and value of every pair.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
         if self.0.is_empty() {
-            return Ok(Vec::new());
+            return 0;
         }
-        let mut out = Vec::new();
-        put_len(&mut out, self.0.len())?;
+        2 + self
+            .0
+            .iter()
+            .map(|(key, value)| 4 + key.len() + value.len())
+            .sum::<usize>()
+    }
+
+    /// Appends the serialization to `out`, see [`Self::serialize`].
+    ///
+    /// # Errors
+    /// As [`Self::serialize`]. On error `out` may hold a partial write.
+    pub fn serialize_into(&self, out: &mut Vec<u8>) -> Result<(), FormatError> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        put_len(out, self.0.len())?;
         for (key, value) in &self.0 {
-            put_len(&mut out, key.len())?;
+            put_len(out, key.len())?;
             out.extend_from_slice(key.as_bytes());
-            put_len(&mut out, value.len())?;
+            put_len(out, value.len())?;
             out.extend_from_slice(value.as_bytes());
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Parses exactly `region` (the `aad_len` bytes of a header). Pairs must be
@@ -296,6 +317,23 @@ mod tests {
             EncryptionContext::new_reserved(None).with_caller(&over),
             Err(FormatError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn encoded_len_is_exact_and_serialize_into_appends() {
+        let caller: CallerContext = [("a".to_owned(), "bb".to_owned())].into();
+        let ctx = EncryptionContext::new_reserved(Some("key/x"))
+            .with_caller(&caller)
+            .expect("ctx");
+        let bytes = ctx.serialize().expect("serialize");
+        assert_eq!(ctx.encoded_len(), bytes.len());
+        assert_eq!(bytes.capacity(), bytes.len());
+        let mut out = vec![9];
+        ctx.serialize_into(&mut out).expect("into");
+        assert_eq!(&out[1..], &bytes[..]);
+        let none = EncryptionContext(BTreeMap::new());
+        assert_eq!(none.encoded_len(), 0);
+        assert_eq!(none.serialize().expect("empty").len(), 0);
     }
 
     #[test]

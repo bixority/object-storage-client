@@ -56,6 +56,10 @@ fn configure_runtime() {
     pyo3_async_runtimes::tokio::init(builder);
 }
 
+/// What a method that starts async work returns: the awaitable, or the error
+/// that refused the call.
+type Awaitable<'py> = PyResult<Bound<'py, PyAny>>;
+
 /// Starts `fut` on the shared runtime and returns the awaitable. Every entry
 /// point goes through here, or through `preflight` and `spawn_in` when it
 /// must check before taking an argument apart (`put_object_stream`). A process forked after the runtime started would
@@ -64,7 +68,7 @@ fn configure_runtime() {
 /// starts work: a call made outside a running event loop fails first and
 /// claims nothing, and a fork before the first successful call leaves the pid
 /// unset, so the child claims it.
-fn spawn<'py, F, T>(py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+fn spawn<'py, F, T>(py: Python<'py>, fut: F) -> Awaitable<'py>
 where
     F: std::future::Future<Output = PyResult<T>> + Send + 'static,
     T: for<'a> IntoPyObject<'a> + Send + 'static,
@@ -77,7 +81,7 @@ fn spawn_in<'py, F, T>(
     py: Python<'py>,
     locals: pyo3_async_runtimes::TaskLocals,
     fut: F,
-) -> PyResult<Bound<'py, PyAny>>
+) -> Awaitable<'py>
 where
     F: std::future::Future<Output = PyResult<T>> + Send + 'static,
     T: for<'a> IntoPyObject<'a> + Send + 'static,
@@ -108,12 +112,25 @@ fn preflight(py: Python<'_>) -> PyResult<pyo3_async_runtimes::TaskLocals> {
 
 /// [`spawn`] for a client call: its error becomes the matching Python
 /// exception and its value converts to Python as is.
-fn call<'py, F, T>(py: Python<'py>, fut: F) -> PyResult<Bound<'py, PyAny>>
+fn call<'py, F, T>(py: Python<'py>, fut: F) -> Awaitable<'py>
 where
     F: std::future::Future<Output = Result<T, Error>> + Send + 'static,
     T: for<'a> IntoPyObject<'a> + Send + 'static,
 {
     spawn(py, async move { fut.await.map_err(client_to_py_err) })
+}
+
+/// [`call`] on a client handle: `f` gets its own clone of `inner`, because
+/// the future must be `'static` and the `&self` borrow ends when the method
+/// returns. A client handle is a cheap clone (it shares its stores).
+fn call_on<'py, I, F, Fut, T>(py: Python<'py>, inner: &I, f: F) -> Awaitable<'py>
+where
+    I: Clone,
+    F: FnOnce(I) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>> + Send + 'static,
+    T: for<'a> IntoPyObject<'a> + Send + 'static,
+{
+    call(py, f(inner.clone()))
 }
 
 /// Converts an integer argument taken as `i128` (so that pyo3 never raises

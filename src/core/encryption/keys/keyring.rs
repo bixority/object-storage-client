@@ -260,6 +260,13 @@ impl Keyring {
         }
     }
 
+    /// The absolute path of the file this keyring reloads from, or `None` for
+    /// a keyring built from keys in memory.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.source.as_ref().map(|s| s.path.as_path())
+    }
+
     /// The keys, the active key's age today (UTC) and the last reload error.
     /// Like a wrap or unwrap, it first checks the file when the reload
     /// interval has passed, so a readiness probe on an idle process sees a

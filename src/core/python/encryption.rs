@@ -1,10 +1,9 @@
 //! Python bindings for client-side encryption: the encrypted client,
 //! `Keyring` and the exception hierarchy.
 
-use super::client::{
-    ObjectStorageClient, bytes_from_py, client_pyclass, plain_client, put_stream, stream_result,
-};
-use super::{call, client_to_py_err, int_in};
+use super::client::{ObjectStorageClient, bytes_from_py, client_pyclass, plain_client, put_stream};
+use super::stream::StreamResult;
+use super::{Awaitable, call_on, client_to_py_err, int_in};
 use crate::ReencryptOptions;
 use crate::client::EncryptedObjectStorageClient as InternalClient;
 use crate::codec::CallerContext;
@@ -47,7 +46,6 @@ pyo3::create_exception!(
 #[pyclass(frozen, module = "object_storage_client")]
 pub struct Keyring {
     inner: Arc<RustKeyring>,
-    path: PathBuf,
 }
 
 impl Keyring {
@@ -92,11 +90,13 @@ impl Keyring {
     /// write, others can access, or another user owns; other platforms do not
     /// check the file's permissions.
     #[staticmethod]
-    fn from_file(path: PathBuf) -> PyResult<Self> {
-        let inner = RustKeyring::from_file(&path).map_err(key_err)?;
+    fn from_file(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
+        // Opening and reading the file can stall (a network or FUSE mount).
+        let inner = py
+            .detach(|| RustKeyring::from_file(path))
+            .map_err(key_err)?;
         Ok(Self {
             inner: Arc::new(inner),
-            path,
         })
     }
 
@@ -104,8 +104,7 @@ impl Keyring {
     /// [{"id": str, "created": "YYYY-MM-DD"}], "active_age_days": int,
     /// "last_reload_error": str | None}``.
     fn status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let inner = Arc::clone(&self.inner);
-        let st = py.detach(move || inner.status());
+        let st = py.detach(|| self.inner.status());
         let d = PyDict::new(py);
         let keys = PyList::empty(py);
         for k in st.keys {
@@ -133,7 +132,7 @@ impl Keyring {
         // Passive: repr never checks the file.
         format!(
             "Keyring(path={:?}, active={:?})",
-            self.path.to_string_lossy(),
+            self.inner.path().map_or_default(|p| p.to_string_lossy()),
             self.inner.active_id()
         )
     }
@@ -145,7 +144,7 @@ impl Keyring {
 /// ``EncryptedObjectStorageClient(keyring, profile=...)``.
 #[pyclass(frozen, module = "object_storage_client")]
 pub struct EncryptedObjectStorageClient {
-    pub(super) inner: Arc<InternalClient>,
+    pub(super) inner: InternalClient,
 }
 
 client_pyclass!(EncryptedObjectStorageClient, {
@@ -162,14 +161,14 @@ client_pyclass!(EncryptedObjectStorageClient, {
     ) -> PyResult<Self> {
         let cfg = keyring.config(bind_object_key, frame_length)?;
         Ok(Self {
-            inner: Arc::new(plain_client(profile)?.with_encryption(cfg)),
+            inner: plain_client(profile)?.with_encryption(cfg),
         })
     }
 
     /// A plain view sharing this client's stores and connections.
     fn without_encryption(&self) -> ObjectStorageClient {
         ObjectStorageClient {
-            inner: Arc::new(self.inner.without_encryption()),
+            inner: self.inner.without_encryption(),
         }
     }
 
@@ -188,14 +187,12 @@ client_pyclass!(EncryptedObjectStorageClient, {
         py: Python<'py>,
         url: String,
         context: Option<CallerContext>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
+    ) -> Awaitable<'py> {
         let required = context.unwrap_or_default();
 
-        call(
-            py,
-            async move { inner.get_with_context(&url, &required).await },
-        )
+        call_on(py, &self.inner, |c| async move {
+            c.get_with_context(&url, &required).await
+        })
     }
 
     /// Return an async iterator over the decrypted object's bytes. The data
@@ -208,13 +205,12 @@ client_pyclass!(EncryptedObjectStorageClient, {
         py: Python<'py>,
         url: String,
         context: Option<CallerContext>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
+    ) -> Awaitable<'py> {
         let required = context.unwrap_or_default();
 
-        call(py, async move {
-            Ok(stream_result(
-                inner.get_stream_with_context(&url, &required).await?,
+        call_on(py, &self.inner, |c| async move {
+            Ok(StreamResult(
+                c.get_stream_with_context(&url, &required).await?,
             ))
         })
     }
@@ -230,13 +226,12 @@ client_pyclass!(EncryptedObjectStorageClient, {
         url: String,
         data: &Bound<'py, PyAny>,
         context: Option<CallerContext>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
+    ) -> Awaitable<'py> {
         let bytes = bytes_from_py(data)?;
         let ctx = context.unwrap_or_default();
 
-        call(py, async move {
-            inner.put_with_context(&url, bytes, &ctx).await
+        call_on(py, &self.inner, |c| async move {
+            c.put_with_context(&url, bytes, &ctx).await
         })
     }
 
@@ -255,10 +250,10 @@ client_pyclass!(EncryptedObjectStorageClient, {
         chunks: &Bound<'py, PyAny>,
         context: Option<CallerContext>,
         size_hint: Option<i128>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> Awaitable<'py> {
         put_stream(
             py,
-            Arc::clone(&self.inner),
+            self.inner.clone(),
             url,
             chunks,
             context.unwrap_or_default(),
@@ -290,8 +285,7 @@ client_pyclass!(EncryptedObjectStorageClient, {
         from_key: String,
         before: Option<&Bound<'py, PyAny>>,
         dry_run: bool,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
+    ) -> Awaitable<'py> {
         let before = before.map(aware_datetime).transpose()?;
         let opts = ReencryptOptions {
             from: from_key,
@@ -299,9 +293,8 @@ client_pyclass!(EncryptedObjectStorageClient, {
             dry_run,
         };
 
-        call(py, async move {
-            inner
-                .reencrypt(&url, &opts)
+        call_on(py, &self.inner, |c| async move {
+            c.reencrypt(&url, &opts)
                 .await
                 .map(crate::Reencrypted::as_str)
         })
@@ -309,9 +302,9 @@ client_pyclass!(EncryptedObjectStorageClient, {
 
     /// Read the envelope details from the object's header. Needs no keys and
     /// is unauthenticated.
-    fn inspect_encryption<'py>(&self, py: Python<'py>, url: String) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
-
-        call(py, async move { inner.inspect_encryption(&url).await })
+    fn inspect_encryption<'py>(&self, py: Python<'py>, url: String) -> Awaitable<'py> {
+        call_on(py, &self.inner, |c| async move {
+            c.inspect_encryption(&url).await
+        })
     }
 });

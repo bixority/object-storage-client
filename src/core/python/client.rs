@@ -1,6 +1,6 @@
 use super::encryption::{EncryptedObjectStorageClient, Keyring};
-use super::stream::{py_async_iter_to_stream, take_byte_stream};
-use super::{call, client_to_py_err, int_in};
+use super::stream::{StreamResult, py_async_iter_to_stream, take_byte_stream};
+use super::{Awaitable, call_on, client_to_py_err, int_in};
 use crate::client::{
     Client, EncryptionInfo, ObjectMetadata, ObjectStorageClient as InternalClient,
 };
@@ -11,22 +11,17 @@ use bytes::Bytes;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyMemoryView};
-use std::sync::Arc;
 use std::time::Duration;
-
-/// Largest accepted `size_hint`: 5 TiB, the biggest S3 object. The hint sets
-/// the part size, so an absurd value must not inflate it.
-pub(super) const MAX_SIZE_HINT: u64 = 5 << 40;
 
 /// Shared body of both clients' `put_object_stream`.
 pub(super) fn put_stream<'py, C: Codec>(
     py: Python<'py>,
-    inner: Arc<Client<C>>,
+    inner: Client<C>,
     url: String,
     chunks: &Bound<'py, PyAny>,
     ctx: CallerContext,
     size_hint: Option<i128>,
-) -> PyResult<Bound<'py, PyAny>> {
+) -> Awaitable<'py> {
     let opts = upload_options(size_hint)?;
     // Refused calls (no running loop, a fork) leave the stream intact.
     let locals = super::preflight(py)?;
@@ -44,15 +39,17 @@ pub(super) fn put_stream<'py, C: Codec>(
 }
 
 /// Upload options carrying the caller's optional `size_hint`, which must be in
-/// `0..=MAX_SIZE_HINT`.
+/// `0..=MAX_OBJECT_SIZE`. The hint sets the part size, so an absurd value must
+/// not inflate it.
 fn upload_options(size_hint: Option<i128>) -> PyResult<UploadOptions> {
     let size_hint = size_hint
         .map(|n| {
             let n = u64::try_from(n)
                 .map_err(|_| PyValueError::new_err("size_hint must not be negative"))?;
-            if n > MAX_SIZE_HINT {
+            if n > crate::upload::MAX_OBJECT_SIZE {
                 return Err(PyValueError::new_err(format!(
-                    "size_hint must not exceed {MAX_SIZE_HINT} bytes (5 TiB)"
+                    "size_hint must not exceed {} bytes (5 TiB)",
+                    crate::upload::MAX_OBJECT_SIZE
                 )));
             }
             Ok(n)
@@ -97,54 +94,43 @@ pub(super) fn bytes_from_py(data: &Bound<'_, PyAny>) -> PyResult<Bytes> {
 
 /// The envelope details as a dict: `format`, `message_id`, `key_names`,
 /// `frame_length` and `context`.
-pub(super) fn encryption_to_dict(
-    py: Python<'_>,
-    info: EncryptionInfo,
-) -> PyResult<Bound<'_, PyDict>> {
-    let dict = PyDict::new(py);
-    dict.set_item("format", info.format)?;
-    dict.set_item("message_id", info.message_id)?;
-    dict.set_item("key_names", info.key_names)?;
-    dict.set_item("frame_length", info.frame_length)?;
-    dict.set_item("context", info.context)?;
-    Ok(dict)
-}
-
 impl<'py> IntoPyObject<'py> for EncryptionInfo {
     type Target = PyDict;
     type Output = Bound<'py, PyDict>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        encryption_to_dict(py, self)
+        let dict = PyDict::new(py);
+        dict.set_item("format", self.format)?;
+        dict.set_item("message_id", self.message_id)?;
+        dict.set_item("key_names", self.key_names)?;
+        dict.set_item("frame_length", self.frame_length)?;
+        dict.set_item("context", self.context)?;
+        Ok(dict)
     }
 }
 
+/// The metadata dict; the encryption keys appear only for encrypted objects.
 impl<'py> IntoPyObject<'py> for ObjectMetadata {
     type Target = PyDict;
     type Output = Bound<'py, PyDict>;
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
-        metadata_to_dict(py, self)
+        let dict = PyDict::new(py);
+        dict.set_item("location", self.location)?;
+        dict.set_item("last_modified", self.last_modified.to_rfc3339())?;
+        dict.set_item("size_bytes", self.size_bytes)?;
+        dict.set_item("content_type", self.content_type)?;
+        dict.set_item("e_tag", self.e_tag)?;
+        dict.set_item("version", self.version)?;
+        if let Some(info) = self.encryption {
+            dict.set_item("stored_size_bytes", self.stored_size_bytes)?;
+            dict.set_item("encrypted", true)?;
+            dict.set_item("encryption", info)?;
+        }
+        Ok(dict)
     }
-}
-
-/// The metadata dict; the encryption keys appear only for encrypted objects.
-fn metadata_to_dict(py: Python<'_>, stored: ObjectMetadata) -> PyResult<Bound<'_, PyDict>> {
-    let dict = PyDict::new(py);
-    dict.set_item("location", stored.location)?;
-    dict.set_item("last_modified", stored.last_modified.to_rfc3339())?;
-    dict.set_item("size_bytes", stored.size_bytes)?;
-    dict.set_item("content_type", stored.content_type)?;
-    dict.set_item("e_tag", stored.e_tag)?;
-    dict.set_item("version", stored.version)?;
-    if let Some(info) = stored.encryption {
-        dict.set_item("stored_size_bytes", stored.stored_size_bytes)?;
-        dict.set_item("encrypted", true)?;
-        dict.set_item("encryption", encryption_to_dict(py, info)?)?;
-    }
-    Ok(dict)
 }
 
 /// The signing arguments shared by both pre-sign methods.
@@ -178,11 +164,6 @@ pub(super) fn plain_client(profile: Option<String>) -> PyResult<InternalClient> 
     )
 }
 
-/// A download on its way to Python as a `ByteStream`.
-pub(super) fn stream_result(stream: crate::codec::ByteStream) -> super::stream::StreamResult {
-    super::stream::StreamResult(super::stream::RawByteStream::new(stream))
-}
-
 /// Emits the whole `#[pymethods]` block of a client class: the methods shared
 /// by both clients followed by the class's own `extra` methods. (pyo3 does not
 /// process methods produced by a macro call inside the block.)
@@ -193,28 +174,16 @@ macro_rules! client_pyclass {
             /// Delete an object. An ``http(s)://`` URL that is a ``WebDAV``
             /// collection raises ``ValueError``, because deleting it would
             /// remove everything in it; use ``delete_objects_by_prefix``.
-            fn delete_object<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.delete(&url).await })
+            fn delete_object<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.delete(&url).await })
             }
 
             /// Delete every object under the prefix. A URL that names only a
             /// bucket or container deletes everything in it. An empty URL, or
             /// the ``file://`` root, raises ``ValueError``. Symlinks below a
             /// ``file://`` prefix are removed as links and never followed.
-            fn delete_objects_by_prefix<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.delete_by_prefix(&url).await })
+            fn delete_objects_by_prefix<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.delete_by_prefix(&url).await })
             }
 
             /// List the objects under the prefix. Names are relative to the
@@ -222,14 +191,8 @@ macro_rules! client_pyclass {
             /// the prefix are not listed. The whole listing is held in
             /// memory (twice while it is converted); for a large prefix use
             /// :py:meth:`list_objects_stream`.
-            fn list_objects<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.list(&url).await })
+            fn list_objects<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.list(&url).await })
             }
 
             /// List the objects under the prefix as an async iterator of
@@ -237,17 +200,9 @@ macro_rules! client_pyclass {
             /// each), so memory stays bounded. Names are relative to the
             /// prefix. The iterator follows the rules of ``ByteStream``; use
             /// ``aclose()`` to stop the listing early.
-            fn list_objects_stream<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move {
-                    Ok($crate::python::stream::ListStreamResult(
-                        $crate::python::stream::RawListStream::new(inner.list_stream(&url)?),
-                    ))
+            fn list_objects_stream<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move {
+                    Ok($crate::python::stream::ListStreamResult(c.list_stream(&url)?))
                 })
             }
 
@@ -261,14 +216,8 @@ macro_rules! client_pyclass {
             /// ``message_id``, ``key_names``, ``frame_length`` and ``context``), read
             /// from the unauthenticated header. A missing object raises ``FileNotFoundError``; use
             /// :py:meth:`object_exists` for a non-raising presence check.
-            fn get_object_metadata<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.get_object_metadata(&url).await })
+            fn get_object_metadata<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.get_object_metadata(&url).await })
             }
 
             /// Return ``True`` if an object exists at ``url``, otherwise ``False``.
@@ -276,14 +225,8 @@ macro_rules! client_pyclass {
             /// A missing object yields ``False`` rather than raising. Use
             /// :py:meth:`get_object_metadata` or :py:meth:`get_object` if you prefer
             /// the missing case to raise ``FileNotFoundError``.
-            fn object_exists<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.exists(&url).await })
+            fn object_exists<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.exists(&url).await })
             }
 
             /// Create the bucket / container identified by ``url``.
@@ -296,14 +239,8 @@ macro_rules! client_pyclass {
             /// ``BucketAlreadyOwnedByYou``, GCS visible to the caller, Azure 409) is
             /// success; a name owned by another account or project raises
             /// ``RuntimeError``.
-            fn create_bucket<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.create_bucket(&url).await })
+            fn create_bucket<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.create_bucket(&url).await })
             }
 
             /// Return ``True`` if the bucket / container identified by ``url`` exists,
@@ -314,14 +251,8 @@ macro_rules! client_pyclass {
             /// ``s3://`` (AWS S3, `MinIO` and `SeaweedFS`), ``gs://``/``gcs://`` (Google
             /// Cloud Storage) and the Azure schemes (``az://``, ``wasb(s)://``,
             /// ``abfs(s)://``). A missing bucket yields ``False`` rather than raising.
-            fn bucket_exists<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.bucket_exists(&url).await })
+            fn bucket_exists<'py>(&self, py: Python<'py>, url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.bucket_exists(&url).await })
             }
 
             /// Copies an object; copying it onto itself does nothing. The plain
@@ -330,30 +261,16 @@ macro_rules! client_pyclass {
             /// when the destination name differs; copy it with the encrypted
             /// client. The encrypted client always decrypts and re-encrypts,
             /// never copying server-side.
-            fn copy_object<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                from_url: String,
-                to_url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.copy(&from_url, &to_url).await })
+            fn copy_object<'py>(&self, py: Python<'py>, from_url: String, to_url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.copy(&from_url, &to_url).await })
             }
 
             /// Moves an object. The source is deleted only after the destination
             /// committed and only if it is unchanged. The checks and costs are
             /// those of ``copy_object``. An ``http(s)://`` source that is a
             /// ``WebDAV`` collection raises ``ValueError``.
-            fn move_object<'py>(
-                &self,
-                py: ::pyo3::Python<'py>,
-                from_url: String,
-                to_url: String,
-            ) -> ::pyo3::PyResult<::pyo3::Bound<'py, ::pyo3::PyAny>> {
-                let inner = ::std::sync::Arc::clone(&self.inner);
-
-                $crate::python::call(py, async move { inner.move_object(&from_url, &to_url).await })
+            fn move_object<'py>(&self, py: Python<'py>, from_url: String, to_url: String) -> $crate::python::Awaitable<'py> {
+                $crate::python::call_on(py, &self.inner, |c| async move { c.move_object(&from_url, &to_url).await })
             }
 
             $($extra)*
@@ -364,7 +281,7 @@ pub(super) use client_pyclass;
 
 #[pyclass(frozen, module = "object_storage_client")]
 pub struct ObjectStorageClient {
-    pub(super) inner: Arc<InternalClient>,
+    pub(super) inner: InternalClient,
 }
 
 client_pyclass!(ObjectStorageClient, {
@@ -383,7 +300,7 @@ client_pyclass!(ObjectStorageClient, {
     #[pyo3(signature = (profile=None))]
     fn new(profile: Option<String>) -> PyResult<Self> {
         Ok(Self {
-            inner: Arc::new(plain_client(profile)?),
+            inner: plain_client(profile)?,
         })
     }
 
@@ -401,7 +318,7 @@ client_pyclass!(ObjectStorageClient, {
     ) -> PyResult<EncryptedObjectStorageClient> {
         let cfg = keyring.config(bind_object_key, frame_length)?;
         Ok(EncryptedObjectStorageClient {
-            inner: Arc::new(self.inner.with_encryption(cfg)),
+            inner: self.inner.with_encryption(cfg),
         })
     }
 
@@ -410,18 +327,14 @@ client_pyclass!(ObjectStorageClient, {
     /// The object is held in memory, and peaks at about twice its size while
     /// the result is copied into a Python ``bytes``. For large objects use
     /// :py:meth:`get_object_stream`, which keeps memory flat.
-    fn get_object<'py>(&self, py: Python<'py>, url: String) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
-
-        call(py, async move { inner.get(&url).await })
+    fn get_object<'py>(&self, py: Python<'py>, url: String) -> Awaitable<'py> {
+        call_on(py, &self.inner, |c| async move { c.get(&url).await })
     }
 
     /// Return an async iterator over the object's bytes.
-    fn get_object_stream<'py>(&self, py: Python<'py>, url: String) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
-
-        call(py, async move {
-            Ok(stream_result(inner.get_stream(&url).await?))
+    fn get_object_stream<'py>(&self, py: Python<'py>, url: String) -> Awaitable<'py> {
+        call_on(py, &self.inner, |c| async move {
+            Ok(StreamResult(c.get_stream(&url).await?))
         })
     }
 
@@ -434,11 +347,10 @@ client_pyclass!(ObjectStorageClient, {
         py: Python<'py>,
         url: String,
         data: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
+    ) -> Awaitable<'py> {
         let bytes = bytes_from_py(data)?;
 
-        call(py, async move { inner.put(&url, bytes).await })
+        call_on(py, &self.inner, |c| async move { c.put(&url, bytes).await })
     }
 
     /// Upload the bytes-like chunks of an async iterable to url.
@@ -481,10 +393,10 @@ client_pyclass!(ObjectStorageClient, {
         url: String,
         chunks: &Bound<'py, PyAny>,
         size_hint: Option<i128>,
-    ) -> PyResult<Bound<'py, PyAny>> {
+    ) -> Awaitable<'py> {
         put_stream(
             py,
-            Arc::clone(&self.inner),
+            self.inner.clone(),
             url,
             chunks,
             CallerContext::new(),
@@ -517,14 +429,12 @@ client_pyclass!(ObjectStorageClient, {
         expires_in_secs: i128,
         content_length: Option<i128>,
         content_type: Option<String>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
+    ) -> Awaitable<'py> {
         let (method, expires_in, options) =
             sign_args(method, expires_in_secs, content_length, content_type)?;
 
-        call(py, async move {
-            inner
-                .get_pre_signed_url(&url, method, expires_in, &options)
+        call_on(py, &self.inner, |c| async move {
+            c.get_pre_signed_url(&url, method, expires_in, &options)
                 .await
         })
     }
@@ -547,15 +457,13 @@ client_pyclass!(ObjectStorageClient, {
         expires_in_secs: i128,
         content_length: Option<i128>,
         content_type: Option<String>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        let inner = Arc::clone(&self.inner);
+    ) -> Awaitable<'py> {
         let (method, expires_in, options) =
             sign_args(method, expires_in_secs, content_length, content_type)?;
 
-        call(py, async move {
+        call_on(py, &self.inner, |c| async move {
             let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
-            inner
-                .get_pre_signed_urls(&refs, method, expires_in, &options)
+            c.get_pre_signed_urls(&refs, method, expires_in, &options)
                 .await
         })
     }

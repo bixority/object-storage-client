@@ -672,6 +672,7 @@ mod unix {
         // An absolute input is unchanged.
         let ring = Keyring::from_file(&target).expect("load");
         assert_eq!(ring.source.as_ref().expect("file-backed").path, target);
+        assert_eq!(ring.path(), Some(target.as_path()));
     }
 
     #[test]

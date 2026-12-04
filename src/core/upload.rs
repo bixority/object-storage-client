@@ -71,7 +71,7 @@ const UPLOAD_BUDGET: usize = 32 * 1024 * 1024;
 
 /// The largest object the providers store (5 TiB). A larger hint is a
 /// claim by the source, not a fact, and must not inflate the part size.
-const MAX_OBJECT_SIZE: u64 = 5 << 40;
+pub const MAX_OBJECT_SIZE: u64 = 5 << 40;
 
 impl Default for UploadOptions {
     fn default() -> Self {

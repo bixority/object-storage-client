@@ -132,6 +132,14 @@ def test_repr_shows_path_and_active_id_only(keyring, keyring_path):
     assert "material" not in r and "check" not in r
 
 
+def test_repr_shows_the_absolute_path_of_a_relative_one(
+    keyring_path, monkeypatch
+):
+    monkeypatch.chdir(keyring_path.parent)
+    ring = Keyring.from_file(keyring_path.name)
+    assert repr(str(keyring_path))[1:-1] in repr(ring)
+
+
 async def test_put_get_roundtrip_and_stored_bytes(secure, plain, store):
     url = f"{store}/a.bin"
     await secure.put_object(url, b"hello world")

@@ -4,8 +4,8 @@
 
 - Rust 1.100+ (edition 2024)
 - Python 3.13.9 to 3.15 and [uv](https://docs.astral.sh/uv/) for the bindings;
-  `uv sync --group dev` installs maturin 1.15+, pytest, testcontainers, ruff,
-  ty and pyright
+  `uv sync --group dev` installs maturin 1.15+, pytest, testcontainers, ruff
+  and ty
 - Docker or Podman for the integration tests (see [Testing](TESTING.md))
 - Nightly Rust and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) for
   fuzzing

@@ -173,7 +173,7 @@ def inspect(data, key_name=None, namespace=DEFAULT_NAMESPACE):
     stream = io.BytesIO(data)
     try:
         # The SDK returns (MessageHeader, raw bytes); its type comment says otherwise.
-        header, _raw = deserialize.deserialize_header(stream)  # pyright: ignore
+        header, _raw = deserialize.deserialize_header(stream)
         auth = deserialize.deserialize_header_auth(
             header.version, stream, header.algorithm
         )

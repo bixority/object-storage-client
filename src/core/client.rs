@@ -1,24 +1,24 @@
 use crate::backend::{Backend, body_stream};
-use crate::codec::{
-    ByteStream, CallerContext, Codec, Listing, Location, Plain, Resolved, Transfer, same_name,
-};
+#[cfg(feature = "encryption")]
+use crate::codec::CallerContext;
+use crate::codec::{ByteStream, Codec, Listing, Location, Plain, Resolved};
 #[cfg(feature = "encryption")]
 use crate::encryption::{EncryptionConfig, Envelope};
 use crate::registry::StoreRegistry;
-use crate::sign::{MAX_PRESIGN_EXPIRY, SignMethod, SignOptions};
-use crate::upload::{UploadOptions, put_bytes, upload_stream};
-use crate::url::{Dots, check_input, object_path, origin, parse_url, parse_url_form};
+use crate::url::{Dots, check_input, object_path, parse_url, parse_url_form};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 use std::sync::Arc;
-use std::time::Duration;
 use url::Url;
 
 #[cfg(feature = "gui")]
 mod browse;
 mod delete;
+mod presign;
+mod transfer;
+mod upload;
 #[cfg(all(test, feature = "gui"))]
 use browse::{DirPage, delete_batch};
 use delete::{delete_listed, refuse_collection};
@@ -189,94 +189,6 @@ impl<C: Codec> Client<C> {
         let r = self.resolve(url)?;
         let result = r.backend.store().get(&r.loc.path).await?;
         self.codec.get_bytes(&r.loc, result).await
-    }
-
-    /// Uploads an object's data to the given URL.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - The URL is invalid.
-    /// - The scheme is unsupported.
-    /// - There is an error putting the object to the store.
-    pub async fn put<D>(&self, url: &str, data: D) -> Result<()>
-    where
-        D: Into<Bytes>,
-    {
-        self.put_inner(url, data.into(), &CallerContext::new())
-            .await
-    }
-
-    async fn put_inner(&self, url: &str, data: Bytes, ctx: &CallerContext) -> Result<()> {
-        let r = self.resolve(url)?;
-        let defaults = UploadOptions::default();
-        // A large body takes the streaming path, so an encrypting codec seals
-        // it in slices beside the upload and never holds the whole ciphertext.
-        // `http(s)` buffers everything anyway, so it keeps the one-shot path.
-        if data.len() >= defaults.part_size && r.backend.supports_multipart() {
-            let opts = UploadOptions {
-                size_hint: Some(data.len() as u64),
-                ..defaults
-            };
-            let chunk: Result<Bytes> = Ok(data);
-            return self
-                .put_resolved(&r, futures::stream::iter([chunk]).boxed(), ctx, &opts)
-                .await;
-        }
-        let stored = self.codec.encode(&r.loc, ctx, data).await?;
-        put_bytes(r.backend.as_ref(), &r.loc.path, stored).await
-    }
-
-    /// Uploads a stream of chunks to the given URL.
-    ///
-    /// Input shorter than one part (8 MiB) is stored with a single `put`;
-    /// longer input uses a multipart upload with bounded in-flight parts. As
-    /// the size is unknown, parts are 8 MiB and providers allow 10,000 parts,
-    /// so input beyond about 78 GiB fails the upload. The
-    /// object is committed only when the input ends cleanly; on an input error,
-    /// or if the returned future is dropped, the upload is aborted. The `http(s)`
-    /// scheme has no multipart upload, so its input is buffered in memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the URL is invalid, the input yields an error, or the
-    /// store rejects the upload.
-    pub async fn put_stream<S>(&self, url: &str, data: S) -> Result<()>
-    where
-        S: Stream<Item = Result<Bytes>> + Send + 'static,
-    {
-        self.put_stream_inner(
-            url,
-            data.boxed(),
-            &CallerContext::new(),
-            &UploadOptions::default(),
-        )
-        .await
-    }
-
-    pub(crate) async fn put_stream_inner(
-        &self,
-        url: &str,
-        data: ByteStream,
-        ctx: &CallerContext,
-        opts: &UploadOptions,
-    ) -> Result<()> {
-        let r = self.resolve(url)?;
-        self.put_resolved(&r, data, ctx, opts).await
-    }
-
-    /// Uploads a stream to an already resolved location.
-    async fn put_resolved(
-        &self,
-        r: &Resolved,
-        data: ByteStream,
-        ctx: &CallerContext,
-        opts: &UploadOptions,
-    ) -> Result<()> {
-        // A refused context fails here, before the upload creates directories
-        // or staging files.
-        let stored = self.codec.encode_stream(&r.loc, ctx, data)?;
-        upload_stream(r.backend.as_ref(), &r.loc.path, stored, opts).await
     }
 
     /// Deletes an object at the given URL.
@@ -511,75 +423,6 @@ impl<C: Codec> Client<C> {
         let r = self.resolve_prefix(url)?;
         r.backend.bucket_exists(&r.loc.path).await
     }
-
-    /// Copies an object from one URL to another.
-    /// Supports cross-provider copies. Copying an object onto itself does
-    /// nothing.
-    ///
-    /// The plain client first reads the start of the source with one extra
-    /// ranged request. It refuses an encrypted object that is bound to its
-    /// name when the destination name differs, with [`Error::InvalidInput`]:
-    /// copy it with the encrypted client. The encrypted client always decrypts
-    /// and re-encrypts, never copying server-side, even inside one bucket.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - Either URL is invalid.
-    /// - Schemes are unsupported.
-    /// - There is an error copying between stores.
-    pub async fn copy(&self, from_url: &str, to_url: &str) -> Result<()> {
-        let (src, dst) = self.resolve_pair(from_url, to_url)?;
-        self.codec
-            .copy(&src, &dst, Transfer::Copy { size: None })
-            .await
-    }
-
-    /// Moves an object from one URL to another.
-    /// Supports cross-provider moves. Moving an object onto itself does
-    /// nothing. The checks and costs of [`copy`](Self::copy) apply.
-    ///
-    /// Every move, server-side or streamed, deletes the source only if it
-    /// still matches what was copied: the object's metadata is compared before
-    /// the delete. If it was gone, nothing is deleted; if it changed, for
-    /// instance because a writer replaced it or the destination is another
-    /// name for the source, the source is kept and [`Error::SourceChanged`] is
-    /// returned; the destination stays written. A rewrite with identical bytes
-    /// in the same second, on a store reporting no e-tag or version, is
-    /// indistinguishable. Only a move inside one `file://` file system is an
-    /// atomic rename.
-    ///
-    /// On `http(s)://` a `PROPFIND` first checks the source: a `WebDAV`
-    /// collection is refused with [`Error::InvalidInput`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - Either URL is invalid.
-    /// - Schemes are unsupported.
-    /// - There is an error moving between stores.
-    /// - The source changed during the move ([`Error::SourceChanged`]).
-    pub async fn move_object(&self, from_url: &str, to_url: &str) -> Result<()> {
-        let (src, dst) = self.resolve_pair(from_url, to_url)?;
-        // A store's rename is copy then delete, which would delete the object.
-        // Other aliases of one object (symlinks) are left to the codec: the
-        // encrypted one must still re-bind the object to its new name.
-        if same_name(&src.loc, &dst.loc) {
-            return Ok(());
-        }
-        self.move_resolved(&src, &dst).await
-    }
-
-    /// Moves between resolved ends: refuses a `WebDAV` collection, which the
-    /// delete would remove with everything in it, then copies and deletes.
-    async fn move_resolved(&self, src: &Resolved, dst: &Resolved) -> Result<()> {
-        refuse_collection(
-            src,
-            "moving it would remove everything in it; move the objects in it one by one",
-        )
-        .await?;
-        self.codec.copy(src, dst, Transfer::Move).await
-    }
 }
 
 impl Default for Client<Plain> {
@@ -701,42 +544,6 @@ impl Client<Envelope> {
             codec: Plain,
         }
     }
-
-    /// Like [`Self::put`], binding `ctx` into the encryption context. Keys
-    /// starting with `osc:` or `aws-crypto-` are rejected before any I/O.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the context is rejected, the URL is invalid, key
-    /// wrapping fails or the store rejects the upload.
-    pub async fn put_with_context(
-        &self,
-        url: &str,
-        data: impl Into<Bytes>,
-        ctx: &CallerContext,
-    ) -> Result<()> {
-        self.put_inner(url, data.into(), ctx).await
-    }
-
-    /// Like [`Self::put_stream`], binding `ctx` into the encryption context.
-    /// A rejected context fails before any request is made.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the context is rejected, the URL is invalid, the
-    /// input yields an error, key wrapping fails or the store rejects the upload.
-    pub async fn put_stream_with_context<S>(
-        &self,
-        url: &str,
-        data: S,
-        ctx: CallerContext,
-    ) -> Result<()>
-    where
-        S: Stream<Item = Result<Bytes>> + Send + 'static,
-    {
-        self.put_stream_inner(url, data.boxed(), &ctx, &UploadOptions::default())
-            .await
-    }
 }
 
 impl Client<Plain> {
@@ -809,127 +616,6 @@ impl Client<Plain> {
             codec: Envelope::new(cfg),
         }
     }
-
-    /// Generates a pre-signed URL granting time-limited access to the object at
-    /// `url` for the given HTTP `method`, valid for `expires_in`.
-    ///
-    /// The returned URL embeds the credentials needed for the request, so it can
-    /// be handed to a client that has no access to the storage credentials
-    /// (e.g. a browser performing a direct upload or download).
-    ///
-    /// `options` may bind a required `Content-Length` and/or `Content-Type`
-    /// into the signature (S3 only); the client must then send exactly those
-    /// header values. Pass [`SignOptions::default`] for plain signing.
-    ///
-    /// Supported for S3 (`s3://`), Google Cloud Storage (`gs://`/`gcs://`) and
-    /// Azure Blob Storage (`az://`, `wasb(s)://`, `abfs(s)://`). Local and
-    /// plain HTTP backends do not support signing.
-    ///
-    /// An `s3://` URL signed with temporary credentials stops working when that
-    /// session ends, whatever `expires_in` says.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - `expires_in` is under 1 second or over 7 days (604800 s):
-    ///   [`Error::InvalidInput`]. Temporary credentials may cap the real
-    ///   lifetime of a URL further.
-    /// - The URL is invalid.
-    /// - The URL has a `.`/`..` path segment (also percent-encoded), a query or
-    ///   a fragment, or names no object (a bucket only): [`Error::InvalidInput`].
-    /// - The scheme is unsupported, or does not support pre-signed URLs.
-    /// - `options` binds extra headers on a non-S3 backend.
-    /// - The backend fails to sign the request.
-    pub async fn get_pre_signed_url(
-        &self,
-        url: &str,
-        method: SignMethod,
-        expires_in: Duration,
-        options: &SignOptions,
-    ) -> Result<String> {
-        check_presign_expiry(expires_in)?;
-        let r = self.resolve_checked(url, Dots::Everywhere, true)?;
-        r.backend
-            .pre_signed_urls(
-                std::slice::from_ref(&r.loc.path),
-                method,
-                expires_in,
-                options,
-            )
-            .await?
-            .pop()
-            .ok_or_else(|| Error::Generic("Backend returned no pre-signed URL".into()))
-    }
-
-    /// Generates pre-signed URLs for multiple objects sharing the same backend
-    /// (scheme, userinfo, host and port), using a single signer.
-    ///
-    /// All `urls` must resolve to the same backend; otherwise an error is
-    /// returned. This is more efficient than calling [`Self::get_pre_signed_url`]
-    /// in a loop when signing many objects in the same bucket/container.
-    ///
-    /// `options` applies the same `Content-Length` / `Content-Type` binding to
-    /// every URL (S3 only); see [`Self::get_pre_signed_url`]. An `s3://` URL
-    /// signed with temporary credentials stops working when that session ends,
-    /// whatever `expires_in` says.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - `expires_in` is under 1 second or over 7 days (604800 s):
-    ///   [`Error::InvalidInput`].
-    /// - `urls` is empty, or any URL is invalid.
-    /// - Any URL has a `.`/`..` path segment (also percent-encoded), a query or
-    ///   a fragment, or names no object (a bucket only): [`Error::InvalidInput`].
-    /// - The URLs resolve to different backends.
-    /// - The scheme is unsupported, or does not support pre-signed URLs.
-    /// - `options` binds extra headers on a non-S3 backend.
-    /// - The backend fails to sign the requests.
-    pub async fn get_pre_signed_urls(
-        &self,
-        urls: &[&str],
-        method: SignMethod,
-        expires_in: Duration,
-        options: &SignOptions,
-    ) -> Result<Vec<String>> {
-        check_presign_expiry(expires_in)?;
-        let Some((first, rest)) = urls.split_first() else {
-            return Err(Error::InvalidInput("No URLs provided for signing".into()));
-        };
-
-        let first = self.resolve_checked(first, Dots::Everywhere, true)?;
-
-        let mut paths = Vec::with_capacity(urls.len());
-        let Resolved { backend, loc, .. } = first;
-        paths.push(loc.path);
-
-        for url in rest {
-            let parsed = parse_checked(url, Dots::Everywhere, true)?;
-            if origin(&parsed.url) != origin(&loc.url) {
-                return Err(Error::InvalidInput(
-                    "All URLs must belong to the same backend (scheme, userinfo, host and port)"
-                        .into(),
-                ));
-            }
-            paths.push(parsed.path);
-        }
-
-        backend
-            .pre_signed_urls(&paths, method, expires_in, options)
-            .await
-    }
-}
-
-/// Refuses a pre-signed URL lifetime outside 1 second to 7 days, for every
-/// scheme. It runs before any URL is parsed or backend built, so it needs no
-/// configuration, and no caller value reaches Azure's overflowing `chrono` add.
-fn check_presign_expiry(expires_in: Duration) -> Result<()> {
-    if (Duration::from_secs(1)..=MAX_PRESIGN_EXPIRY).contains(&expires_in) {
-        return Ok(());
-    }
-    Err(Error::InvalidInput(
-        "pre-signed URL expiry must be between 1 second and 7 days (604800 s)".into(),
-    ))
 }
 
 /// Parses `raw` and runs [`check_input`] on it, so no entry point can parse a
@@ -984,6 +670,17 @@ fn delete_root(path: &ObjectPath) -> Result<std::path::PathBuf> {
     Ok(root)
 }
 
+fn relative_name(location: ObjectPath, prefix: &ObjectPath) -> Option<String> {
+    let name = relative_str(&location, prefix)?;
+    // With no prefix the name is the whole location: take its buffer.
+    // Otherwise copy, so a collected name carries no spare capacity.
+    Some(if prefix.as_ref().is_empty() {
+        String::from(location)
+    } else {
+        name.to_owned()
+    })
+}
+
 /// Maps a metadata listing to the names strictly below `prefix` and the
 /// listed sizes.
 fn relative_listing(
@@ -992,18 +689,9 @@ fn relative_listing(
 ) -> impl Stream<Item = Result<(String, u64)>> + Send + 'static {
     listing
         .try_filter_map(move |meta| {
-            let Some(name) = relative_str(&meta.location, &prefix) else {
-                return std::future::ready(Ok(None));
-            };
             let size = meta.size;
-            // With no prefix the name is the whole location: take its buffer.
-            // Otherwise copy, so a collected name carries no spare capacity.
-            let name = if prefix.as_ref().is_empty() {
-                String::from(meta.location)
-            } else {
-                name.to_owned()
-            };
-            std::future::ready(Ok(Some((name, size))))
+            let name = relative_name(meta.location, &prefix);
+            std::future::ready(Ok(name.map(|name| (name, size))))
         })
         .map_err(Error::from)
 }

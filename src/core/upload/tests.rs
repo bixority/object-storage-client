@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::TestBackend;
+use crate::codec::ByteStream;
 use crate::error::Error;
 use async_trait::async_trait;
 use futures::stream;

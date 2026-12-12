@@ -504,6 +504,14 @@ impl Decryptor {
         self.header.as_ref()
     }
 
+    /// Takes the parsed header after its data key has been accepted.
+    pub(crate) const fn take_authenticated_header(&mut self) -> Option<Header> {
+        match self.state {
+            State::Frames(_) | State::Done => self.header.take(),
+            State::Header { .. } | State::AwaitKey { .. } | State::Failed => None,
+        }
+    }
+
     /// Marks the decryptor failed when `r` is an error. It also drops any
     /// queued plaintext.
     fn poison<T>(&mut self, r: Result<T, DecryptError>) -> Result<T, DecryptError> {

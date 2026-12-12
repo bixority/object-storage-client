@@ -1,3 +1,5 @@
+use bytes::Bytes;
+use futures::StreamExt;
 use object_storage_client::{Error, ObjectStorageClient, Result, SignMethod, SignOptions};
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -696,7 +698,7 @@ mod presign_input {
         }
         let signed = client
             .get_pre_signed_urls(
-                &["s3://b/a..b", "s3://b/c"],
+                &["s3://b/a..b".to_owned(), "s3://b/c".to_owned()],
                 SignMethod::Get,
                 Duration::from_mins(1),
                 &SignOptions::default(),
@@ -715,6 +717,19 @@ mod presign_input {
         let err = sign("/tmp/a.txt").await.expect_err("local");
         assert!(matches!(err, Error::SigningUnsupported(_)));
     }
+}
+
+#[tokio::test]
+async fn put_stream_accepts_borrowed_input() -> Result<()> {
+    let dir = tempdir()?;
+    let client = ObjectStorageClient::new();
+    let chunks = vec![Bytes::from_static(b"one"), Bytes::from_static(b"two")];
+    let input = futures::stream::iter(&chunks)
+        .then(|chunk| async move { Ok::<Bytes, Error>(Bytes::clone(chunk)) });
+    let url = Url::from_file_path(dir.path().join("borrowed")).expect("file URL");
+    client.put_stream(url.as_str(), input).await?;
+    assert_eq!(client.get(url.as_str()).await?.as_ref(), b"onetwo");
+    Ok(())
 }
 
 #[tokio::test]
@@ -1185,7 +1200,7 @@ mod modes {
 async fn an_empty_url_list_is_invalid_input() {
     let err = ObjectStorageClient::new()
         .get_pre_signed_urls(
-            &[],
+            &[] as &[&str],
             SignMethod::Get,
             Duration::from_mins(1),
             &SignOptions::default(),

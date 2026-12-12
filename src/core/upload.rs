@@ -1,7 +1,7 @@
 //! Streaming uploads: one `put` for small input, bounded multipart otherwise.
 
 use crate::backend::Backend;
-use crate::codec::ByteStream;
+use crate::codec::InputStream;
 use crate::error::{Error, Result};
 use bytes::Bytes;
 use futures::{Stream, StreamExt, stream};
@@ -370,7 +370,7 @@ async fn write(
 pub async fn upload_stream(
     backend: &dyn Backend,
     path: &ObjectPath,
-    mut data: ByteStream,
+    mut data: InputStream<'_>,
     opts: &UploadOptions,
 ) -> Result<()> {
     if let Some(dest) = backend.local_path(path)? {
@@ -514,7 +514,7 @@ pub static SYNC_FAULTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
 /// replaces a private destination with a world-readable file. Here the staging
 /// file is private until it is complete.
 mod local {
-    use super::{ByteStream, Guard, Result, UploadOptions};
+    use super::{Guard, InputStream, Result, UploadOptions};
     #[cfg(unix)]
     use crate::error::Error;
     #[cfg(unix)]
@@ -611,7 +611,7 @@ mod local {
     #[cfg(unix)]
     async fn fill(
         file: std::fs::File,
-        mut data: ByteStream,
+        mut data: InputStream<'_>,
         last: Option<u32>,
         staged: &Path,
     ) -> Result<tokio::fs::File> {
@@ -647,7 +647,7 @@ mod local {
     #[cfg(unix)]
     pub(super) async fn write(
         dest: PathBuf,
-        data: ByteStream,
+        data: InputStream<'_>,
         opts: &UploadOptions,
         guard: Option<&Guard>,
     ) -> Result<()> {
@@ -699,7 +699,7 @@ mod local {
     #[expect(clippy::unused_async, reason = "same signature as the Unix writer")]
     pub(super) async fn write(
         _dest: PathBuf,
-        _data: ByteStream,
+        _data: InputStream<'_>,
         _opts: &UploadOptions,
         _guard: Option<&Guard>,
     ) -> Result<()> {

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "gui")]
+use crate::codec::Transfer;
 
 fn client() -> ObjectStorageClient {
     ObjectStorageClient::with_vars(std::collections::HashMap::new())

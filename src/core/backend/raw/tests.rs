@@ -90,6 +90,21 @@ async fn error_bodies_are_capped_and_stripped_of_control_characters() {
     assert_eq!(error_body_of(b"short".to_vec()).await, "short");
 }
 
+#[test]
+fn an_oversized_single_chunk_is_capped_before_it_is_appended() {
+    let chunk = vec![b'x'; DOCUMENT_LIMIT * 2];
+    let mut body = Vec::with_capacity(DOCUMENT_LIMIT);
+    append_capped(&mut body, &chunk, DOCUMENT_LIMIT);
+    assert_eq!(body, chunk[..DOCUMENT_LIMIT]);
+    assert_eq!(body.capacity(), DOCUMENT_LIMIT);
+
+    let mut body = Vec::with_capacity(16);
+    body.extend_from_slice(b"prefix");
+    append_capped(&mut body, &chunk, 8);
+    assert_eq!(body, b"prefixxx");
+    assert_eq!(body.capacity(), 16);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_request_that_never_gets_an_answer_is_sent_three_times() {
     let port = stub::closed_port();

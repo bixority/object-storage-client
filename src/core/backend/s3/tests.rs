@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::stub::{Reply, Request, serve, serve_cut};
+use crate::backend::{AwsProfile, Shared, Vars};
 use crate::codec::Transfer;
 use object_store::ObjectStoreExt;
 use url::Url;

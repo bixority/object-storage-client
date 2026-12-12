@@ -1,7 +1,7 @@
 //! The browsing operations of the GUI: one directory page, batched deletes
 //! and transfers between two clients.
 
-use super::{Client, parse_checked, relative_str};
+use super::{Client, parse_checked, relative_name};
 use crate::backend::{Backend, DirEntry};
 use crate::codec::{Codec, Transfer, same_name};
 use crate::error::{Error, Result};
@@ -91,15 +91,13 @@ impl<C: Codec> Client<C> {
         entries.extend(
             listed
                 .prefixes
-                .iter()
-                .filter_map(|p| relative_str(p, &path))
-                .map(|name| DirEntry::Folder {
-                    name: name.to_owned(),
-                }),
+                .into_iter()
+                .filter_map(|p| relative_name(p, &path))
+                .map(|name| DirEntry::Folder { name }),
         );
         entries.extend(listed.objects.into_iter().filter_map(|o| {
-            relative_str(&o.location, &path).map(|name| DirEntry::Object {
-                name: name.to_owned(),
+            relative_name(o.location, &path).map(|name| DirEntry::Object {
+                name,
                 size: o.size,
                 modified: o.modified,
                 state: o.state,

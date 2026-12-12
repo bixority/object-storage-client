@@ -83,10 +83,14 @@ pub async fn read_capped(mut response: reqwest::Response, limit: usize) -> Vec<u
     while body.len() < limit
         && let Ok(Some(chunk)) = response.chunk().await
     {
-        body.extend_from_slice(&chunk);
+        append_capped(&mut body, &chunk, limit);
     }
-    body.truncate(limit);
     body
+}
+
+fn append_capped(body: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    let take = chunk.len().min(limit - body.len());
+    body.extend_from_slice(&chunk[..take]);
 }
 
 /// The most of an answer's document that [`read_document`] keeps.
@@ -116,9 +120,8 @@ pub async fn read_document(mut response: reqwest::Response) -> Result<String> {
         } else {
             &chunk[..]
         };
-        body.extend_from_slice(chunk);
+        append_capped(&mut body, chunk, DOCUMENT_LIMIT);
     }
-    body.truncate(DOCUMENT_LIMIT);
     // A body that is valid UTF-8 (nearly always) is taken over without a copy.
     Ok(String::from_utf8(body)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))

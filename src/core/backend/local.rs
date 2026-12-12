@@ -22,13 +22,12 @@ use object_store::{
 };
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::fs::Metadata;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 use url::Url;
-use walkdir::{DirEntry, WalkDir};
+use walkdir::{DirEntry, Metadata, WalkDir};
 
 pub struct LocalBackend {
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -283,7 +282,7 @@ fn get_etag(metadata: &Metadata) -> String {
 
 #[cfg(unix)]
 fn get_inode(metadata: &Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::ino(metadata)
+    walkdir::os::unix::MetadataExt::ino(metadata)
 }
 
 #[cfg(not(unix))]

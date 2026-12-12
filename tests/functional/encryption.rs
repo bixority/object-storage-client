@@ -67,6 +67,21 @@ async fn roundtrips_by_put_and_by_stream() -> Result<()> {
 }
 
 #[tokio::test]
+async fn put_stream_accepts_borrowed_input() -> Result<()> {
+    let dir = tempdir()?;
+    let client = secure();
+    let chunks = vec![Bytes::from_static(b"one"), Bytes::from_static(b"two")];
+    let input = futures::stream::iter(&chunks)
+        .then(|chunk| async move { Ok::<Bytes, Error>(Bytes::clone(chunk)) });
+    let url = url_of(&dir, "borrowed");
+    client
+        .put_stream_with_context(&url, input, BTreeMap::new())
+        .await?;
+    assert_eq!(client.get(&url).await?.as_ref(), b"onetwo");
+    Ok(())
+}
+
+#[tokio::test]
 async fn large_put_and_get_roundtrip() -> Result<()> {
     let dir = tempdir()?;
     let client = secure();

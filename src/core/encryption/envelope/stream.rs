@@ -8,7 +8,7 @@ use futures::stream::{self, BoxStream};
 use url::Url;
 
 use super::{EncryptionConfig, Envelope, SLICE, caller_context, read_err};
-use crate::codec::{ByteStream, CallerContext, Location};
+use crate::codec::{CallerContext, InputStream, Location};
 use crate::encryption::context::EncryptionContext;
 use crate::encryption::frame::{Decryptor, Encryptor, Progress};
 use crate::encryption::header::Header;
@@ -17,11 +17,11 @@ use crate::encryption::suite::DecryptError;
 use crate::error::{Error, Result};
 
 /// State of an encrypting stream: header, frames, then done.
-pub(super) enum EncodeState {
+pub(super) enum EncodeState<'a> {
     Start {
         envelope: Envelope,
         context: EncryptionContext,
-        plain: ByteStream,
+        plain: InputStream<'a>,
     },
     /// Like `Start`, but the caller context comes from `slot`, which the
     /// decrypting `plain` fills before it yields anything. The first item of
@@ -30,23 +30,23 @@ pub(super) enum EncodeState {
         envelope: Envelope,
         loc: Location,
         slot: Arc<OnceLock<CallerContext>>,
-        plain: ByteStream,
+        plain: InputStream<'a>,
     },
     Run {
         enc: Encryptor,
-        plain: ByteStream,
+        plain: InputStream<'a>,
         cur: Bytes,
     },
     Done,
 }
 
-impl EncodeState {
+impl<'a> EncodeState<'a> {
     /// Begins the message with `context` and moves to `Run`, with `cur` as the
     /// first plaintext chunk. A failed context or begin ends the stream.
     async fn started(
         envelope: &Envelope,
         context: Result<EncryptionContext>,
-        plain: ByteStream,
+        plain: InputStream<'a>,
         cur: Bytes,
     ) -> (Result<Bytes>, Self) {
         let begun = match context {
@@ -155,14 +155,16 @@ pub(super) enum OnHeader {
 impl DecodeState {
     /// Handles the authenticated header once. Returns true when it differs
     /// from the expected one.
-    fn header_changed(&mut self, dec: &Decryptor) -> bool {
-        let Some(got) = dec.header() else {
+    fn header_changed(&mut self, dec: &mut Decryptor) -> bool {
+        if dec.header().is_none() {
             return false;
-        };
+        }
         match self.on_header.take() {
-            Some(OnHeader::Expect(x)) => x != *got,
+            Some(OnHeader::Expect(x)) => dec.header().is_some_and(|got| x != *got),
             Some(OnHeader::Fill(slot)) => {
-                let _ = slot.set(caller_context(got));
+                if let Some(got) = dec.take_authenticated_header() {
+                    let _ = slot.set(caller_context(got));
+                }
                 false
             }
             None => false,
@@ -194,7 +196,7 @@ impl DecodeState {
                     // `push` unwraps the key before returning, so the header
                     // is authenticated (tag and, with binding on, `osc:key`)
                     // as soon as it exists. Handle it once.
-                    if self.header_changed(&dec) {
+                    if self.header_changed(&mut dec) {
                         return Some((Err(Error::Changed), self));
                     }
                     self.dec = Some(dec);

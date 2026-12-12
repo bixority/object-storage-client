@@ -462,8 +462,7 @@ client_pyclass!(ObjectStorageClient, {
             sign_args(method, expires_in_secs, content_length, content_type)?;
 
         call_on(py, &self.inner, |c| async move {
-            let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
-            c.get_pre_signed_urls(&refs, method, expires_in, &options)
+            c.get_pre_signed_urls(&urls, method, expires_in, &options)
                 .await
         })
     }

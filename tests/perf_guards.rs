@@ -260,7 +260,7 @@ fn reencrypting_copy_streams_in_bounded_memory() {
         // `enc_b` has a different active key, so this is a re-encryption.
         let ((), usage) = measure(async || f.enc_b.copy(&src, &dst).await.expect("copy")).await;
         show("enc copy (re-encrypt) 64 MiB", &usage);
-        // Measured: 1874 allocations (with a 64-entry caller context).
+        // Measured: 1734 allocations (with a 64-entry caller context).
         at_most("copy allocs", usage.allocs, 2800);
         at_most("copy peak", usage.peak_above_base, 4 * MIB);
 
@@ -377,7 +377,7 @@ fn listing_a_page_allocates_a_bounded_number_per_entry() {
         let (page, used) = measure(async || list_page(&client, &dir, None, 1000).await).await;
         assert_eq!(page.expect("page").entries.len(), n);
         show("list_page of 1000 S3 entries", &used);
-        // Measured: about 3.2 allocations per entry (the key, the path and the
+        // Measured: about 2.2 allocations per entry (the key, the path and the
         // class); parsing allocated about 35 per entry before it borrowed.
         at_most("S3 listing allocs", used.allocs, 5 * n);
     });

@@ -619,7 +619,10 @@ pub fn settings_of(set: &ProfileSet, profile: &str, ignore_endpoints: bool) -> S
                         .sub_property_name("endpoint_url")
                         .build()
                         .ok()?;
-                    set.other_sections().get(&key).map(String::as_str)
+                    set.other_sections()
+                        .get(&key)
+                        .map(String::as_str)
+                        .filter(|v| !v.is_empty())
                 })
                 .or_else(|| p.get("endpoint_url"))
         })

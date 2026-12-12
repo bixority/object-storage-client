@@ -20,8 +20,8 @@ use super::keys::{KeyError, KeyProvider, Keyring};
 use super::suite::{DecryptError, fresh_message_material};
 use crate::backend::{Backend, MAX_PREALLOC, body_stream, into_parts};
 use crate::codec::{
-    ByteStream, CallerContext, Codec, Location, Resolved, Transfer, delete_unchanged_source,
-    same_object, sealed,
+    ByteStream, CallerContext, Codec, InputStream, Location, Resolved, Transfer,
+    delete_unchanged_source, same_object, sealed,
 };
 use crate::error::{Error, Result};
 use crate::types::{EncryptionInfo, ObjectMetadata};
@@ -257,7 +257,11 @@ impl Envelope {
     }
 
     /// Encrypting stream that writes a header with `context`.
-    fn encode_with(&self, context: EncryptionContext, plain: ByteStream) -> ByteStream {
+    fn encode_with<'a>(
+        &self,
+        context: EncryptionContext,
+        plain: InputStream<'a>,
+    ) -> InputStream<'a> {
         futures::stream::unfold(
             EncodeState::Start {
                 envelope: self.clone(),
@@ -349,10 +353,13 @@ fn caller_pairs(header: &Header) -> impl Iterator<Item = (&str, &str)> {
     header.context.iter().filter(|(k, _)| !is_reserved(k))
 }
 
-/// [`caller_pairs`] as an owned map.
-fn caller_context(header: &Header) -> CallerContext {
-    caller_pairs(header)
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+/// [`caller_pairs`] as an owned map, moving the header's strings.
+fn caller_context(header: Header) -> CallerContext {
+    header
+        .context
+        .0
+        .into_iter()
+        .filter(|(k, _)| !is_reserved(k))
         .collect()
 }
 
@@ -373,12 +380,12 @@ impl sealed::CodecImpl for Envelope {
         crate::error::blocking("encryption", move || seal_all(&header, enc, &data)).await
     }
 
-    fn encode_stream(
+    fn encode_stream<'a>(
         &self,
         loc: &Location,
         ctx: &CallerContext,
-        plain: ByteStream,
-    ) -> Result<ByteStream> {
+        plain: InputStream<'a>,
+    ) -> Result<InputStream<'a>> {
         Ok(self.encode_with(self.context(loc, ctx)?, plain))
     }
 

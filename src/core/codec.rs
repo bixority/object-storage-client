@@ -27,8 +27,11 @@ pub(crate) use plain_copy::{delete_unchanged_source, same_name, same_object, ser
 /// encrypted client reserves keys starting with `osc:` or `aws-crypto-`.
 pub type CallerContext = BTreeMap<String, String>;
 
-/// A boxed stream of byte chunks.
-pub type ByteStream = BoxStream<'static, Result<Bytes>>;
+/// A boxed input stream of byte chunks, valid for the duration of an upload.
+pub type InputStream<'a> = BoxStream<'a, Result<Bytes>>;
+
+/// A boxed, owned stream of byte chunks returned by a download.
+pub type ByteStream = InputStream<'static>;
 
 /// A boxed stream of listing results; see
 /// [`Client::list_stream`](crate::client::Client::list_stream).
@@ -36,8 +39,8 @@ pub(crate) type Listing<T> = BoxStream<'static, Result<T>>;
 
 pub(crate) mod sealed {
     use super::{
-        Backend, ByteStream, Bytes, CallerContext, GetResult, ObjectMetadata, ObjectPath, Result,
-        Url,
+        Backend, ByteStream, Bytes, CallerContext, GetResult, InputStream, ObjectMetadata,
+        ObjectPath, Result, Url,
     };
     use futures::stream::BoxStream;
     use std::sync::Arc;
@@ -82,12 +85,12 @@ pub(crate) mod sealed {
 
         /// Encodes a stream of plaintext chunks into stored bytes. Rejects a
         /// write context the codec would refuse here, before any I/O.
-        fn encode_stream(
+        fn encode_stream<'a>(
             &self,
             loc: &Location,
             ctx: &CallerContext,
-            plain: ByteStream,
-        ) -> Result<ByteStream>;
+            plain: InputStream<'a>,
+        ) -> Result<InputStream<'a>>;
 
         /// Decodes a stream of stored bytes into plaintext chunks.
         fn decode(
@@ -158,12 +161,12 @@ impl sealed::CodecImpl for Plain {
         std::future::ready(Ok(data))
     }
 
-    fn encode_stream(
+    fn encode_stream<'a>(
         &self,
         _loc: &Location,
         _ctx: &CallerContext,
-        plain: ByteStream,
-    ) -> Result<ByteStream> {
+        plain: InputStream<'a>,
+    ) -> Result<InputStream<'a>> {
         Ok(plain)
     }
 

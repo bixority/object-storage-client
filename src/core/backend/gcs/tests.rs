@@ -557,6 +557,17 @@ mod list_buckets {
 }
 
 /// `delete_if_unchanged` of `a b/c` against a stub answering `replies`.
+/// A JSON API batch reply to a one-object delete: `status_line` is the embedded
+/// answer for the object. The store matches parts by the index after `+` in
+/// `Content-ID`, so the batch id is arbitrary.
+fn batch_delete_reply(status_line: &str) -> Reply {
+    let body = format!(
+        "--batch_reply\r\nContent-Type: application/http\r\n\
+         Content-ID: <response-batch+0>\r\n\r\n{status_line}\r\n\r\n\r\n--batch_reply--\r\n"
+    );
+    Reply::new(200, body).header("Content-Type", "multipart/mixed; boundary=batch_reply")
+}
+
 async fn conditional_delete(replies: Vec<Reply>, read: &ObjectMeta) -> (Result<()>, Vec<Request>) {
     let stub = serve(replies).await;
     // The store, which a plain delete goes through, talks to the stub too.
@@ -602,21 +613,33 @@ async fn a_conditional_delete_maps_the_answers() {
 
 #[tokio::test]
 async fn a_server_without_conditional_deletes_gets_a_plain_delete() {
-    let replies = vec![Reply::new(501, ""), Reply::new(204, "")];
+    let replies = vec![
+        Reply::new(501, ""),
+        batch_delete_reply("HTTP/1.1 204 No Content"),
+    ];
     let (done, requests) = conditional_delete(replies, &meta(Some("7"))).await;
     done.expect("fallback");
     assert_eq!(requests.len(), 2);
     assert!(requests[0].line.contains("ifGenerationMatch=7"));
-    assert!(!requests[1].line.contains("ifGenerationMatch"));
+    // The plain delete is one JSON API batch request for the one object.
+    assert!(
+        requests[1].line.starts_with("POST /batch/storage/v1 "),
+        "{}",
+        requests[1].line
+    );
 }
 
 #[tokio::test]
 async fn a_delete_without_a_usable_generation_is_plain() {
     for version in [None, Some("0"), Some("abc")] {
-        let (done, requests) = conditional_delete(vec![Reply::new(204, "")], &meta(version)).await;
+        let reply = batch_delete_reply("HTTP/1.1 204 No Content");
+        let (done, requests) = conditional_delete(vec![reply], &meta(version)).await;
         done.expect("delete");
         assert_eq!(requests.len(), 1, "{version:?}");
-        assert!(requests[0].line.starts_with("DELETE "), "{version:?}");
+        assert!(
+            requests[0].line.starts_with("POST /batch/storage/v1 "),
+            "{version:?}"
+        );
         assert!(
             !requests[0].line.contains("ifGenerationMatch"),
             "{version:?}"

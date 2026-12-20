@@ -14,11 +14,13 @@
 //! neither. The `src/core/upload.rs` and `src/core/encryption/envelope.rs` tests pin
 //! those with instrumented stores.
 //!
-//! Two blind spots to keep in mind:
+//! Three blind spots to keep in mind:
 //! - The counter sees only the Rust heap. AWS-LC's AEAD contexts come from libc
 //!   malloc (today one per message, built in `suite::derive`), so a per-frame
 //!   key rebuild would not show here, although per-frame HKDF re-derivation
 //!   would.
+//! - `realloc` is counted by its net size change; a moving realloc's transient
+//!   old-plus-new allocation is not. Compare process RSS for buffer-growth work.
 //! - `file://` writes never take the multipart path and `file://` reads arrive
 //!   in 512 KiB chunks, not the ~16 KiB HTTP chunks. Multipart bytes in flight
 //!   and small-chunk decoding are guarded by the `src/upload.rs` and

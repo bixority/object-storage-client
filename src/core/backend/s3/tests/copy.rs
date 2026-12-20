@@ -324,13 +324,30 @@ async fn a_copy_over_five_gib_streams_without_a_copy_request() {
 #[tokio::test]
 async fn a_move_without_a_copy_result_keeps_the_source() {
     let keep_alive = " ".repeat(10_000);
+    let trailing_error = format!("{COPY_RESULT}<Error><Code>InternalError</Code></Error>");
+    let nested_error = COPY_RESULT.replace(
+        "</CopyObjectResult>",
+        "<Error><Code>InternalError</Code></Error></CopyObjectResult>",
+    );
+    let over_limit = format!("{}{COPY_RESULT}", " ".repeat(64 * 1024));
     for body in [
         "",
         "   \n  ",
         "<html>hi</html>",
+        "<CopyObjectResult>",
+        "<CopyObjectResult></CopyObjectResult><CopyObjectResult/>",
+        &nested_error,
+        &trailing_error,
+        &over_limit,
         &format!("{keep_alive}<CopyObjectRes"),
     ] {
-        let replies = vec![head_reply(), Reply::new(200, body)];
+        let replies = vec![
+            head_reply(),
+            Reply::new(200, body),
+            head_reply(),
+            head_reply(),
+            Reply::new(204, ""),
+        ];
         let (done, lines) = copy_through_codec(replies, true).await;
         done.expect_err(body);
         assert_eq!(lines, ["HEAD /src/a", "PUT /bkt/b"], "{body:?}");

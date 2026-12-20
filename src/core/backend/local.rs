@@ -253,7 +253,7 @@ fn entry_meta(entry: &DirEntry, location: ObjectPath) -> object_store::Result<Op
     }
 }
 
-// `convert_metadata`, `get_etag` and `get_inode` mirror object_store 0.14.2
+// `convert_metadata`, `get_etag` and `get_inode` mirror object_store 0.14.3
 // (`local.rs`), so the e_tag of a listed file equals the one `head` returns.
 fn convert_metadata(metadata: &Metadata, location: ObjectPath) -> ObjectMeta {
     let last_modified = metadata
@@ -303,7 +303,7 @@ async fn spawn_blocking<T: Send + 'static>(
 const CHUNK_SIZE: usize = 1024;
 
 /// The recursive no-follow listing: `LocalFileSystem::list_with_maybe_offset`
-/// from `object_store` 0.14.2 with `follow_links(false)` and symlinks skipped.
+/// from `object_store` 0.14.3 with `follow_links(false)` and symlinks skipped.
 fn list_no_follow(
     prefix: Option<&ObjectPath>,
     offset: Option<&ObjectPath>,

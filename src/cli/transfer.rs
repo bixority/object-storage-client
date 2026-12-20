@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
+use tokio_util::task::AbortOnDropHandle;
 
 // Read and write buffer size for local files: the local store's read chunk,
 // and above the upload coalescing threshold, so uploaded chunks go into parts
@@ -439,14 +440,15 @@ async fn upload_dir_recursive<C: Codec>(
     // of at least one part buffers several parts while it uploads, so it takes
     // `LARGE_FILE_WEIGHT` of the `FILES_IN_FLIGHT` permits and only a couple of
     // them run together, which bounds memory to a few part buffers.
-    let budget = Budget::new(FILES_IN_FLIGHT);
+    let budget = Arc::new(Budget::new(FILES_IN_FLIGHT));
 
     // `try_collect` stops at the first failure: no further file is started and
     // the uploads still running are dropped, which aborts them. `main` then
     // waits for those aborts to finish.
     files
         .map(|file| {
-            let budget = &budget;
+            let budget = Arc::clone(&budget);
+            let client = Client::clone(client);
             async move {
                 let file = file?;
                 let dst_url = destination_url(dst_root, &file.rel)?;
@@ -463,12 +465,17 @@ async fn upload_dir_recursive<C: Codec>(
                 let source = tokio::fs::File::from_std(local.file);
                 // A regular file's mode is copied as it is on a `file://` destination.
                 let mode = cfg!(unix).then_some(local.mode);
-                budget
-                    .run(
-                        budget.weight(size),
-                        put_opened(client, source, &dst_url, shown, Some(size), mode),
-                    )
-                    .await
+                let weight = budget.weight(size);
+                AbortOnDropHandle::new(tokio::spawn(async move {
+                    budget
+                        .run(
+                            weight,
+                            put_opened(&client, source, &dst_url, shown, Some(size), mode),
+                        )
+                        .await
+                }))
+                .await
+                .map_err(CliError::Task)?
             }
         })
         .buffer_unordered(FILES_IN_FLIGHT)

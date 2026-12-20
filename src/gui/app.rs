@@ -4,9 +4,9 @@ use super::action::{Action, Command, Event, Msg, SelectOp, update};
 use super::keys::map_key;
 use super::model::{AppState, Closing};
 use super::view;
-use super::worker::WorkerHandle;
+use super::worker::{EVENT_CAPACITY, WorkerHandle};
 use eframe::egui;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
@@ -71,17 +71,44 @@ impl App {
     }
 }
 
+fn coalesce_progress(events: Vec<Event>) -> impl Iterator<Item = Event> {
+    let mut latest = HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        if let Event::Progress { job, .. } = event {
+            latest.insert(*job, index);
+        }
+    }
+    events
+        .into_iter()
+        .enumerate()
+        .filter(move |(index, event)| match event {
+            Event::Progress { job, .. } => latest.get(job) == Some(index),
+            _ => true,
+        })
+        .map(|(_, event)| event)
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        loop {
+        let mut events = Vec::with_capacity(EVENT_CAPACITY);
+        let mut disconnected = false;
+        for _ in 0..EVENT_CAPACITY {
             match self.worker.events.try_recv() {
-                Ok(event) => self.apply(Msg::Event(event)),
+                Ok(event) => events.push(event),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.worker_gone();
+                    disconnected = true;
                     break;
                 }
             }
+        }
+        for event in coalesce_progress(events) {
+            self.apply(Msg::Event(event));
+        }
+        if disconnected {
+            self.worker_gone();
+        } else if !self.worker.events.is_empty() {
+            ctx.request_repaint();
         }
         if ctx.input(|i| i.viewport().close_requested()) && self.state.closing != Closing::Done {
             self.apply(Msg::Action(Action::CloseRequested));
@@ -155,5 +182,37 @@ impl eframe::App for StartupErrorApp {
         if view::draw_startup_error(ui, &self.message) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::model::{JobId, Outcome};
+
+    fn progress(done: usize) -> Event {
+        Event::Progress {
+            job: JobId(1),
+            done,
+            total: 10,
+            current: "x".to_owned(),
+        }
+    }
+
+    #[test]
+    fn only_older_progress_is_coalesced() {
+        let finished = Event::Finished {
+            job: JobId(1),
+            outcome: Outcome::default(),
+        };
+        let got: Vec<_> = coalesce_progress(vec![
+            progress(1),
+            Event::Interrupted,
+            progress(2),
+            progress(3),
+            finished.clone(),
+        ])
+        .collect();
+        assert_eq!(got, vec![Event::Interrupted, progress(3), finished]);
     }
 }

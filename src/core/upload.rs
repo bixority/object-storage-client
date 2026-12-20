@@ -605,17 +605,14 @@ mod local {
         create_staging(dest, create).map(|(f, s)| (f, s, last))
     }
 
-    /// Writes `data` into `file` (the staging file at `staged`) and gives it
-    /// its final mode `last`, if there is one. Returns the file, not yet
-    /// synced.
+    /// Writes `data` into `file` (the staging file at `staged`). Returns the
+    /// flushed file, not yet synced.
     #[cfg(unix)]
     async fn fill(
         file: std::fs::File,
         mut data: InputStream<'_>,
-        last: Option<u32>,
         staged: &Path,
     ) -> Result<tokio::fs::File> {
-        use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncWriteExt;
 
         // Network chunks are small (a TLS record is 16 KiB): buffer them so a
@@ -633,36 +630,27 @@ mod local {
         // discard unflushed data.
         out.flush().await.map_err(|e| io_err(&e, "write", staged))?;
         let file = out.into_inner();
+        Ok(file)
+    }
+
+    /// Applies the final mode, syncs and commits a filled staging file.
+    #[cfg(unix)]
+    async fn finish(
+        file: tokio::fs::File,
+        last: Option<u32>,
+        dest: PathBuf,
+        mut staging: RemoveOnDrop,
+        guard: Option<&Guard>,
+    ) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let staged = staging.path();
         if let Some(mode) = last {
             file.set_permissions(std::fs::Permissions::from_mode(mode))
                 .await
                 .map_err(|e| io_err(&e, "set permissions of", staged))?;
         }
-        Ok(file)
-    }
 
-    /// Streams `data` into a private staging file next to `dest`, applies the
-    /// final mode and renames it over `dest`. On any error, or if the future
-    /// is dropped, the staging file is removed and `dest` is untouched.
-    #[cfg(unix)]
-    pub(super) async fn write(
-        dest: PathBuf,
-        data: InputStream<'_>,
-        opts: &UploadOptions,
-        guard: Option<&Guard>,
-    ) -> Result<()> {
-        let (source_mode, source_path, moving) =
-            (opts.source_mode, opts.source_path.clone(), opts.move_source);
-        // The closure owns the guard, so a dropped future cannot leak the file.
-        // It hands `dest` back.
-        let (file, mut staging, last, dest) = crate::error::blocking("Local write", move || {
-            open_staging(&dest, source_mode, source_path.as_deref(), moving)
-                .map(|(file, staging, last)| (file, staging, last, dest))
-        })
-        .await??;
-        let staged = staging.path();
-
-        let file = fill(file, data, last, staged).await?;
         // Only a successful fsync reports a deferred write error (full disk,
         // quota, I/O error), and `drop` would discard a failing close. A
         // failure leaves the staging guard to remove the file, so the old
@@ -695,6 +683,148 @@ mod local {
             .map_err(|(e, dir)| io_err(&e, "sync directory", &dir))
     }
 
+    /// Streams `data` into a private staging file next to `dest`, applies the
+    /// final mode and renames it over `dest`. On any error, or if the future
+    /// is dropped, the staging file is removed and `dest` is untouched.
+    #[cfg(unix)]
+    pub(super) async fn write(
+        dest: PathBuf,
+        data: InputStream<'_>,
+        opts: &UploadOptions,
+        guard: Option<&Guard>,
+    ) -> Result<()> {
+        let (source_mode, source_path, moving) =
+            (opts.source_mode, opts.source_path.clone(), opts.move_source);
+        // The closure owns the guard, so a dropped future cannot leak the file.
+        // It hands `dest` back.
+        let (file, staging, last, dest) = crate::error::blocking("Local write", move || {
+            open_staging(&dest, source_mode, source_path.as_deref(), moving)
+                .map(|(file, staging, last)| (file, staging, last, dest))
+        })
+        .await??;
+        let file = fill(file, data, staging.path()).await?;
+        finish(file, last, dest, staging, guard).await
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(super) static COPY_RANGE_BYTES: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+    pub(super) static COPY_RANGE_FAULTS: std::sync::Mutex<Vec<PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    struct CancelCopy(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl Drop for CancelCopy {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Copies a file range through the same private staging and durable commit
+    /// as `write`. Returns `false` before changing the destination when the
+    /// kernel or filesystem cannot service `copy_file_range`.
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android")),
+        expect(clippy::unused_async)
+    )]
+    pub(super) async fn copy_file(
+        source: &std::fs::File,
+        dest: &Path,
+        start: u64,
+        len: u64,
+        opts: &UploadOptions,
+        guard: Option<&Guard>,
+    ) -> Result<bool> {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = (source, dest, start, len, opts, guard);
+            return Ok(false);
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let source = source
+                .try_clone()
+                .map_err(|e| io_err(&e, "copy to", dest))?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _cancel_guard = CancelCopy(Arc::clone(&cancel));
+            let stopped = Arc::clone(&cancel);
+            let dest = dest.to_path_buf();
+            let (source_mode, source_path, moving) =
+                (opts.source_mode, opts.source_path.clone(), opts.move_source);
+            let copied = crate::error::blocking("Local kernel copy", move || {
+                let (file, staging, last) =
+                    open_staging(&dest, source_mode, source_path.as_deref(), moving)?;
+                #[cfg(test)]
+                if COPY_RANGE_FAULTS
+                    .lock()
+                    .is_ok_and(|set| set.contains(&dest))
+                {
+                    return Ok(None);
+                }
+                let (mut input, mut output, mut left) = (start, 0_u64, len);
+                while left > 0 {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    let want = usize::try_from(left.min(64 << 20)).unwrap_or(usize::MAX);
+                    match rustix::fs::copy_file_range(
+                        &source,
+                        Some(&mut input),
+                        &file,
+                        Some(&mut output),
+                        want,
+                    ) {
+                        Ok(0) => {
+                            return Err(io_err(
+                                &io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "the source was shortened during the copy",
+                                ),
+                                "read",
+                                &dest,
+                            ));
+                        }
+                        Ok(n) => {
+                            left -= n as u64;
+                            #[cfg(test)]
+                            COPY_RANGE_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => {
+                            let error = io::Error::from(e);
+                            if output == 0
+                                && matches!(
+                                    error.kind(),
+                                    io::ErrorKind::Unsupported
+                                        | io::ErrorKind::InvalidInput
+                                        | io::ErrorKind::CrossesDevices
+                                        | io::ErrorKind::PermissionDenied
+                                )
+                            {
+                                return Ok(None);
+                            }
+                            return Err(io_err(&error, "copy to", &dest));
+                        }
+                    }
+                }
+                Ok(Some((file, staging, last, dest)))
+            })
+            .await??;
+            let Some((file, staging, last, dest)) = copied else {
+                return Ok(false);
+            };
+            finish(tokio::fs::File::from_std(file), last, dest, staging, guard).await?;
+            Ok(true)
+        }
+    }
+
     #[cfg(not(unix))]
     #[expect(clippy::unused_async, reason = "same signature as the Unix writer")]
     pub(super) async fn write(
@@ -705,6 +835,17 @@ mod local {
     ) -> Result<()> {
         unreachable!("only Unix backends have a local path")
     }
+}
+
+#[cfg(unix)]
+pub async fn copy_local_file(
+    source: &std::fs::File,
+    dest: &std::path::Path,
+    start: u64,
+    len: u64,
+    opts: &UploadOptions,
+) -> Result<bool> {
+    local::copy_file(source, dest, start, len, opts, None).await
 }
 
 #[cfg(test)]

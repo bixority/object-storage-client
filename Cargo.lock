@@ -2795,9 +2795,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "object-storage-client"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "alloc-counter",
  "async-trait",
@@ -3480,8 +3480,10 @@ dependencies = [
  "proptest",
  "pyo3",
  "pyo3-async-runtimes",
+ "quick-xml 0.42.0",
  "reqwest",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "tempfile",
  "testcontainers",
@@ -5076,6 +5078,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

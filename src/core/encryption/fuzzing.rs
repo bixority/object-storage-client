@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use bytes::{Bytes, BytesMut};
 
 use super::context::EncryptionContext;
-use super::fixtures::{self, dek, drive_whole, edk, small_limits};
+use super::fixtures::{self, dek, edk, small_limits};
 use super::frame::{Decryptor, Encryptor, Progress};
 use super::header::{DecodeLimits, HeaderCodec, HeaderParse};
 use super::keys::DataKey;
@@ -165,25 +165,6 @@ pub fn encrypt_mutate(data: &[u8]) {
         usize::from(*dec_piece)
     };
     let (released, result) = drive(&msg, piece);
-    let whole = drive_whole(
-        Decryptor::new(small_limits(), None),
-        &msg,
-        || piece,
-        |d| d.set_data_key(&DEK),
-    );
-    match (&result, &whole) {
-        (Ok(()), Ok(got)) => assert_eq!(
-            &got[..],
-            &released[..],
-            "whole-object read released other plaintext"
-        ),
-        (Err(a), Err(b)) => assert_eq!(
-            format!("{a:?}"),
-            format!("{b:?}"),
-            "whole-object read failed differently"
-        ),
-        _ => panic!("streaming gave {result:?} but whole-object {whole:?}"),
-    }
     assert!(
         plain.starts_with(&released),
         "released bytes that are not a verified plaintext prefix"

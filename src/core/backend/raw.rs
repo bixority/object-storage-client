@@ -93,38 +93,32 @@ fn append_capped(body: &mut Vec<u8>, chunk: &[u8], limit: usize) {
     body.extend_from_slice(&chunk[..take]);
 }
 
-/// The most of an answer's document that [`read_document`] keeps.
+/// The largest complete answer document that [`read_document`] accepts.
 const DOCUMENT_LIMIT: usize = 64 * 1024;
 
-/// The body of a successful `response` as text: the start of its document,
-/// after any leading white space, at most 64 KiB. A body that fails midway
-/// (a reset, a read timeout) is an error, so a cut-off answer is never taken
-/// for an empty one. The white space some servers send to keep a long request
-/// alive is not counted, and is not kept.
+/// The complete body of a successful `response` as UTF-8 text, at most 64 KiB.
+/// A body that fails midway (a reset, a read timeout), exceeds the limit, or is
+/// not UTF-8 is an error, so a cut-off answer is never taken for a complete one.
 ///
 /// # Errors
 ///
-/// Returns an error if reading the body fails.
+/// Returns an error if reading the body fails or the body is not a bounded UTF-8 document.
 pub async fn read_document(mut response: reqwest::Response) -> Result<String> {
     let mut body = Vec::new();
-    while body.len() < DOCUMENT_LIMIT {
-        let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| request_failed("Reading the answer", e))?
-        else {
-            break;
-        };
-        let chunk = if body.is_empty() {
-            chunk.trim_ascii_start()
-        } else {
-            &chunk[..]
-        };
-        append_capped(&mut body, chunk, DOCUMENT_LIMIT);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| request_failed("Reading the answer", e))?
+    {
+        if chunk.len() > DOCUMENT_LIMIT - body.len() {
+            return Err(Error::Generic(format!(
+                "The answer document exceeds its {DOCUMENT_LIMIT} byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
     }
-    // A body that is valid UTF-8 (nearly always) is taken over without a copy.
-    Ok(String::from_utf8(body)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    String::from_utf8(body)
+        .map_err(|_| Error::Generic("The answer document is not valid UTF-8".into()))
 }
 
 /// What a conditional `DELETE` (see [`delete_if_unchanged`](super::delete_if_unchanged)) was

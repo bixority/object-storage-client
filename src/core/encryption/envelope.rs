@@ -18,9 +18,9 @@ use super::frame::{Decryptor, Encryptor, FrameLayout};
 use super::header::{DecodeLimits, FormatError, Header};
 use super::keys::{KeyError, KeyProvider, Keyring};
 use super::suite::{DecryptError, fresh_message_material};
-use crate::backend::{Backend, MAX_PREALLOC, body_stream, into_parts};
+use crate::backend::{Backend, body_stream, into_parts};
 use crate::codec::{
-    ByteStream, CallerContext, Codec, InputStream, Location, Resolved, Transfer,
+    ByteStream, CallerContext, Codec, InputStream, Location, Resolved, Transfer, collect_bytes,
     delete_unchanged_source, same_object, sealed,
 };
 use crate::error::{Error, Result};
@@ -32,7 +32,7 @@ use crate::url::redacted;
 pub(crate) use probe::inspect_encryption_raw;
 use probe::read_header;
 pub(crate) use probe::{StoredHeader, encryption_info, probe_header};
-use stream::{DecodeState, EncodeState, OnHeader, push};
+use stream::{DecodeState, EncodeState, OnHeader};
 
 /// Default frame length of new messages.
 const DEFAULT_FRAME_LENGTH: u32 = 65536;
@@ -181,32 +181,9 @@ impl Envelope {
         result: GetResult,
         required: CallerContext,
     ) -> Result<Bytes> {
-        let dec = self.decryptor(self.bound_key(loc), required);
-        let size = usize::try_from(result.meta.size).unwrap_or(usize::MAX);
-        let mut dec = dec.whole_object();
-        let mut stored = body_stream(result);
-        let mut reserved = false;
-        // The header, key and every frame are checked as they arrive, so a
-        // bad or over-long object fails before the rest is downloaded. A
-        // chunk longer than SLICE is fed in slices, yielding between them, so
-        // one poll never decrypts more than SLICE.
-        while let Some(chunk) = stored.next().await {
-            let mut chunk = chunk?;
-            while !chunk.is_empty() {
-                let slice = chunk.split_to(chunk.len().min(SLICE));
-                push(&mut dec, slice, self.cfg.key_provider.as_ref())
-                    .await
-                    .map_err(|e| read_err(&loc.url, e))?;
-                if !reserved && dec.header().is_some() {
-                    dec.reserve(size.min(MAX_PREALLOC));
-                    reserved = true;
-                }
-                if !chunk.is_empty() {
-                    tokio::task::yield_now().await;
-                }
-            }
-        }
-        dec.finish_whole().map_err(|e| read_err(&loc.url, e))
+        let declared = result.meta.size;
+        let stream = self.decode_requiring(loc.clone(), body_stream(result), required);
+        collect_bytes(stream, declared).await
     }
 
     /// A decryptor with this envelope's limits; the header must carry

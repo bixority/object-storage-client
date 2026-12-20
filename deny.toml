@@ -5,11 +5,10 @@ yanked = "deny"
 # Triage an advisory by updating the crate; only if that is impossible, add
 # its id here with a reason.
 ignore = [
-    # chrono and humantime are unmaintained (all versions, no safe upgrade).
-    # object_store 0.14.2 (the latest) depends on both, so dropping our own
-    # chrono use would not remove them. Remove once object_store moves off them.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; required by object_store 0.14.2, no alternative release yet" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; required by object_store 0.14.2, no alternative release yet" },
+    # chrono is unmaintained (all versions, no safe upgrade). object_store
+    # 0.14 depends on it, so dropping our own chrono use would not remove it.
+    # Remove once object_store moves off it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; required by object_store 0.14, no alternative release yet" },
 ]
 
 [bans]

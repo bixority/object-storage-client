@@ -165,7 +165,8 @@ async fn scenarios(dir: &Path, mib: usize, runs: usize) -> Vec<Row> {
         }
     }
 
-    // A file:// to file:// copy streams through user space (F057/F196).
+    // Linux may serve a file:// to file:// copy with copy_file_range;
+    // unsupported filesystems and other platforms use the streaming path.
     let src_plain = url(&out, "plain.bin");
     let dst_plain = url(&out, "plain-copy.bin");
     bench(

@@ -1,10 +1,10 @@
 //! The object-storage connections a user already has: AWS profiles, provider
 //! environment variables, gcloud configurations and Azure CLI accounts.
 //!
-//! Discovery reads only local files and variables (names and metadata, never
-//! credentials), contacts no provider except the Azure Resource Manager lookup
-//! of [`azure::discover_azure`], and never triggers a login. Nothing here holds a
-//! secret, so `Debug` is derived.
+//! Discovery reads local files and variables (names and metadata), contacts no
+//! provider except the Azure Resource Manager lookup of
+//! [`azure::discover_azure`], and never triggers a login. Credential JSON is
+//! parsed for its type without retaining its secret fields.
 
 mod aws;
 pub mod azure;
@@ -17,10 +17,50 @@ use crate::client::{Client, ObjectStorageClient};
 use aws_runtime::fs_util::Os;
 use aws_types::os_shim_internal::Env;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use azure::Subscription;
 use sso::SsoLogin;
+
+const MAX_DISCOVERY_FILE: usize = 1024 * 1024;
+
+/// Reads a regular discovery file without blocking on a FIFO and without
+/// trusting its length. The same cap covers cloud profiles and credential JSON.
+fn read_discovery_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let cap = MAX_DISCOVERY_FILE as u64;
+    if meta.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "discovery file is too large",
+        ));
+    }
+    let initial = usize::try_from(meta.len()).unwrap_or(MAX_DISCOVERY_FILE);
+    let mut bytes = Vec::with_capacity(initial.min(MAX_DISCOVERY_FILE));
+    file.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_DISCOVERY_FILE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "discovery file is too large",
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Which URL schemes a connection serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

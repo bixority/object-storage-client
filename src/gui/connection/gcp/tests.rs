@@ -115,6 +115,28 @@ fn an_unsupported_credentials_type_is_a_note() {
 }
 
 #[test]
+fn oversized_configuration_and_credentials_are_ignored() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let credentials = dir.path().join("credentials.json");
+    write(
+        &credentials,
+        &format!(
+            "{{\"type\":\"authorized_user\",\"padding\":\"{}\"}}",
+            "x".repeat(1024 * 1024)
+        ),
+    );
+    assert_eq!(credential_type(&credentials), None);
+
+    let gcloud = dir.path().join(".config/gcloud");
+    write(&gcloud.join("application_default_credentials.json"), ADC);
+    write(
+        &gcloud.join("configurations/config_default"),
+        &format!("[core]\nproject = p\n# {}", "x".repeat(1024 * 1024)),
+    );
+    assert_eq!(scan(&host(dir.path(), &[])).connections, Vec::new());
+}
+
+#[test]
 fn no_credentials_is_a_note_with_the_login_command() {
     let dir = tempfile::tempdir().expect("tempdir");
     let gcloud = dir.path().join(".config/gcloud");

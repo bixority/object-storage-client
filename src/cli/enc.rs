@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use futures::{Stream, StreamExt, TryStreamExt};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio_util::task::AbortOnDropHandle;
 
 #[derive(Subcommand)]
 pub(super) enum EncCommand {
@@ -433,26 +435,38 @@ pub(super) async fn reencrypt(
         .into());
     }
     let encrypting = client.with_encryption(EncryptionConfig::new(ring));
-    let (client, opts) = (&encrypting, &opts);
 
     // A rewrite of a large object buffers several upload parts, so it draws
     // more of the `jobs` permits, as in `put -r`. A dry run uploads nothing.
-    let budget = Budget::new(jobs);
+    let budget = Arc::new(Budget::new(jobs));
     let probe = ReencryptOptions {
         dry_run: true,
         ..opts.clone()
     };
-    let results = object_urls(client, prefix)?
+    let results = object_urls(&encrypting, prefix)?
         .map(|item| {
-            let (budget, probe) = (&budget, &probe);
+            let client = encrypting.clone();
+            let budget = Arc::clone(&budget);
+            let opts = opts.clone();
+            let probe = probe.clone();
             async move {
                 let (url, size) = item?;
                 // Zero-byte entries (console folder markers) hold no message.
                 if size == 0 {
                     return Ok((url, Ok(Reencrypted::NotEncrypted)));
                 }
-                let outcome = reencrypt_one(client, budget, &url, size, opts, probe).await;
-                Ok::<_, StorageError>((url, outcome))
+                let failed_url = url.clone();
+                let joined = AbortOnDropHandle::new(tokio::spawn(async move {
+                    let outcome = reencrypt_one(&client, &budget, &url, size, &opts, &probe).await;
+                    (url, outcome)
+                }))
+                .await;
+                Ok(joined.unwrap_or_else(|_| {
+                    (
+                        failed_url,
+                        Err(StorageError::Generic("re-encryption task failed".into())),
+                    )
+                }))
             }
         })
         .buffer_unordered(jobs);

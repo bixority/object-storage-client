@@ -433,6 +433,41 @@ async fn new_listing_aborts_previous() {
     assert!(late.is_err(), "unexpected event: {late:?}");
 }
 
+#[tokio::test]
+async fn a_full_event_queue_backpressures_results_and_drops_intermediate_progress() {
+    let (events, mut receiver) = mpsc::channel(1);
+    let sink = Sink {
+        events,
+        repaint: Arc::new(|| {}),
+    };
+    let progress = |done| Event::Progress {
+        job: JobId(3),
+        done,
+        total: 2,
+        current: "x".to_owned(),
+    };
+    sink.progress(progress(1));
+    sink.progress(progress(2));
+
+    let finished = Event::Finished {
+        job: JobId(3),
+        outcome: Outcome::default(),
+    };
+    let sending = tokio::spawn({
+        let sink = sink.clone();
+        let finished = finished.clone();
+        async move { sink.send(finished).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!sending.is_finished());
+    assert_eq!(receiver.recv().await, Some(progress(1)));
+    tokio::time::timeout(WAIT, sending)
+        .await
+        .expect("result delivery resumes")
+        .expect("sender task");
+    assert_eq!(receiver.recv().await, Some(finished));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn execute_reports_progress_and_finishes() {
     let src = tempfile::tempdir().expect("tempdir");

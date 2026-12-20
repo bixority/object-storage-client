@@ -1089,6 +1089,60 @@ fn the_default_budget_keeps_four_parts_up_to_8_mib() {
     assert_eq!(opts.parallelism(100 * mib), 1);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_local_copy_uses_copy_file_range_and_keeps_an_independent_file() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (source_path, dest) = (dir.path().join("source"), dir.path().join("dest"));
+    let data = vec![7_u8; 2 * 1024 * 1024 + 123];
+    std::fs::write(&source_path, &data).unwrap();
+    std::fs::set_permissions(&source_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let source = std::fs::File::open(&source_path).unwrap();
+    let before = local::COPY_RANGE_BYTES.load(SeqCst);
+    let opts = UploadOptions {
+        source_mode: Some(0o600),
+        ..UploadOptions::default()
+    };
+    assert!(
+        local::copy_file(&source, &dest, 0, data.len() as u64, &opts, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        local::COPY_RANGE_BYTES.load(SeqCst),
+        before + data.len() as u64
+    );
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    assert_ne!(
+        std::fs::metadata(&source_path).unwrap().ino(),
+        std::fs::metadata(&dest).unwrap().ino()
+    );
+    assert_eq!(std::fs::metadata(&dest).unwrap().mode() & 0o777, 0o600);
+    std::fs::write(&source_path, b"changed").unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_unsupported_range_copy_leaves_the_destination_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source_path, dest) = (dir.path().join("source"), dir.path().join("dest"));
+    std::fs::write(&source_path, b"source").unwrap();
+    std::fs::write(&dest, b"old").unwrap();
+    let source = std::fs::File::open(&source_path).unwrap();
+    local::COPY_RANGE_FAULTS.lock().unwrap().push(dest.clone());
+    let copied = local::copy_file(&source, &dest, 0, 6, &UploadOptions::default(), None).await;
+    local::COPY_RANGE_FAULTS
+        .lock()
+        .unwrap()
+        .retain(|p| p != &dest);
+    assert!(!copied.unwrap());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert!(!dir.path().join("dest#1").exists());
+}
+
 /// A `file` backend with no private writer, as on Windows, so uploads
 /// reach `LocalFileSystem` itself.
 struct BareFileBackend {

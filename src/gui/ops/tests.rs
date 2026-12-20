@@ -75,6 +75,18 @@ async fn plan<C: Codec>(src: &Client<C>, dst: &Client<C>, batch: Batch) -> Plan 
 
 fn quiet(_: usize, _: usize, _: &str) {}
 
+async fn run_plan<C: Codec>(client: &Client<C>, plan: Plan) -> crate::gui::model::Outcome {
+    execute(
+        client,
+        client,
+        plan,
+        OnExisting::Overwrite,
+        &Progress::default(),
+        &quiet,
+    )
+    .await
+}
+
 fn transfers(plan: &Plan) -> Vec<(String, String, String)> {
     let mut out: Vec<_> = plan
         .items
@@ -436,15 +448,7 @@ async fn move_folder_removes_sources() {
         batch(OpKind::Move, &src, vec![folder("a")], &dst),
     )
     .await;
-    let outcome = execute(
-        &client,
-        &client,
-        plan,
-        OnExisting::Overwrite,
-        &Progress::default(),
-        &quiet,
-    )
-    .await;
+    let outcome = run_plan(&client, plan).await;
     assert_eq!(outcome.done, 2);
     assert_eq!(outcome.failures, []);
     assert!(!dir.path().join("src/a/1").exists());
@@ -468,15 +472,7 @@ async fn delete_folder_and_object() {
         ),
     )
     .await;
-    let outcome = execute(
-        &client,
-        &client,
-        plan,
-        OnExisting::Overwrite,
-        &Progress::default(),
-        &quiet,
-    )
-    .await;
+    let outcome = run_plan(&client, plan).await;
     assert_eq!(outcome.done, 2);
     assert_eq!(outcome.failures, []);
     assert!(!dir.path().join("src/a/1").exists());
@@ -508,15 +504,7 @@ async fn copy_folder_with_awkward_names() {
         .collect();
     rels.sort();
     assert_eq!(rels, vec!["f/a b", "f/c%d", "f/é#"]);
-    let outcome = execute(
-        &client,
-        &client,
-        plan,
-        OnExisting::Overwrite,
-        &Progress::default(),
-        &quiet,
-    )
-    .await;
+    let outcome = run_plan(&client, plan).await;
     assert_eq!(outcome.failures, []);
     assert_eq!(outcome.done, 3);
     for name in names {
@@ -551,15 +539,7 @@ async fn encrypted_copy_round_trips() {
         batch(OpKind::Copy, &src, vec![object("s.bin")], &dst),
     )
     .await;
-    let outcome = execute(
-        &client,
-        &client,
-        plan,
-        OnExisting::Overwrite,
-        &Progress::default(),
-        &quiet,
-    )
-    .await;
+    let outcome = run_plan(&client, plan).await;
     assert_eq!(outcome.failures, []);
     assert_eq!(outcome.done, 1);
     let copied = client
@@ -784,15 +764,7 @@ mod symlinks {
         .await;
         assert_eq!(plan.failures, []);
         assert!(matches!(plan.items.as_slice(), [Item::DeleteObject { .. }]));
-        let outcome = execute(
-            &client,
-            &client,
-            plan,
-            OnExisting::Overwrite,
-            &Progress::default(),
-            &quiet,
-        )
-        .await;
+        let outcome = run_plan(&client, plan).await;
         assert_eq!(outcome.done, 1);
         assert_eq!(outcome.failures, []);
         assert!(dir.path().join("src/data").symlink_metadata().is_err());
@@ -812,15 +784,7 @@ mod symlinks {
         assert_eq!(plan.failures, []);
         let rels: Vec<_> = transfers(&plan).into_iter().map(|t| t.2).collect();
         assert_eq!(rels, ["proj/real.txt"]);
-        execute(
-            &client,
-            &client,
-            plan,
-            OnExisting::Overwrite,
-            &Progress::default(),
-            &quiet,
-        )
-        .await;
+        run_plan(&client, plan).await;
         assert_eq!(read(&dir.path().join("dst/proj/real.txt")), "real");
         assert!(!dir.path().join("dst/proj/data").exists());
         assert!(!dir.path().join("dst/proj/f").exists());
@@ -838,15 +802,7 @@ mod symlinks {
         )
         .await;
         assert_eq!(plan.items.len(), 1, "{plan:?}");
-        execute(
-            &client,
-            &client,
-            plan,
-            OnExisting::Overwrite,
-            &Progress::default(),
-            &quiet,
-        )
-        .await;
+        run_plan(&client, plan).await;
         assert_eq!(read(&dir.path().join("dst/proj/real.txt")), "real");
         assert!(!dir.path().join("dst/proj/data").exists());
         assert!(dir.path().join("src/proj/data").symlink_metadata().is_ok());
@@ -861,15 +817,7 @@ mod symlinks {
         renaming.rename_to = Some("proj2".to_owned());
         let plan = plan(&client, &client, renaming).await;
         assert_eq!(plan.items.len(), 1, "{plan:?}");
-        execute(
-            &client,
-            &client,
-            plan,
-            OnExisting::Overwrite,
-            &Progress::default(),
-            &quiet,
-        )
-        .await;
+        run_plan(&client, plan).await;
         assert_eq!(read(&dir.path().join("src/proj2/real.txt")), "real");
         assert!(!dir.path().join("src/proj2/data").exists());
         outside_intact(dir.path());
@@ -898,15 +846,7 @@ mod symlinks {
             }]
         );
         assert_eq!(plan.items.len(), 1);
-        execute(
-            &client,
-            &client,
-            plan,
-            OnExisting::Overwrite,
-            &Progress::default(),
-            &quiet,
-        )
-        .await;
+        run_plan(&client, plan).await;
         assert!(dir.path().join("dst/data").symlink_metadata().is_err());
         outside_intact(dir.path());
     }
@@ -943,15 +883,7 @@ mod symlinks {
                 ..
             }]
         ));
-        let outcome = execute(
-            &client,
-            &client,
-            plan,
-            OnExisting::Overwrite,
-            &Progress::default(),
-            &quiet,
-        )
-        .await;
+        let outcome = run_plan(&client, plan).await;
         assert_eq!((outcome.done, outcome.failures.len()), (1, 0));
         assert!(dir.path().join("src/data").symlink_metadata().is_err());
         let moved = dir.path().join("dst/data");
@@ -1024,15 +956,7 @@ mod symlinks {
         renaming.rename_to = Some("moved".to_owned());
         let plan = plan(&client, &client, renaming).await;
         assert_eq!(plan.failures, []);
-        let outcome = execute(
-            &client,
-            &client,
-            plan,
-            OnExisting::Overwrite,
-            &Progress::default(),
-            &quiet,
-        )
-        .await;
+        let outcome = run_plan(&client, plan).await;
         assert_eq!((outcome.done, outcome.failures.len()), (1, 0));
         assert!(dir.path().join("src/data").symlink_metadata().is_err());
         let moved = dir.path().join("src/moved");
@@ -1136,15 +1060,7 @@ async fn folder_markers_are_skipped_not_failed() {
     .await;
     // Both the marker and the object are planned.
     assert_eq!(plan.items.len(), 2);
-    let outcome = execute(
-        &client,
-        &client,
-        plan,
-        OnExisting::Overwrite,
-        &Progress::default(),
-        &quiet,
-    )
-    .await;
+    let outcome = run_plan(&client, plan).await;
     assert_eq!(outcome.failures, []);
     assert_eq!(outcome.done, 1);
     assert_eq!(
@@ -1328,15 +1244,7 @@ async fn an_unresolvable_url_fails_alone_in_a_batched_delete() {
             rel: "x".to_owned(),
         },
     );
-    let outcome = execute(
-        &client,
-        &client,
-        plan,
-        OnExisting::Overwrite,
-        &Progress::default(),
-        &quiet,
-    )
-    .await;
+    let outcome = run_plan(&client, plan).await;
     assert_eq!(outcome.done, 2);
     assert_eq!(outcome.failures.len(), 1);
     assert_eq!(outcome.failures[0].name, "x");
@@ -1365,15 +1273,7 @@ async fn a_same_store_copy_does_not_head_the_source_for_its_size() {
             *exists = None;
         }
     }
-    let outcome = execute(
-        &client,
-        &client,
-        plan,
-        OnExisting::Overwrite,
-        &Progress::default(),
-        &quiet,
-    )
-    .await;
+    let outcome = run_plan(&client, plan).await;
     assert_eq!((outcome.done, outcome.failures.len()), (4, 0));
     assert_eq!(SpyStore::count(&spy.heads), checks, "no source HEAD");
     assert_eq!(

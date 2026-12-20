@@ -33,6 +33,35 @@ pub type InputStream<'a> = BoxStream<'a, Result<Bytes>>;
 /// A boxed, owned stream of byte chunks returned by a download.
 pub type ByteStream = InputStream<'static>;
 
+/// Collects a decoded stream for an API whose result is whole-object bytes.
+/// Allocation starts with decoded input, so an unauthenticated length cannot
+/// reserve memory before an encryption header is accepted.
+pub(crate) async fn collect_bytes(mut stream: ByteStream, declared: u64) -> Result<Bytes> {
+    let declared = usize::try_from(declared).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.is_empty() {
+            continue;
+        }
+        if out.capacity() - out.len() < chunk.len() {
+            // Grow by at most the bytes already received after the bounded
+            // initial reservation, rather than trusting an arbitrary length.
+            let left = declared.saturating_sub(out.len());
+            let more = if out.is_empty() {
+                left.min(MAX_PREALLOC)
+            } else if left > 0 {
+                left.min(out.len())
+            } else {
+                out.len()
+            };
+            out.reserve_exact(more.max(chunk.len()));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(out))
+}
+
 /// A boxed stream of listing results; see
 /// [`Client::list_stream`](crate::client::Client::list_stream).
 pub(crate) type Listing<T> = BoxStream<'static, Result<T>>;
@@ -182,28 +211,11 @@ impl sealed::CodecImpl for Plain {
         if matches!(result.payload, GetResultPayload::File(..)) {
             return Ok(result.bytes().await?);
         }
-        // The range is the provider's claim: reserve a bounded amount and
-        // grow as data arrives instead of trusting it.
-        let declared = usize::try_from(result.range.end - result.range.start).unwrap_or(usize::MAX);
-        let mut out = Vec::with_capacity(declared.min(MAX_PREALLOC));
-        let mut stream = body_stream(result);
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if out.capacity() - out.len() < chunk.len() {
-                // Grow by at most the bytes already received, so a false size
-                // cannot force a large allocation; an honest one ends with
-                // no spare room, which `Bytes` would otherwise keep.
-                let left = declared.saturating_sub(out.len());
-                let more = if left > 0 {
-                    left.min(out.len())
-                } else {
-                    out.len()
-                };
-                out.reserve_exact(more.max(chunk.len()));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(Bytes::from(out))
+        let declared = result.range.end - result.range.start;
+        let stream = body_stream(result)
+            .map(|chunk| chunk.map_err(Error::from))
+            .boxed();
+        collect_bytes(stream, declared).await
     }
 
     async fn describe(&self, backend: &dyn Backend, loc: &Location) -> Result<ObjectMetadata> {
@@ -236,17 +248,33 @@ impl sealed::CodecImpl for Plain {
         }
         let from_store = src.backend.store();
         let got = from_store.get(&src.loc.path).await?;
+        let mut options =
+            UploadOptions::copying_from(src.backend.as_ref(), &src.loc.path, got.meta.size);
+        options.move_source = delete_source;
+        #[cfg(unix)]
+        if let Some(dest) = dst.backend.local_path(&dst.loc.path)?
+            && let object_store::GetResultPayload::File(file, _) = &got.payload
+            && crate::upload::copy_local_file(
+                file,
+                &dest,
+                got.range.start,
+                got.range.end - got.range.start,
+                &options,
+            )
+            .await?
+        {
+            if delete_source {
+                delete_unchanged_source(src, &got.meta).await?;
+            }
+            return Ok(());
+        }
         let (read, got_attributes, body) = into_parts(got);
         let attributes = copied_attributes(
             &got_attributes,
             store_kind(&src.loc.url) == store_kind(&dst.loc.url),
         );
         let stored = body.map(|chunk| chunk.map_err(Error::from)).boxed();
-        let options = UploadOptions {
-            attributes,
-            move_source: delete_source,
-            ..UploadOptions::copying_from(src.backend.as_ref(), &src.loc.path, read.size)
-        };
+        options.attributes = attributes;
         upload_stream(dst.backend.as_ref(), &dst.loc.path, stored, &options).await?;
         if delete_source {
             delete_unchanged_source(src, &read).await?;

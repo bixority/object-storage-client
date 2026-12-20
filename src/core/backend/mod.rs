@@ -33,6 +33,7 @@ pub mod stub;
 mod vars;
 
 use crate::error::{Error, Result};
+use crate::registry::LruCache;
 use crate::sign::{SignMethod, SignOptions};
 pub use aws_profile::AwsProfile;
 #[cfg(feature = "gui")]
@@ -65,7 +66,6 @@ pub use raw::{
 };
 #[cfg(feature = "gui")]
 pub use s3::{PROFILE_ENDPOINT_REFUSED, S3Backend};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use url::Url;
@@ -97,10 +97,13 @@ pub struct Shared {
     regions: Arc<BucketRegions>,
 }
 
-/// The region of each S3 bucket, as learned from S3's own answers (the
-/// `x-amz-bucket-region` header of a redirect), by bucket name. Poison-tolerant.
+#[cfg(feature = "gui")]
+const MAX_LEARNED_REGIONS: usize = 256;
+
+/// The most recently used regions learned from S3's `x-amz-bucket-region`
+/// answers, by bucket name. Poison-tolerant and bounded like the store cache.
 #[derive(Default)]
-pub struct BucketRegions(Mutex<HashMap<String, String>>);
+pub struct BucketRegions(Mutex<LruCache<String>>);
 
 impl BucketRegions {
     /// The region learned for `bucket`, if any.
@@ -118,7 +121,7 @@ impl BucketRegions {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(bucket.to_owned(), region.to_owned());
+            .insert(bucket.to_owned(), region.to_owned(), MAX_LEARNED_REGIONS);
     }
 }
 
@@ -519,6 +522,20 @@ impl Backend for TestBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn learned_regions_are_a_bounded_lru() {
+        let regions = BucketRegions::default();
+        for bucket in 0..256 {
+            regions.learn(&bucket.to_string(), "one");
+        }
+        assert_eq!(regions.get("0").as_deref(), Some("one"));
+        regions.learn("256", "two");
+        assert_eq!(regions.get("0").as_deref(), Some("one"));
+        assert_eq!(regions.get("1"), None);
+        assert_eq!(regions.get("256").as_deref(), Some("two"));
+    }
 
     #[test]
     fn a_scheme_matches_without_regard_to_case() {

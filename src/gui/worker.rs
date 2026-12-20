@@ -19,8 +19,8 @@ use crate::upload::drain_pending_aborts;
 use crate::{Client, Codec};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -32,10 +32,14 @@ mod tests;
 /// Commands queued for the worker before the UI must hold them back.
 const COMMAND_CAPACITY: usize = 64;
 
+/// Events queued for the UI. Intermediate progress is disposable when this is
+/// full; final progress and every other event apply backpressure instead.
+pub(super) const EVENT_CAPACITY: usize = 64;
+
 /// The UI's ends of the worker's channels.
 pub(super) struct WorkerHandle {
     pub(super) commands: mpsc::Sender<Command>,
-    pub(super) events: mpsc::UnboundedReceiver<Event>,
+    pub(super) events: mpsc::Receiver<Event>,
 }
 
 /// Wakes the UI after each event.
@@ -56,7 +60,7 @@ pub(super) fn spawn<C: Codec>(
     signals: bool,
 ) -> WorkerHandle {
     let (commands, inbox) = mpsc::channel(COMMAND_CAPACITY);
-    let (outbox, events) = mpsc::unbounded_channel();
+    let (outbox, events) = mpsc::channel(EVENT_CAPACITY);
     let worker = Worker {
         factory,
         host: Arc::new(host),
@@ -80,14 +84,23 @@ type Clients<C> = (Arc<Client<C>>, Arc<Client<C>>);
 /// Sends events to the UI and wakes it.
 #[derive(Clone)]
 struct Sink {
-    events: mpsc::UnboundedSender<Event>,
+    events: mpsc::Sender<Event>,
     repaint: Repaint,
 }
 
 impl Sink {
-    fn send(&self, event: Event) {
-        if self.events.send(event).is_ok() {
+    async fn send(&self, event: Event) {
+        if self.events.send(event).await.is_ok() {
             (self.repaint)();
+        }
+    }
+
+    fn progress(&self, event: Event) {
+        use mpsc::error::TrySendError;
+
+        match self.events.try_send(event) {
+            Ok(()) => (self.repaint)(),
+            Err(TrySendError::Full(_) | TrySendError::Closed(_)) => {}
         }
     }
 }
@@ -166,10 +179,10 @@ impl<C: Codec> Worker<C> {
                 command = inbox.recv() => match command {
                     Some(Command::Shutdown) => {
                         self.shutdown().await;
-                        self.sink.send(Event::ShutdownDone);
+                        self.sink.send(Event::ShutdownDone).await;
                         return;
                     }
-                    Some(command) => self.handle(command),
+                    Some(command) => self.handle(command).await,
                     // The UI is gone without asking: still clean up.
                     None => {
                         self.shutdown().await;
@@ -178,13 +191,13 @@ impl<C: Codec> Worker<C> {
                 },
                 () = &mut interrupted, if !signalled => {
                     signalled = true;
-                    self.sink.send(Event::Interrupted);
+                    self.sink.send(Event::Interrupted).await;
                 }
             }
         }
     }
 
-    fn handle(&mut self, command: Command) {
+    async fn handle(&mut self, command: Command) {
         match command {
             Command::List {
                 side,
@@ -198,14 +211,17 @@ impl<C: Codec> Worker<C> {
                 batch,
                 src_conn,
                 dst_conn,
-            } => self.plan_job(job, batch, &src_conn, &dst_conn),
+            } => self.plan_job(job, batch, &src_conn, &dst_conn).await,
             Command::Execute {
                 job,
                 src_conn,
                 dst_conn,
                 plan,
                 on_existing,
-            } => self.execute_job(job, &src_conn, &dst_conn, plan, on_existing),
+            } => {
+                self.execute_job(job, &src_conn, &dst_conn, plan, on_existing)
+                    .await;
+            }
             Command::Abort(job) => {
                 if let Some(running) = self.jobs.get(&job) {
                     running.task.abort();
@@ -215,11 +231,11 @@ impl<C: Codec> Worker<C> {
                 let sink = self.sink.clone();
                 tokio::spawn(async move {
                     let result = ops::make_folder(dir.as_str()).await;
-                    sink.send(Event::FolderMade { side, dir, result });
+                    sink.send(Event::FolderMade { side, dir, result }).await;
                 });
             }
             Command::Discover => self.discover(),
-            Command::Login { conn } => self.log_in(&conn),
+            Command::Login { conn } => self.log_in(&conn).await,
             Command::CancelLogin => {
                 if let Some(login) = self.login.take() {
                     login.abort();
@@ -230,7 +246,7 @@ impl<C: Codec> Worker<C> {
     }
 
     /// Plans `batch` as job `job`; a failed client build is the plan.
-    fn plan_job(
+    async fn plan_job(
         &mut self,
         job: JobId,
         batch: Batch,
@@ -244,13 +260,13 @@ impl<C: Codec> Worker<C> {
             }),
             Err(error) => {
                 let plan = Plan::failed(batch.kind, batch.src_dir.display(), error);
-                self.sink.send(Event::Planned { job, plan });
+                self.sink.send(Event::Planned { job, plan }).await;
             }
         }
     }
 
     /// Runs `plan` as job `job`; a failed client build ends the job at once.
-    fn execute_job(
+    async fn execute_job(
         &mut self,
         job: JobId,
         src_conn: &Arc<Connection>,
@@ -265,26 +281,42 @@ impl<C: Codec> Worker<C> {
                     failures: vec![Failure::job(error)],
                     ..Outcome::default()
                 };
-                self.sink.send(Event::Finished { job, outcome });
+                self.sink.send(Event::Finished { job, outcome }).await;
                 return;
             }
         };
         let progress = Arc::new(Progress::new(std::mem::take(&mut plan.failures)));
         let counters = Arc::clone(&progress);
         let sink = self.sink.clone();
+        let notify_sink = sink.clone();
+        let final_progress = Arc::new(Mutex::new(None));
+        let final_slot = Arc::clone(&final_progress);
         self.start(job, Some(progress), async move {
             let throttle = Throttle::new(PROGRESS_INTERVAL);
             let notify = move |done: usize, total: usize, current: &str| {
-                if throttle.due(done == total) {
-                    sink.send(Event::Progress {
+                let last_one = done == total;
+                if throttle.due(last_one) {
+                    let event = Event::Progress {
                         job,
                         done,
                         total,
                         current: display::text(current),
-                    });
+                    };
+                    if last_one {
+                        *final_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(event);
+                    } else {
+                        notify_sink.progress(event);
+                    }
                 }
             };
             let outcome = ops::execute(&src, &dst, plan, on_existing, &counters, &notify).await;
+            let final_event = final_progress
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(event) = final_event {
+                sink.send(event).await;
+            }
             Event::Finished { job, outcome }
         });
     }
@@ -334,7 +366,8 @@ impl<C: Codec> Worker<C> {
                 seq,
                 first,
                 result,
-            });
+            })
+            .await;
         });
         self.listings[side.index()] = Some(task.abort_handle());
     }
@@ -359,20 +392,23 @@ impl<C: Codec> Worker<C> {
                 sink.send(Event::Connections {
                     discovery,
                     done: true,
-                });
+                })
+                .await;
                 return;
             };
             sink.send(Event::Connections {
                 discovery: discovery.clone(),
                 done: false,
-            });
+            })
+            .await;
             let azure = azure::discover_azure(&subscriptions).await;
             discovery.connections.extend(azure.connections);
             discovery.notes.extend(azure.notes);
             sink.send(Event::Connections {
                 discovery,
                 done: true,
-            });
+            })
+            .await;
         });
         self.discovery = Some(task.abort_handle());
     }
@@ -380,7 +416,7 @@ impl<C: Codec> Worker<C> {
     /// Runs the device login of `conn`: reports the code to approve, then the
     /// end. The token lands in the cache `aws_profile.rs` re-reads on its next
     /// call, so no client is dropped.
-    fn log_in(&mut self, conn: &Arc<Connection>) {
+    async fn log_in(&mut self, conn: &Arc<Connection>) {
         let conn_id = conn.id.clone();
         let sink = self.sink.clone();
         let host = Arc::clone(&self.host);
@@ -399,23 +435,26 @@ impl<C: Codec> Worker<C> {
                 sink.send(Event::LoginDone {
                     conn_id,
                     result: Err(error.to_owned()),
-                });
+                })
+                .await;
                 return;
             }
         };
         let task = tokio::spawn(async move {
             let code_id = conn_id.clone();
             let code_sink = sink.clone();
-            let result = sso::login(&login, &host, move |user_code, url| {
-                code_sink.send(Event::LoginCode {
-                    conn_id: code_id,
-                    user_code,
-                    url,
-                });
+            let result = sso::login(&login, &host, move |user_code, url| async move {
+                code_sink
+                    .send(Event::LoginCode {
+                        conn_id: code_id,
+                        user_code,
+                        url,
+                    })
+                    .await;
             })
             .await
             .map_err(|err| display::error(&err));
-            sink.send(Event::LoginDone { conn_id, result });
+            sink.send(Event::LoginDone { conn_id, result }).await;
         });
         self.login = Some(task.abort_handle());
     }
@@ -447,7 +486,7 @@ impl<C: Codec> Worker<C> {
                     Event::Finished { job: id, outcome }
                 }
             };
-            sink.send(event);
+            sink.send(event).await;
         });
         self.jobs.insert(
             id,

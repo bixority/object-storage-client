@@ -30,7 +30,7 @@ the crate, so CPU tuning (for example `-C target-cpu=native`) belongs in
 | Feature                | Purpose                                                          |
 |------------------------|------------------------------------------------------------------|
 | `encryption` (default) | Client-side encryption                                           |
-| `cli` (default)        | The `osc` binary and its `clap` dependency; implies `encryption` and every backend |
+| `cli`                  | The `osc` binary and its `clap` dependency; implies `encryption` and every backend |
 | `s3` (default)         | Marker for the S3 backend. `s3://` is always built in, S3 is the base of the crate |
 | `gcs` (default)        | The `gs://` and `gcs://` backend (`object_store/gcp`)            |
 | `azure` (default)      | The `az://`, `wasb(s)://` and `abfs(s)://` backend (`object_store/azure`) |
@@ -187,8 +187,8 @@ otherwise a `--locked` check of the fuzz crate fails.
   app once in System Settings. A `workflow_dispatch` run builds and tests all of
   it and publishes nothing. There is no AUR job: the AUR package is not part of
   CI.
-- Every `uses:` in every workflow is pinned to a full commit SHA with the tag
-  in a trailing comment, and the `lint` job fails on an unpinned one.
+- Every `uses:` in `.github/workflows` is pinned to a full commit SHA with the
+  tag in a trailing comment, and the `lint` job fails on an unpinned one.
   Dependabot proposes updates to the pins weekly; review them by hand.
 
 Owner setup for publishing (one-off, in the hosting settings):

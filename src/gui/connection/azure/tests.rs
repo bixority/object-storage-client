@@ -93,6 +93,19 @@ fn a_broken_profile_is_a_note() {
 }
 
 #[test]
+fn an_oversized_profile_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let body = format!(
+        "{{\"padding\":\"{}\",\"subscriptions\":[{}]}}",
+        "x".repeat(1024 * 1024),
+        sub(SUB_A, "Prod", "Enabled", TENANT, true)
+    );
+    write(&dir.path().join(".azure/azureProfile.json"), &body);
+    let (subs, _) = scan(dir.path());
+    assert_eq!(subs, Vec::new());
+}
+
+#[test]
 fn azure_config_dir_moves_the_profile() {
     let dir = tempfile::tempdir().expect("tempdir");
     let custom = dir.path().join("az");
@@ -238,6 +251,27 @@ async fn repeating_page_links_stop_the_listing() {
 }
 
 #[tokio::test]
+async fn too_many_distinct_page_links_stop_the_listing() {
+    let replies = (0..1025)
+        .map(|index| {
+            let next = (index < 1024).then(|| format!("/page{}", index + 1));
+            Reply::new(200, page(&[], next.as_deref()))
+        })
+        .collect();
+    let stub = serve(replies).await;
+    let found = accounts(&[subscription(SUB_A, "Prod")], Some(&stub.base), token).await;
+    assert_eq!(stub.requests().len(), 1024);
+    assert!(
+        found
+            .notes
+            .iter()
+            .any(|note| note.contains("too many pages")),
+        "{:?}",
+        found.notes
+    );
+}
+
+#[tokio::test]
 async fn failures_become_notes_without_the_token() {
     let stub = serve(vec![Reply::new(403, "AuthorizationFailed")]).await;
     let found = accounts(
@@ -342,4 +376,13 @@ async fn az_failures_never_show_its_output() {
         az_token(missing.as_os_str(), SUB_A.into()).await,
         Err("`az` is not installed".into())
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn az_output_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let az = fake_az(dir.path(), "head -c 1048577 /dev/zero | tr '\\000' 'x'");
+    let err = run_fake(&az).await.unwrap_err();
+    assert!(err.contains("too much output"), "{err}");
 }

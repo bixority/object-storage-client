@@ -4,16 +4,44 @@
 //! [`discover_azure`] asks the Azure Resource Manager (ARM) for the storage
 //! accounts of each subscription, with a token from `az`.
 
-use super::{Connection, Discovery, Host, Login, Provider, Source};
+use super::{Connection, Discovery, Host, Login, Provider, Source, read_discovery_file};
 use crate::backend::{read_listing, request_failed};
+use serde::Deserialize;
 use std::ffi::OsStr;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use url::Url;
 
 const LOGIN: &str = "az login";
 
 /// How long `az` may take to print a token.
 const AZ_TIMEOUT: Duration = Duration::from_secs(30);
+const AZ_OUTPUT_LIMIT: usize = 1024 * 1024;
+const MAX_ARM_PAGES: usize = 1024;
+
+#[derive(Deserialize)]
+struct Profile<'a> {
+    #[serde(borrow, default)]
+    subscriptions: Vec<ProfileSubscription<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileSubscription<'a> {
+    id: Option<&'a str>,
+    name: Option<&'a str>,
+    state: Option<&'a str>,
+    tenant_id: Option<&'a str>,
+    is_default: Option<bool>,
+    environment_name: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccessToken<'a> {
+    access_token: Option<&'a str>,
+}
 
 /// A subscription to list the storage accounts of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,23 +73,28 @@ pub(super) fn subscriptions(host: &Host, out: &mut Discovery) -> Vec<Subscriptio
     else {
         return Vec::new();
     };
-    let Ok(bytes) = std::fs::read(dir.join("azureProfile.json")) else {
-        return Vec::new();
+    let bytes = match read_discovery_file(&dir.join("azureProfile.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(_) => {
+            out.notes.push(
+                "Azure: azureProfile.json is not a readable regular file of at most 1 MiB".into(),
+            );
+            return Vec::new();
+        }
     };
     // `az` writes a UTF-8 byte order mark.
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    let Ok(profile) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+    let Ok(profile) = serde_json::from_slice::<Profile>(bytes) else {
         out.notes
             .push("Azure: azureProfile.json is not valid JSON".into());
         return Vec::new();
     };
-    let all = profile["subscriptions"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+    let all = profile.subscriptions;
     let Some(tenant) = all
         .iter()
-        .find(|s| s["isDefault"].as_bool() == Some(true))
-        .and_then(|s| s["tenantId"].as_str())
+        .find(|s| s.is_default == Some(true))
+        .and_then(|s| s.tenant_id)
     else {
         if !all.is_empty() {
             out.notes.push(
@@ -73,21 +106,18 @@ pub(super) fn subscriptions(host: &Host, out: &mut Discovery) -> Vec<Subscriptio
 
     let mut found = Vec::new();
     let mut elsewhere = 0;
-    for sub in all
-        .iter()
-        .filter(|s| s["state"].as_str() == Some("Enabled"))
-    {
-        let (Some(id), Some(name)) = (sub["id"].as_str(), sub["name"].as_str()) else {
+    for s in all.iter().filter(|s| s.state == Some("Enabled")) {
+        let (Some(id), Some(name)) = (s.id, s.name) else {
             continue;
         };
         if !is_guid(id) {
             continue;
         }
-        if sub["tenantId"].as_str() != Some(tenant) {
+        if s.tenant_id != Some(tenant) {
             elsewhere += 1;
             continue;
         }
-        let cloud = sub["environmentName"].as_str().unwrap_or("AzureCloud");
+        let cloud = s.environment_name.unwrap_or("AzureCloud");
         let Some(arm) = arm_base(cloud) else {
             out.notes.push(format!(
                 "Azure subscription {name}: the cloud {cloud:?} is not supported"
@@ -152,21 +182,47 @@ async fn az_token(program: &OsStr, subscription: String) -> Result<String, Strin
         .args(["account", "get-access-token", "--subscription"])
         .arg(subscription)
         .args(["--output", "json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = match tokio::time::timeout(AZ_TIMEOUT, command.output()).await {
-        Err(_) => return Err("`az` timed out".into()),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+    let mut child = match command.spawn() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("`az` is not installed".into());
         }
-        Ok(Err(_)) => return Err("`az` could not be run".into()),
-        Ok(Ok(output)) => output,
+        Err(_) => return Err("`az` could not be run".into()),
+        Ok(child) => child,
     };
-    if !output.status.success() {
+    let Some(mut stdout) = child.stdout.take() else {
+        return Err("`az` could not be run".into());
+    };
+    let finished = async {
+        let mut output = Vec::new();
+        (&mut stdout)
+            .take(AZ_OUTPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| "`az` output could not be read".to_owned())?;
+        if output.len() > AZ_OUTPUT_LIMIT {
+            return Err("`az` printed too much output".into());
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| "`az` could not be run".to_owned())?;
+        Ok((output, status))
+    };
+    let (output, status) = match tokio::time::timeout(AZ_TIMEOUT, finished).await {
+        Err(_) => return Err("`az` timed out".into()),
+        Ok(Err(e)) => return Err(e),
+        Ok(Ok(done)) => done,
+    };
+    if !status.success() {
         return Err(format!("`az` could not get a token; run `{LOGIN}`"));
     }
-    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+    serde_json::from_slice::<AccessToken>(&output)
         .ok()
-        .and_then(|v| v["accessToken"].as_str().map(str::to_owned))
+        .and_then(|v| v.access_token.map(str::to_owned))
         .ok_or_else(|| "`az` printed no access token".into())
 }
 
@@ -238,7 +294,13 @@ async fn list_accounts(
     let mut found = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut next = Some(first);
+    let mut pages = 0;
     while let Some(url) = next.take() {
+        if pages == MAX_ARM_PAGES {
+            notes.push("the storage account listing has too many pages; it was stopped".into());
+            break;
+        }
+        pages += 1;
         if !seen.insert(url.clone()) {
             notes.push("the storage account pages repeat; the listing was stopped".into());
             break;

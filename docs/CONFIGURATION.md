@@ -274,6 +274,11 @@ connections it finds on the machine and gives each one a client of its own
 - An Azure CLI connection is one storage account that Azure Resource Manager
   lists for a subscription, signed in through `az` (`AZURE_USE_AZURE_CLI`).
 
+Discovery accepts only regular gcloud, credential and Azure profile files of at
+most 1 MiB. Credential JSON is parsed for its `type` without retaining secret
+fields. The `az` token command's output is capped at 1 MiB, and ARM listings
+stop after 1,024 pages rather than following endlessly distinct page links.
+
 A profile, gcloud or Azure CLI connection takes nothing else from the
 environment: `S3_ENDPOINT` and the timeout and transport variables do not apply
 to it, and an AWS profile's S3 endpoint comes from the profile. The one

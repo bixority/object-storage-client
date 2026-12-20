@@ -357,7 +357,7 @@ proptest! {
     }
 }
 
-/// Decrypts `msg` in whole-object mode, feeding `piece` bytes at a time.
+/// Decrypts and collects `msg`, feeding `piece` bytes at a time.
 fn run_whole(msg: &[u8], piece: usize, limits: DecodeLimits) -> Result<Vec<u8>, DecryptError> {
     run_whole_keyed(msg, piece, limits, 0x42)
 }
@@ -479,7 +479,7 @@ fn whole_object_decrypt_handles_empty_and_exact_multiples() {
 /// The first error of a whole-object decryptor fed `msg` in `piece`-byte
 /// pieces, with the number of bytes fed when it arrived.
 fn first_whole_error(msg: &[u8], piece: usize) -> (DecryptError, usize) {
-    let mut d = Decryptor::new(small_limits(), None).whole_object();
+    let mut d = Decryptor::new(small_limits(), None);
     let mut fed = 0;
     for chunk in msg.chunks(piece) {
         fed += chunk.len();

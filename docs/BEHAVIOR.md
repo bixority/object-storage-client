@@ -172,9 +172,10 @@ credentials. A copy request that fails before any answer, or is answered 429,
 500, 502, 503 or 504, is sent again after 200 ms and 400 ms, three attempts in
 all; a request answered 2xx is never sent again. Each attempt has the limits of
 a bucket operation: 5 s to connect and 30 s in all, answer included. An S3
-`200` counts as a copy only when its body is a `CopyObjectResult`: S3 may send
-white space first and the result or an `<Error>` last, so an empty, cut-off or
-other body is an error. A move deletes the source, on its own bucket, only
+`200` counts as a copy only when its complete body, at most 64 KiB, is one
+`CopyObjectResult` document: S3 may send white space first and the result or an
+`<Error>` last, so an empty, cut-off, oversized, multiple-root or error-bearing
+body is an error. A move deletes the source, on its own bucket, only
 after the copy is complete, the destination is as large as the source was read
 to be, and the source is unchanged. The provider copies the content type and
 user metadata; no storage class or access tier is sent. Encrypted copies never
@@ -307,11 +308,14 @@ before the copy is durable. This costs two `fsync` calls per file. A move on
 one file system is synced too: the directories of both ends are synced after
 the rename (on Windows `object_store` also syncs the files it puts).
 
-A copy to `file://` always streams through the staging file and takes the
-source's mode; it never makes a hard link. A move on one file system is a
-rename: the file keeps its inode and its mode, including setuid and setgid
-bits, as with `mv(1)`. A move across file systems copies and then deletes the
-source, and gives the same permission bits.
+A copy to `file://` takes the source's mode and never makes a hard link. A
+plain local-to-local copy on Linux or Android first tries `copy_file_range` in
+64 MiB calls through the same private staging file and durable commit; an
+unsupported kernel or filesystem falls back to streaming before the destination
+changes. Other copies stream through the staging file. A move on one file
+system is a rename: the file keeps its inode and its mode, including setuid and
+setgid bits, as with `mv(1)`. A move across file systems copies and then deletes
+the source, and gives the same permission bits.
 
 ## Large objects and streaming
 
@@ -374,7 +378,8 @@ source, and gives the same permission bits.
   prefix of the provider (`AWS_`, `GOOGLE_`, `AZURE_`).
 - The client caches at most 256 backends, keyed by (scheme, userinfo, host,
   port). When the cache is full, the least recently used backend is dropped to
-  make room; calls that already hold it are not affected.
+  make room; calls that already hold it are not affected. The GUI's learned S3
+  bucket-region cache has the same 256-entry LRU bound.
 - One client shares HTTP connections and credentials across the buckets of a
   provider: stores with the same transport settings use one HTTP client
   (so the system CA store is loaded once, and a change to it is picked up only

@@ -4,9 +4,10 @@ use super::super::model::{Failure, Item, OP_CONCURRENCY, OnExisting, OpKind, Out
 use super::planning::LINK_SKIPPED;
 use crate::codec::Transfer;
 use crate::{Client, Codec};
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio_util::task::AbortOnDropHandle;
 
 /// A running job's counters, shared with the worker so it can report a
 /// cancelled job. Start each job with a fresh one, seeded with the plan's
@@ -79,9 +80,33 @@ pub async fn execute<C: Codec>(
         )
         .filter_map(Item::into_delete_object)
         .unzip();
-    let each =
-        futures::stream::iter(items).for_each_concurrent(OP_CONCURRENCY, |item| async move {
-            let (rel, result) = run((src, dst), kind, item).await;
+    let src = Arc::new(Client::clone(src));
+    let dst = Arc::new(Client::clone(dst));
+    let each = futures::stream::iter(items)
+        .map(|item| {
+            let failed_rel = match &item {
+                Item::Transfer { rel, .. }
+                | Item::RenameLink { rel, .. }
+                | Item::DeleteObject { rel, .. }
+                | Item::DeletePrefix { rel, .. } => rel.clone(),
+            };
+            let (src, dst) = (Arc::clone(&src), Arc::clone(&dst));
+            AbortOnDropHandle::new(tokio::spawn(
+                async move { run((&src, &dst), kind, item).await },
+            ))
+            .map(move |joined| {
+                joined.unwrap_or_else(|_| {
+                    (
+                        failed_rel,
+                        Err(RunError::Failed(crate::Error::Generic(
+                            "internal error: an object task failed".into(),
+                        ))),
+                    )
+                })
+            })
+        })
+        .buffer_unordered(OP_CONCURRENCY)
+        .for_each(|(rel, result)| async move {
             record(progress, notify, total, &rel, result);
         });
     let batched = async {

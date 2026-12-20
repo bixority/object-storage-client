@@ -1,8 +1,10 @@
 //! GCS connections: the environment and the gcloud configurations.
 
-use super::{Connection, Discovery, Host, Login, Provider, Source};
+use super::{Connection, Discovery, Host, Login, Provider, Source, read_discovery_file};
+use serde::Deserialize;
 use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// What the user runs to create the application default credentials.
 const LOGIN: &str = "gcloud auth application-default login";
@@ -50,10 +52,13 @@ pub(super) fn configurations(host: &Host, out: &mut Discovery) {
     let adc_type = OnceCell::new();
     let mut without = Vec::new();
     for (name, path) in found {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let project = ini_get(&text, "core", "project");
+        let Ok(bytes) = read_discovery_file(&path) else {
+            continue;
+        };
+        let text = std::str::from_utf8(&bytes).unwrap_or_default();
+        let project = ini_get(text, "core", "project");
         let (credentials, kind) =
-            if let Some(file) = ini_get(&text, "auth", "credential_file_override") {
+            if let Some(file) = ini_get(text, "auth", "credential_file_override") {
                 let credentials = host.path(file);
                 let kind = credential_type(&credentials);
                 (credentials, kind)
@@ -116,11 +121,20 @@ fn gcloud_dir(host: &Host) -> Option<PathBuf> {
     Some(host.home()?.join(".config").join("gcloud"))
 }
 
-/// The `type` of a credentials JSON file; `None` when unreadable. The rest of
-/// the file (keys, tokens) is dropped unread.
+/// The `type` of a credentials JSON file; `None` when unreadable. Secret fields
+/// are ignored by the deserializer, and the raw input is wiped on return.
 fn credential_type(path: &Path) -> Option<String> {
-    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    json.get("type")?.as_str().map(str::to_owned)
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+    }
+
+    let bytes = Zeroizing::new(read_discovery_file(path).ok()?);
+    serde_json::from_slice::<Kind>(&bytes)
+        .ok()?
+        .kind
+        .map(str::to_owned)
 }
 
 /// The value of `key` in `[section]` of an INI text: `key = value` lines, `#`

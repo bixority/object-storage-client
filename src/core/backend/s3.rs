@@ -338,18 +338,69 @@ fn encode_key(path: &ObjectPath) -> String {
     percent_encoding::utf8_percent_encode(path.as_ref(), KEY).to_string()
 }
 
-/// Whether `text`, the start of a `200` answer, is a `CopyObjectResult`
-/// document. Only that counts as a copy that happened.
+/// Whether `text` is exactly one complete `CopyObjectResult` document. Only
+/// that counts as a copy that happened; trailing content other than white
+/// space and error elements are rejected.
 fn is_copy_result(text: &str) -> bool {
-    let mut rest = text.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
-    if rest.starts_with("<?xml")
-        && let Some(end) = rest.find("?>")
-    {
-        rest = rest[end + 2..].trim_start();
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(text);
+    reader.config_mut().check_end_names = true;
+    let mut depth = 0usize;
+    let mut root = false;
+    let mut closed = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return root && closed && depth == 0,
+            Ok(Event::Start(tag)) => {
+                if tag.local_name().as_ref() == "Error"
+                    || closed
+                    || (depth == 0 && (root || tag.local_name().as_ref() != "CopyObjectResult"))
+                {
+                    return false;
+                }
+                root = true;
+                depth += 1;
+            }
+            Ok(Event::Empty(tag)) => {
+                if tag.local_name().as_ref() == "Error" {
+                    return false;
+                }
+                if depth == 0 {
+                    if root || closed || tag.local_name().as_ref() != "CopyObjectResult" {
+                        return false;
+                    }
+                    root = true;
+                    closed = true;
+                }
+            }
+            Ok(Event::End(_)) => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+                closed = depth == 0;
+            }
+            Ok(Event::Text(text))
+                if depth == 0 && !text.as_ref().bytes().all(|b| b.is_ascii_whitespace()) =>
+            {
+                return false;
+            }
+            Ok(Event::CData(_)) if depth == 0 => return false,
+            Ok(Event::DocType(_)) | Err(_) => return false,
+            Ok(Event::Comment(_) | Event::PI(_)) if closed => return false,
+            Ok(Event::Decl(_)) if root || depth != 0 => return false,
+            Ok(
+                Event::Comment(_)
+                | Event::PI(_)
+                | Event::Decl(_)
+                | Event::Text(_)
+                | Event::CData(_),
+            ) => {}
+            Ok(_) if depth != 0 => {}
+            Ok(_) => return false,
+        }
     }
-    rest.strip_prefix("<CopyObjectResult")
-        .and_then(|after| after.chars().next())
-        .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
 }
 
 /// The inner text of the first `<Code>` element of an S3 error document, if

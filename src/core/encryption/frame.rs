@@ -430,9 +430,6 @@ pub struct Decryptor {
     required: CallerContext,
     buf: BytesMut,
     header: Option<Header>,
-    /// Whole-object mode: each frame is verified as it arrives, but the
-    /// plaintext stays in `buf` until [`Self::finish_whole`].
-    whole: Option<Cursor>,
     /// Verified plaintext not yet taken, one element per non-empty frame.
     /// Cleared when a call fails, so nothing is released after an error.
     ready: VecDeque<Bytes>,
@@ -452,7 +449,6 @@ impl Decryptor {
             required: CallerContext::new(),
             buf: BytesMut::new(),
             header: None,
-            whole: None,
             ready: VecDeque::new(),
             #[cfg(test)]
             header_parses: 0,
@@ -468,22 +464,6 @@ impl Decryptor {
     pub fn require_context(mut self, required: CallerContext) -> Self {
         self.required = required;
         self
-    }
-
-    /// Switches to whole-object mode: after the header and key are accepted,
-    /// every frame is opened in place as soon as it is complete, so damage or
-    /// extra bytes fail at once. The verified plaintext is compacted to the
-    /// front of the buffer (memory is the object's size, plus at most one
-    /// frame and the last fed chunk of unverified ciphertext) and released
-    /// only by [`Self::finish_whole`], after the final frame.
-    pub(crate) const fn whole_object(mut self) -> Self {
-        self.whole = Some(Cursor { read: 0, write: 0 });
-        self
-    }
-
-    /// Makes room for `additional` more buffered bytes.
-    pub(crate) fn reserve(&mut self, additional: usize) {
-        self.buf.reserve(additional);
     }
 
     /// Takes the next verified frame of plaintext, if any. Frames with empty
@@ -687,9 +667,6 @@ impl Decryptor {
     }
 
     fn drain_frames(&mut self) -> Result<Progress, DecryptError> {
-        if let Some(cursor) = self.whole {
-            return self.drain_whole(cursor);
-        }
         while let State::Frames(frames) = &mut self.state {
             let Some(o) = frames.open(&mut self.buf)? else {
                 break;
@@ -709,58 +686,6 @@ impl Decryptor {
         }
         Ok(Progress::NeedMore)
     }
-
-    /// Whole-object counterpart of the streaming loop: opens every complete
-    /// frame at `cursor.read`, moves its plaintext to `cursor.write` and
-    /// yields nothing. `buf` is never shortened, so an empty `buf` means
-    /// nothing was read or written yet and [`Self::append`] may adopt a chunk.
-    fn drain_whole(&mut self, mut cursor: Cursor) -> Result<Progress, DecryptError> {
-        while let State::Frames(frames) = &mut self.state {
-            let Some(o) = frames.open(&mut self.buf[cursor.read..])? else {
-                break;
-            };
-            let content = cursor.read + o.prefix..cursor.read + o.prefix + o.content_len;
-            self.buf.copy_within(content, cursor.write);
-            cursor.write += o.content_len;
-            cursor.read += o.total;
-            if o.is_final {
-                self.state = State::Done;
-            }
-        }
-        if matches!(self.state, State::Done) && cursor.read != self.buf.len() {
-            return Err(DecryptError::TrailingBytes);
-        }
-        self.whole = Some(cursor);
-        Ok(Progress::NeedMore)
-    }
-
-    /// Ends a [`Self::whole_object`] decryptor and returns the plaintext of
-    /// the frames verified so far. Plaintext is released only once the final
-    /// frame verified and nothing follows it.
-    ///
-    /// # Errors
-    /// The errors of [`Self::finish`] for the same input.
-    pub(crate) fn finish_whole(mut self) -> Result<Bytes, DecryptError> {
-        match (&self.state, self.whole) {
-            (State::Done, Some(cursor)) => {
-                let mut buf = std::mem::take(&mut self.buf);
-                buf.truncate(cursor.write);
-                Ok(buf.freeze())
-            }
-            _ => Err(self.finish().err().unwrap_or(DecryptError::InvalidState(
-                "a whole-object decryptor ended before its frames",
-            ))),
-        }
-    }
-}
-
-/// Progress through the buffer of a whole-object decryptor.
-#[derive(Clone, Copy)]
-struct Cursor {
-    /// Offset of the first unverified byte.
-    read: usize,
-    /// Length of the verified plaintext compacted at the front.
-    write: usize,
 }
 
 /// A frame validated and opened in place by [`FrameCipher::open`].

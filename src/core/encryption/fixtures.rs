@@ -57,29 +57,17 @@ pub fn drive(
     (out, d.finish())
 }
 
-/// Like [`drive`] for a whole-object decryptor (`d` is switched to that mode):
-/// feeds `msg` in `piece()`-sized pieces, calls `key` once the header is
-/// parsed, and returns the plaintext [`Decryptor::finish_whole`] releases.
-///
-/// # Errors
-/// The first error of a feed, of `key` or of `finish_whole`.
+/// Collects verified frames from the streaming decryptor into whole bytes.
+/// Plaintext is returned only when every feed, key and final-frame check passes.
+#[cfg(test)]
 pub fn drive_whole(
     d: Decryptor,
     msg: &[u8],
-    mut piece: impl FnMut() -> usize,
-    mut key: impl FnMut(&mut Decryptor) -> Result<Progress, DecryptError>,
+    piece: impl FnMut() -> usize,
+    key: impl FnMut(&mut Decryptor) -> Result<Progress, DecryptError>,
 ) -> Result<Bytes, DecryptError> {
-    let mut d = d.whole_object();
-    let mut rest = msg;
-    while !rest.is_empty() {
-        let (chunk, tail) = rest.split_at(piece().max(1).min(rest.len()));
-        rest = tail;
-        if matches!(d.feed(Bytes::copy_from_slice(chunk))?, Progress::NeedKey) {
-            // A whole-object decryptor yields no plaintext before the end.
-            let _ = key(&mut d)?;
-        }
-    }
-    d.finish_whole()
+    let (out, result) = drive(d, msg, piece, key);
+    result.map(|()| Bytes::from(out))
 }
 
 #[cfg(test)]

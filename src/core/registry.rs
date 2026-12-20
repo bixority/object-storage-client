@@ -13,21 +13,65 @@ use url::Url;
 /// used backend is dropped to make room (calls already holding it keep it).
 const MAX_CACHED_STORES: usize = 256;
 
-/// The cached backends, each with the tick of its last use, so the least
-/// recently used one can be evicted.
-#[derive(Default)]
-struct Cache {
-    entries: HashMap<String, (u64, Arc<dyn Backend>)>,
+/// Values keyed by strings, each with the tick of its last use.
+pub struct LruCache<V> {
+    entries: HashMap<String, (u64, V)>,
     tick: u64,
 }
 
-impl Cache {
-    /// The backend cached under `key`, marked as just used.
-    fn get(&mut self, key: &str) -> Option<Arc<dyn Backend>> {
+impl<V> Default for LruCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+}
+
+impl<V> LruCache<V> {
+    /// The value cached under `key`, marked as just used.
+    pub fn get(&mut self, key: &str) -> Option<&V> {
         self.tick += 1;
-        let (used, backend) = self.entries.get_mut(key)?;
-        *used = self.tick;
-        Some(Arc::clone(backend))
+        let tick = self.tick;
+        let (used, value) = self.entries.get_mut(key)?;
+        *used = tick;
+        Some(value)
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn peek(&self, key: &str) -> Option<&V> {
+        self.entries.get(key).map(|(_, value)| value)
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+
+    /// Inserts or refreshes a value, evicting the least recently used entry at
+    /// the capacity. A zero capacity disables caching.
+    pub fn insert(&mut self, key: String, value: V, capacity: usize) {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((used, current)) = self.entries.get_mut(&key) {
+            *used = tick;
+            *current = value;
+            return;
+        }
+        if capacity == 0 {
+            return;
+        }
+        if self.entries.len() >= capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (tick, value));
     }
 }
 
@@ -35,7 +79,7 @@ impl Cache {
 /// `object_store` is built once and reused across calls. The cache holds at
 /// most [`MAX_CACHED_STORES`] backends and evicts the least recently used one.
 pub struct StoreRegistry {
-    stores: Mutex<Cache>,
+    stores: Mutex<LruCache<Arc<dyn Backend>>>,
     capacity: usize,
     vars: Vars,
     /// The named AWS profile for S3 credentials, shared by every S3 backend.
@@ -74,7 +118,7 @@ impl StoreRegistry {
     /// - There is an error building the underlying `ObjectStore`.
     pub fn backend(&self, url: &Url) -> Result<Arc<dyn Backend>> {
         let key = origin(url);
-        let cached = self.lock().get(key);
+        let cached = self.lock().get(key).cloned();
         if let Some(backend) = cached {
             return Ok(backend);
         }
@@ -126,13 +170,13 @@ impl StoreRegistry {
         };
         let mut cache = self.lock();
         let key = origin(url);
-        let stale = cache.entries.get(key).is_some_and(|(_, backend)| {
+        let stale = cache.peek(key).is_some_and(|backend| {
             let any: &dyn std::any::Any = &**backend;
             any.downcast_ref::<backend::S3Backend>()
                 .is_some_and(|s3| s3.region() != learned)
         });
         if stale {
-            cache.entries.remove(key);
+            cache.remove(key);
         }
         stale
     }
@@ -148,27 +192,14 @@ impl StoreRegistry {
     /// is full, and returns the backend to use.
     fn keep(&self, key: &str, built: Arc<dyn Backend>) -> Arc<dyn Backend> {
         let mut cache = self.lock();
-        if let Some(existing) = cache.get(key) {
+        if let Some(existing) = cache.get(key).cloned() {
             return existing;
         }
-        if cache.entries.len() >= self.capacity {
-            let oldest = cache
-                .entries
-                .iter()
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(key, _)| key.clone());
-            if let Some(oldest) = oldest {
-                cache.entries.remove(&oldest);
-            }
-        }
-        let tick = cache.tick;
-        cache
-            .entries
-            .insert(key.to_owned(), (tick, Arc::clone(&built)));
+        cache.insert(key.to_owned(), Arc::clone(&built), self.capacity);
         built
     }
 
-    fn lock(&self) -> MutexGuard<'_, Cache> {
+    fn lock(&self) -> MutexGuard<'_, LruCache<Arc<dyn Backend>>> {
         self.stores.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

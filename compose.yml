@@ -2,7 +2,7 @@ name: object-storage-client
 
 services:
   garage:
-    image: docker.io/dxflrs/garage:v2.5.0
+    image: docker.io/dxflrs/garage:v2.6.0
     command: [ "/garage", "server", "--single-node", "--default-bucket" ]
     ports:
       - "127.0.0.1:3900:3900"
@@ -12,7 +12,7 @@ services:
       GARAGE_DEFAULT_ACCESS_KEY: "${S3_ACCESS_KEY_ID:-rootroot}"
       GARAGE_DEFAULT_SECRET_KEY: "${S3_SECRET_ACCESS_KEY:-rootrootrootroot}"
       GARAGE_DEFAULT_BUCKET: "${S3_BUCKET:-default}"
-      # Overrides admin_token in garage.toml so the web UI below always agrees.
+      # Garage's built-in web UI is at http://localhost:3903/ and uses this token.
       GARAGE_ADMIN_TOKEN: "${GARAGE_ADMIN_TOKEN:-0123456789abcdef0123456789abcdef}"
     healthcheck:
       test: [ "CMD", "/garage", "health" ]
@@ -24,30 +24,6 @@ services:
       - ./.docker/garage.toml:/etc/garage.toml:ro,z
       - garage-meta:/var/lib/garage/meta
       - garage-data:/var/lib/garage/data
-    networks:
-      - common
-
-  garage-webui:
-    image: docker.io/noooste/garage-ui:v0.14.0
-    ports:
-      - "127.0.0.1:3909:8080"
-    environment:
-      GARAGE_UI_GARAGE_TOML: "/etc/garage.toml"
-      GARAGE_UI_GARAGE_ENDPOINT: "http://garage:3900"
-      GARAGE_UI_GARAGE_ADMIN_ENDPOINT: "http://garage:3903"
-      GARAGE_UI_GARAGE_ADMIN_TOKEN: "${GARAGE_ADMIN_TOKEN:-0123456789abcdef0123456789abcdef}"
-      # Must match s3_region in .docker/garage.toml (Garage cannot override it by env).
-      GARAGE_UI_GARAGE_REGION: "eu-north-1"
-    healthcheck:
-      test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health" ]
-      interval: 5s
-      timeout: 3s
-      retries: 3
-    volumes:
-      - ./.docker/garage.toml:/etc/garage.toml:ro,z
-    depends_on:
-      garage:
-        condition: service_healthy
     networks:
       - common
 

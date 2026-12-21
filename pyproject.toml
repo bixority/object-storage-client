@@ -7,7 +7,7 @@ name = "object-storage-client"
 dynamic = ["version"]
 description = "Unified object storage client API"
 authors = [
-    { name = "Olegs Korsaks", email = "bixority@proton.me" }
+    { name = "Olegs Korsaks", email = "olegs.korsaks@bixority.com" }
 ]
 license = "GPL-3.0-only"
 license-files = [ "LICENSE" ]
@@ -38,7 +38,7 @@ module-name = "object_storage_client._object_storage_client"
 
 [dependency-groups]
 dev = ["maturin>=1.15,<2", "pytest>=8", "pytest-asyncio>=0.24", "testcontainers>=4.15", "ruff", "ty>=1.1"]
-oracle = ["aws-encryption-sdk>=4,<5"]
+oracle = ["aws-encryption-sdk>=4,<5", "six>=1.17"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

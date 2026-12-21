@@ -313,16 +313,16 @@ let health = keyring.status(); // active key, key ages, last reload error
 ## Python
 
 The package is published on [PyPI](https://pypi.org/project/object-storage-client/)
-and needs Python 3.13.9 to 3.15:
+and needs Python 3.14 to 3.15:
 
 ```bash
 pip install object-storage-client
 ```
 
-Wheels exist for GIL CPython 3.13-3.15 on manylinux x86_64/aarch64, macOS arm64
+Wheels exist for GIL CPython 3.14-3.15 on manylinux x86_64/aarch64, macOS arm64
 and Windows x86_64; other platforms build the sdist and need Rust 1.100 or
-newer. Free-threaded CPython is unsupported: 3.13t does not build, and on 3.14t
-and later importing the module re-enables the GIL with a `RuntimeWarning`.
+newer. Free-threaded CPython is unsupported: on 3.14t and later importing the
+module re-enables the GIL with a `RuntimeWarning`.
 
 ```python
 import asyncio

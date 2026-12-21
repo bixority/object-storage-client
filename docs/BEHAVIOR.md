@@ -481,11 +481,11 @@ below describe Unix.
 - Multiprocessing: use spawn or forkserver, or fork before the first client call
   (the async runtime does not survive a fork). A client used in a child
   forked after the runtime started raises `RuntimeError` instead of hanging.
-- Platforms: wheels exist for GIL CPython 3.13-3.15 on manylinux
+- Platforms: wheels exist for GIL CPython 3.14-3.15 on manylinux
   x86_64/aarch64, macOS arm64 and Windows x86_64. Other platforms build the
-  sdist with Rust 1.100 or newer. Free-threaded CPython is unsupported: 3.13t
-  does not build, and on 3.14t and later importing the module re-enables the
-  GIL with a `RuntimeWarning` (the module declares `gil_used`; `ByteStream`'s
+  sdist with Rust 1.100 or newer. Free-threaded CPython is unsupported: on
+  3.14t and later importing the module re-enables the GIL with a
+  `RuntimeWarning` (the module declares `gil_used`; `ByteStream`'s
   overlap check relies on the GIL).
 - The extension can only be imported in the main interpreter; importing it in
   a subinterpreter raises `ImportError`. Under mod_wsgi, use

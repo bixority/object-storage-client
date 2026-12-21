@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - Rust 1.100+ (edition 2024)
-- Python 3.13.9 to 3.15 and [uv](https://docs.astral.sh/uv/) for the bindings;
+- Python 3.14 to 3.15 and [uv](https://docs.astral.sh/uv/) for the bindings;
   `uv sync --group dev` installs maturin 1.15+, pytest, testcontainers, ruff
   and ty
 - Docker or Podman for the integration tests (see [Testing](TESTING.md))
@@ -164,7 +164,7 @@ otherwise a `--locked` check of the fuzz crate fails.
 - `ci.yaml`: when a release is published, tests, rustfmt and clippy, and a
   `cargo deny` check (stable Rust only, so a beta or nightly problem cannot
   block a release; both publish jobs wait for the deny check), then builds
-  wheels for Python 3.13, 3.14 and 3.15 and the sdist. `test-wheels` installs
+  wheels for Python 3.14 and 3.15 and the sdist. `test-wheels` installs
   every wheel into a fresh environment on its own platform (Linux x86_64,
   macOS, Windows, and the aarch64 Linux wheel under QEMU in its manylinux
   image; the legs match `build-wheels`) and runs the Python tests that need no

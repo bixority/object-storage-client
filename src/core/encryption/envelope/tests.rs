@@ -887,7 +887,7 @@ async fn an_oversized_stored_chunk_is_fed_in_slices() {
         .expect("encode");
     let one_chunk = |b: &Bytes| stream::iter(vec![Ok(b.clone())]).boxed();
 
-    let mut got = BytesMut::new();
+    let mut got = Vec::new();
     let mut dec = decoder(&env, &loc, one_chunk(&stored)).into_stream();
     while let Some(frame) = dec.next().await {
         got.extend_from_slice(&frame.expect("decrypt"));

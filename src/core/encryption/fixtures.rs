@@ -64,8 +64,6 @@ pub use test_only::*;
 mod test_only {
     use std::sync::LazyLock;
 
-    use bytes::BytesMut;
-
     use super::{dek, edk, small_limits};
     use crate::encryption::context::EncryptionContext;
     use crate::encryption::frame::Encryptor;
@@ -85,12 +83,12 @@ mod test_only {
         let (header, mut enc) =
             Encryptor::with_limits(&dek(key), [id; 32], ctx, vec![edk()], f, &small_limits())
                 .expect("encryptor");
-        let mut out = BytesMut::from(&header[..]);
+        let mut out = header.to_vec();
         for c in data.chunks(chunk.max(1)) {
             enc.update(c, &mut out);
         }
         enc.finish(&mut out);
-        (out.to_vec(), header.len())
+        (out, header.len())
     }
 
     pub fn encrypt(data: &[u8], f: u32) -> (Vec<u8>, usize) {

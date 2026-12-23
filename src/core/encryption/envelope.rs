@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use object_store::{GetResult, ObjectStoreExt, UpdateVersion};
@@ -297,10 +297,12 @@ fn caller_context(header: Header) -> CallerContext {
 }
 
 fn seal_all(header: &Bytes, enc: Encryptor, data: &[u8]) -> Bytes {
-    let mut out = BytesMut::with_capacity(header.len() + enc.sealed_len_bound(data.len()));
+    let size = header.len() + enc.sealed_len(data.len());
+    let mut out = Vec::with_capacity(size);
     out.extend_from_slice(header);
     enc.seal_whole(data, &mut out);
-    out.freeze()
+    debug_assert_eq!(out.len(), size);
+    Bytes::from(out)
 }
 
 impl sealed::CodecImpl for Envelope {

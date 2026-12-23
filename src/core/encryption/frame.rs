@@ -102,7 +102,7 @@ impl FrameCipher {
     /// Appends one sealed frame to `out`. A regular frame takes the next
     /// sequence number; the final frame uses the current one and leaves it, as
     /// nothing follows it.
-    fn seal(&mut self, is_final: bool, plain: &[u8], out: &mut BytesMut) {
+    fn seal(&mut self, is_final: bool, plain: &[u8], out: &mut Vec<u8>) {
         let seq = if is_final {
             self.next_seq
         } else {
@@ -120,19 +120,17 @@ impl FrameCipher {
         if is_final {
             out.extend_from_slice(&len32.to_be_bytes());
         }
-        let start = out.len();
-        out.extend_from_slice(plain);
         let (aad, aad_len) = frame_aad(&self.message_id, is_final, seq, u64::from(len32));
-        let tag = self
-            .keys
+        self.keys
             .derived
-            .seal_in_place_separate_tag(
+            .seal_out_of_place_append(
                 Nonce::assume_unique_for_key(iv),
                 Aad::from(&aad[..aad_len]),
-                &mut out[start..],
+                plain,
+                &[],
+                out,
             )
             .expect("AES-GCM seal of a bounded frame");
-        out.extend_from_slice(tag.as_ref());
     }
 
     /// Validates the frame at the start of `buf` (sequence, final marker and
@@ -290,12 +288,9 @@ impl Encryptor {
         ))
     }
 
-    /// Upper bound on the sealed body of a whole message of `plain` bytes
-    /// (all `update` output plus `finish`), for sizing a buffer that holds it
-    /// all. It does not bound a single `update`, which also emits what earlier
-    /// calls left buffered.
-    pub(crate) const fn sealed_len_bound(&self, plain: usize) -> usize {
-        plain + (plain / self.frames.frame_length + 2) * REGULAR_OVERHEAD
+    /// Exact size of the sealed body of a whole message of `plain` bytes.
+    pub(crate) const fn sealed_len(&self, plain: usize) -> usize {
+        plain + plain / self.frames.frame_length * REGULAR_OVERHEAD + FINAL_PREFIX + TAG_LEN
     }
 
     /// Exact number of bytes the next `update` of `plain` bytes emits: every
@@ -310,7 +305,7 @@ impl Encryptor {
     ///
     /// # Panics
     /// If the message would exceed 2^32 - 2 frames.
-    pub fn update(&mut self, mut data: &[u8], out: &mut BytesMut) {
+    pub fn update(&mut self, mut data: &[u8], out: &mut Vec<u8>) {
         let f = self.frames.frame_length;
         if !self.pending.is_empty() {
             let take = (f - self.pending.len()).min(data.len());
@@ -339,7 +334,7 @@ impl Encryptor {
     ///
     /// # Panics
     /// If the message would exceed 2^32 - 2 frames.
-    pub fn seal_whole(mut self, data: &[u8], out: &mut BytesMut) {
+    pub fn seal_whole(mut self, data: &[u8], out: &mut Vec<u8>) {
         debug_assert!(self.pending.is_empty(), "seal_whole after update");
         let mut frames = data.chunks_exact(self.frames.frame_length);
         for f in &mut frames {
@@ -349,7 +344,7 @@ impl Encryptor {
     }
 
     /// Emits the final frame, which may be empty.
-    pub fn finish(mut self, out: &mut BytesMut) {
+    pub fn finish(mut self, out: &mut Vec<u8>) {
         self.frames.seal(true, &self.pending, out);
     }
 }
@@ -372,12 +367,12 @@ pub(super) fn encrypt_full_final(
     let (header, mut enc) =
         Encryptor::with_limits(dek, message_id, context, edks, frame_length, limits)
             .expect("valid message parameters");
-    let mut out = BytesMut::from(&header[..]);
+    let mut out = header.to_vec();
     let n = data.len() / f;
     for (i, chunk) in data.chunks(f).enumerate() {
         enc.frames.seal(i + 1 == n, chunk, &mut out);
     }
-    (header, out.to_vec())
+    (header, out)
 }
 
 /// Result of [`Decryptor::feed`], [`Decryptor::unwrap_with`] and the

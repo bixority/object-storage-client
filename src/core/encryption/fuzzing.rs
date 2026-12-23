@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
 use super::context::EncryptionContext;
 use super::fixtures::{self, dek, edk, small_limits};
@@ -147,12 +147,12 @@ pub fn encrypt_mutate(data: &[u8]) {
     let (plain, muts) = rest.split_at((usize::from(*len4) * 4).min(rest.len()));
 
     let (header, mut enc) = start(frame_length);
-    let mut out = BytesMut::from(&header[..]);
+    let mut out = header.to_vec();
     for chunk in plain.chunks(usize::from(*enc_chunk).max(1)) {
         enc.update(chunk, &mut out);
     }
     enc.finish(&mut out);
-    let original = out.to_vec();
+    let original = out;
 
     let mut msg = original.clone();
     for m in muts.as_chunks::<4>().0.iter().take(8) {

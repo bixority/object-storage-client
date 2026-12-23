@@ -93,7 +93,7 @@ fn seal_whole_equals_update_and_finish() {
         5 * FU + 1,
     ] {
         let data = plain(n, 0);
-        let (mut a, mut b) = (BytesMut::new(), BytesMut::new());
+        let (mut a, mut b) = (Vec::new(), Vec::new());
         new().seal_whole(&data, &mut a);
         let mut enc = new();
         enc.update(&data, &mut b);
@@ -145,12 +145,12 @@ fn encryptor_output_is_independent_of_update_chunking() {
         let ctx = EncryptionContext::new_reserved(Some("obj/key"));
         let (header, mut enc) =
             Encryptor::new(&dek(0x42), [9; 32], ctx, vec![edk()], F).expect("encryptor");
-        let mut out = BytesMut::from(&header[..]);
+        let mut out = header.to_vec();
         for c in data.chunks(step) {
             enc.update(c, &mut out);
         }
         enc.finish(&mut out);
-        assert_eq!(out.to_vec(), whole, "step {step}");
+        assert_eq!(out, whole, "step {step}");
     }
 }
 
@@ -195,7 +195,7 @@ fn emitted_len_is_exactly_what_update_writes() {
             Encryptor::new(&dek(0x42), [9; 32], ctx, vec![edk()], F).expect("encryptor");
         for c in data.chunks(step) {
             let want = enc.emitted_len(c.len());
-            let mut out = BytesMut::with_capacity(want);
+            let mut out = Vec::with_capacity(want);
             let cap = out.capacity();
             enc.update(c, &mut out);
             assert_eq!(out.len(), want, "step {step}");
@@ -228,12 +228,12 @@ fn final_frame_of_full_length_is_accepted() {
     let keys = derive(&dek(0x42), &[9; 32]);
     let ctx = EncryptionContext::new_reserved(Some("obj/key"));
     let (header, _) = Encryptor::new(&dek(0x42), [9; 32], ctx, vec![edk()], F).expect("encryptor");
-    let mut out = BytesMut::from(&header[..]);
+    let mut out = header.to_vec();
     let mut cipher = FrameCipher::new(keys, [9; 32], FU);
     cipher.seal(false, &data[..FU], &mut out);
     cipher.seal(false, &data[FU..2 * FU], &mut out);
     cipher.seal(true, &data[2 * FU..], &mut out);
-    let msg = out.to_vec();
+    let msg = out;
     assert_eq!(decrypt(&msg, 0, None).expect("decrypt"), data);
     assert_eq!(decrypt(&msg, 13, None).expect("decrypt"), data);
     let layout = FrameLayout {
@@ -253,7 +253,7 @@ fn the_final_frame_does_not_take_a_sequence_number() {
     let seq = 0xFFFF_FFFE;
     let mut sealer = FrameCipher::new(derive(&dek(7), &[3; 32]), [3; 32], FU);
     sealer.next_seq = seq;
-    let mut out = BytesMut::new();
+    let mut out = Vec::new();
     sealer.seal(true, b"tail", &mut out);
     assert_eq!(sealer.next_seq, seq);
     let mut opener = FrameCipher::new(derive(&dek(7), &[3; 32]), [3; 32], FU);
@@ -336,7 +336,7 @@ fn required_context_is_a_subset_match_checked_before_any_key() {
         .expect("context");
     let (header, enc) =
         Encryptor::new(&dek(0x42), [9; 32], ctx, vec![edk()], F).expect("encryptor");
-    let mut msg = BytesMut::from(&header[..]);
+    let mut msg = header.to_vec();
     enc.finish(&mut msg);
     let feed = |required: &[(&str, &str)]| {
         let required = required
@@ -382,7 +382,7 @@ fn binding_mismatch() {
     let ctx = EncryptionContext::new_reserved(None);
     let (header, enc) =
         Encryptor::new(&dek(0x42), [9; 32], ctx, vec![edk()], F).expect("encryptor");
-    let mut out = BytesMut::from(&header[..]);
+    let mut out = header.to_vec();
     enc.finish(&mut out);
     assert!(matches!(
         decrypt(&out, 0, Some("obj/key")),
@@ -734,11 +734,11 @@ fn encryptor_reproduces_esdk_vectors_byte_for_byte() {
             header.frame_length,
         )
         .expect(&v.file);
-        let mut out = BytesMut::from(&hdr[..]);
+        let mut out = hdr.to_vec();
         let size = usize::try_from(v.size).expect("size");
         enc.update(&plain(size, 0), &mut out);
         enc.finish(&mut out);
-        assert_eq!(out.to_vec(), v.bytes, "{}", v.file);
+        assert_eq!(out, v.bytes, "{}", v.file);
     }
 }
 
@@ -858,7 +858,7 @@ fn rust_encrypted_messages_decrypt_with_the_python_oracle() {
             crate::encryption::suite::fresh_message_material().expect("fresh material");
         let edks = futures::executor::block_on(provider.wrap(&dek, &ctx)).expect("wrap");
         let (header, mut enc) = Encryptor::new(&dek, message_id, ctx, edks, f).expect("encryptor");
-        let mut out = BytesMut::from(&header[..]);
+        let mut out = header.to_vec();
         let data = plain(n, 0);
         enc.update(&data, &mut out);
         enc.finish(&mut out);

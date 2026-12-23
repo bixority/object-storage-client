@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use url::Url;
@@ -55,9 +55,9 @@ impl EncodeState<'_> {
                         Some(Ok(chunk)) => cur = chunk,
                         Some(Err(e)) => return Some((Err(e), Self::Done)),
                         None => {
-                            let mut out = BytesMut::new();
+                            let mut out = Vec::new();
                             enc.finish(&mut out);
-                            return Some((Ok(out.freeze()), Self::Done));
+                            return Some((Ok(out.into()), Self::Done));
                         }
                     }
                     continue;
@@ -66,13 +66,13 @@ impl EncodeState<'_> {
                 // Allocate only when a frame completes, and exactly its size.
                 let emitted = enc.emitted_len(slice.len());
                 if emitted == 0 {
-                    enc.update(&slice, &mut BytesMut::new());
+                    enc.update(&slice, &mut Vec::new());
                     continue;
                 }
-                let mut out = BytesMut::with_capacity(emitted);
+                let mut out = Vec::with_capacity(emitted);
                 enc.update(&slice, &mut out);
                 debug_assert_eq!(out.len(), emitted);
-                return Some((Ok(out.freeze()), Self::Run { enc, plain, cur }));
+                return Some((Ok(out.into()), Self::Run { enc, plain, cur }));
             },
             Self::Done => None,
         }

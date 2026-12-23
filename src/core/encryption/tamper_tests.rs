@@ -1,7 +1,7 @@
 //! Tamper suite and property-based round-trips.
 #![expect(clippy::cast_possible_truncation, reason = "test sizes are small")]
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use proptest::prelude::*;
 
 use super::context::{CallerContext, EncryptionContext};
@@ -335,14 +335,14 @@ proptest! {
         } else {
             let (header, mut enc) =
                 Encryptor::new(&dek(1), [5; 32], ctx, vec![edk()], f).expect("encryptor");
-            let mut out = BytesMut::from(&header[..]);
+            let mut out = header.to_vec();
             let mut pos = 0;
             for s in splits(data.len(), &in_sizes) {
                 enc.update(&data[pos..pos + s], &mut out);
                 pos += s;
             }
             enc.finish(&mut out);
-            (header, out.to_vec())
+            (header, out)
         };
 
         let layout = FrameLayout { header_len: header.len() as u64, frame_length: f };

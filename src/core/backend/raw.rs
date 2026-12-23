@@ -8,7 +8,7 @@ use object_store::ClientConfigKey;
 use object_store::client::HttpRequest;
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Interpret the HTTP response of a direct bucket / container existence probe,
 /// shared by the cloud backends.
@@ -175,9 +175,11 @@ const COPY_RETRY_PAUSE: Duration = Duration::from_millis(200);
 /// Returns the error of the last attempt if none was answered.
 pub async fn send_with_retry(
     client: &reqwest::Client,
-    request: reqwest::Request,
+    mut request: reqwest::Request,
     what: &str,
 ) -> Result<reqwest::Response> {
+    // A request with its own limit shares it between the attempts.
+    let deadline = request.timeout().map(|limit| Instant::now() + *limit);
     let mut pause = COPY_RETRY_PAUSE;
     // Every attempt but the last may be retried; the last one is returned as is.
     for _ in 1..COPY_ATTEMPTS {
@@ -193,6 +195,9 @@ pub async fn send_with_retry(
         }
         tokio::time::sleep(pause).await;
         pause *= 2;
+        if let Some(deadline) = deadline {
+            *request.timeout_mut() = Some(deadline.saturating_duration_since(Instant::now()));
+        }
     }
     client
         .execute(request)
@@ -446,6 +451,23 @@ impl BucketClient {
     pub async fn send_retrying(&self, request: HttpRequest) -> Result<reqwest::Response> {
         let client = self.get()?;
         send_with_retry(client, signed(client, request)?, "Signed request").await
+    }
+
+    /// [`Self::send_retrying`] for a copy the server makes while the request
+    /// waits: all attempts together, the answer included, get `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the client or of the last attempt.
+    pub async fn send_copy(
+        &self,
+        request: HttpRequest,
+        limit: Duration,
+    ) -> Result<reqwest::Response> {
+        let client = self.get()?;
+        let mut request = signed(client, request)?;
+        *request.timeout_mut() = Some(limit);
+        send_with_retry(client, request, "Signed request").await
     }
 
     /// The client, built on first use.

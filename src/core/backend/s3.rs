@@ -340,6 +340,11 @@ fn encode_key(path: &ObjectPath) -> String {
     percent_encoding::utf8_percent_encode(path.as_ref(), KEY).to_string()
 }
 
+/// How long a `CopyObject` may take, all attempts and the answer included: S3
+/// copies up to 5 GiB before it sends the result. Below the 15 minutes a
+/// signature is valid for, because a retry sends the same one.
+const COPY_LIMIT: std::time::Duration = std::time::Duration::from_mins(10);
+
 /// Whether `text` is exactly one complete `CopyObjectResult` document. Only
 /// that counts as a copy that happened; trailing content other than white
 /// space and error elements are rejected.
@@ -561,7 +566,7 @@ impl Backend for S3Backend {
         let request = self
             .signed_request(Method::PUT, &dst, Bytes::new(), &headers)
             .await?;
-        let response = self.http.send_retrying(request).await?;
+        let response = self.http.send_copy(request, COPY_LIMIT).await?;
         let status = response.status();
         let text = if status.is_success() {
             let text = read_document(response).await?;

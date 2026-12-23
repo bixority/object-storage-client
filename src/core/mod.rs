@@ -12,7 +12,7 @@ pub mod codec;
 pub mod encryption;
 pub mod error;
 pub mod fsmode;
-#[cfg(any(unix, feature = "encryption"))]
+#[cfg(any(unix, feature = "encryption", test))]
 pub mod hex;
 #[cfg(feature = "python")]
 pub mod python;

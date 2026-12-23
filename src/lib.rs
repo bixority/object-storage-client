@@ -22,12 +22,14 @@ pub use core::client;
 pub use core::codec;
 #[cfg(feature = "encryption")]
 pub use core::encryption;
+#[cfg(any(unix, feature = "encryption"))]
+pub(crate) use core::fsmode;
+#[cfg(any(unix, feature = "encryption", test))]
+pub(crate) use core::hex;
 #[cfg(feature = "python")]
 pub(crate) use core::python;
 pub use core::sign;
 pub(crate) use core::{backend, error, registry, text, types, upload, url};
-#[cfg(any(unix, feature = "encryption"))]
-pub(crate) use core::{fsmode, hex};
 
 #[cfg(feature = "encryption")]
 pub use client::EncryptedObjectStorageClient;

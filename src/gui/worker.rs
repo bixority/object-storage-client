@@ -401,16 +401,14 @@ impl<C: Codec> Worker<C> {
             }
         };
         let task = tokio::spawn(async move {
-            let code_id = conn_id.clone();
-            let code_sink = sink.clone();
-            let result = sso::login(&login, &host, move |user_code, url| async move {
-                code_sink
-                    .send(Event::LoginCode {
-                        conn_id: code_id,
-                        user_code,
-                        url,
-                    })
-                    .await;
+            let result = sso::login(&login, &host, async |user_code, url| {
+                let conn_id = conn_id.clone();
+                sink.send(Event::LoginCode {
+                    conn_id,
+                    user_code,
+                    url,
+                })
+                .await;
             })
             .await
             .map_err(|err| display::error(&err));

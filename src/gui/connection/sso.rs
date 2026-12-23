@@ -14,7 +14,6 @@ use aws_sdk_ssooidc::operation::create_token::CreateTokenOutput;
 use chrono::{DateTime, Utc};
 use std::fmt;
 use std::fmt::Write as _;
-use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -146,14 +145,11 @@ async fn start_at(login: &SsoLogin, endpoint: Option<&str>) -> Result<Pending> {
 /// Runs a whole device login: starts it, hands the user code and the page to
 /// `on_code`, then waits for the approval and writes the token into the
 /// default cache directory.
-pub async fn login<F>(
+pub async fn login(
     login: &SsoLogin,
     host: &super::Host,
-    on_code: impl FnOnce(String, String) -> F,
-) -> Result<()>
-where
-    F: Future<Output = ()>,
-{
+    on_code: impl AsyncFnOnce(String, String),
+) -> Result<()> {
     let mut pending = start(login).await?;
     on_code(
         std::mem::take(&mut pending.user_code),

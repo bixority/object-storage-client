@@ -103,22 +103,31 @@ const DOCUMENT_LIMIT: usize = 64 * 1024;
 /// # Errors
 ///
 /// Returns an error if reading the body fails or the body is not a bounded UTF-8 document.
-pub async fn read_document(mut response: reqwest::Response) -> Result<String> {
+pub async fn read_document(response: reqwest::Response) -> Result<String> {
+    String::from_utf8(read_whole(response, DOCUMENT_LIMIT).await?)
+        .map_err(|_| Error::Generic("The answer document is not valid UTF-8".into()))
+}
+
+/// The complete body of `response`, at most `limit` bytes.
+///
+/// # Errors
+///
+/// Returns an error if reading fails midway or the body is longer than `limit`.
+pub async fn read_whole(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| request_failed("Reading the answer", e))?
     {
-        if chunk.len() > DOCUMENT_LIMIT - body.len() {
+        if chunk.len() > limit - body.len() {
             return Err(Error::Generic(format!(
-                "The answer document exceeds its {DOCUMENT_LIMIT} byte limit"
+                "The answer document exceeds its {limit} byte limit"
             )));
         }
         body.extend_from_slice(&chunk);
     }
-    String::from_utf8(body)
-        .map_err(|_| Error::Generic("The answer document is not valid UTF-8".into()))
+    Ok(body)
 }
 
 /// What a conditional `DELETE` (see [`delete_if_unchanged`](super::delete_if_unchanged)) was

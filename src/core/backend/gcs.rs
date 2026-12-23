@@ -3,7 +3,7 @@
 use super::{
     Backend, BucketClient, Shared, Transport, Vars, bucket_exists_from_response,
     conditional_delete_outcome, create_failed, encode, error_body,
-    raw::{read_capped, request_failed},
+    raw::{read_whole, request_failed},
     send_with_retry,
 };
 #[cfg(feature = "gui")]
@@ -212,7 +212,7 @@ impl GcsBackend {
             .await?;
         let status = response.status();
         let listed = if status.is_success() {
-            let body = read_capped(response, LIST_LIMIT).await;
+            let body = read_whole(response, LIST_LIMIT).await?;
             serde_json::from_slice::<serde_json::Value>(&body)
                 .is_ok_and(|v| v["items"][0]["name"].as_str() == Some(self.bucket.as_str()))
         } else {
@@ -236,9 +236,9 @@ impl GcsBackend {
 /// destination object, because GCS creates it only when the rewrite is done.
 const REWRITE_CALLS_MAX: usize = 1000;
 
-/// The most of a `buckets.list` answer that is read. A longer one is cut and
-/// then fails to parse. The request asks for one item, so a real answer is
-/// small; an emulator that ignores `maxResults` may send more.
+/// The longest JSON answer that is read; a longer one is an error. The
+/// `buckets.list` request asks for one item, so a real answer is small; an
+/// emulator that ignores `maxResults` may send more.
 const LIST_LIMIT: usize = 256 * 1024;
 
 /// Default origin of the GCS JSON API.
@@ -432,7 +432,7 @@ impl Backend for GcsBackend {
                 let text = error_body(response).await;
                 return Err(create_failed("GCS objects.rewrite", status, &text));
             }
-            let body = read_capped(response, LIST_LIMIT).await;
+            let body = read_whole(response, LIST_LIMIT).await?;
             let answer = serde_json::from_slice::<serde_json::Value>(&body).map_err(|_| {
                 Error::Generic("GCS objects.rewrite answered with a body that is not JSON".into())
             })?;

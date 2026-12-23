@@ -164,3 +164,17 @@ async fn a_stalled_body_fails_within_the_read_timeout() {
     );
     assert!(start.elapsed() >= READ_TIMEOUT, "{:?}", start.elapsed());
 }
+
+/// A reply over the limit may hide the collection in the part not read, so it
+/// is an error and the delete is not sent.
+#[tokio::test]
+async fn an_oversized_propfind_reply_fails_closed() {
+    let padding = " ".repeat(4 * PROPFIND_LIMIT);
+    let body = COLLECTION.replace("<D:propstat>", &format!("{padding}<D:propstat>"));
+    let stub = stub::serve(vec![stub::Reply::new(207, body), stub::Reply::new(200, "")]).await;
+    let client = crate::ObjectStorageClient::new();
+    let deleted = client.delete(&format!("{}/dir", stub.base)).await;
+    let lines: Vec<_> = stub.requests().into_iter().map(|r| r.line).collect();
+    assert!(deleted.is_err(), "{lines:?}");
+    assert_eq!(lines, ["PROPFIND /dir HTTP/1.1"]);
+}

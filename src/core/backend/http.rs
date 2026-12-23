@@ -3,7 +3,7 @@
 //! Supports only generic object operations; bucket management and pre-signing
 //! fall back to the [`Backend`] trait's "unsupported" defaults.
 
-use super::raw::request_failed;
+use super::raw::{read_whole, request_failed};
 use super::vars::READ_TIMEOUT;
 use super::{Backend, BucketClient, Shared, Transport};
 use crate::error::{Error, Result};
@@ -22,7 +22,7 @@ pub struct HttpBackend {
     http: BucketClient,
 }
 
-/// The most of a `PROPFIND` reply that is read.
+/// The longest `PROPFIND` reply that is read; a longer one is an error.
 const PROPFIND_LIMIT: usize = 256 * 1024;
 
 /// A `Depth: 0` request for the resource type, nothing else.
@@ -148,7 +148,7 @@ impl Backend for HttpBackend {
             .extend(path.parts());
         let method = reqwest::Method::from_bytes(b"PROPFIND")
             .map_err(|e| Error::Generic(format!("PROPFIND method: {e}")))?;
-        let mut response = self
+        let response = self
             .http
             .get()?
             .request(method, url)
@@ -168,15 +168,7 @@ impl Backend for HttpBackend {
                 )));
             }
         }
-        let mut body = Vec::new();
-        while body.len() < PROPFIND_LIMIT
-            && let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| request_failed("PROPFIND", e))?
-        {
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_whole(response, PROPFIND_LIMIT).await?;
         Ok(names_collection(&String::from_utf8_lossy(&body)))
     }
 }

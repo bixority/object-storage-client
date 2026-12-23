@@ -6,6 +6,7 @@
 use super::azure;
 #[cfg(feature = "gcs")]
 use super::gcs;
+use super::raw::read_whole;
 use super::{
     AwsProfile, Backend, Family, Shared, Transport, Vars, create_failed, error_body, has_scheme,
     s3, send_signed, unsupported_scheme,
@@ -207,24 +208,13 @@ pub struct ListPage {
 /// # Errors
 ///
 /// Returns an error if reading the body fails or it is longer than the limit.
-pub async fn read_listing(mut response: reqwest::Response, what: &str) -> Result<Vec<u8>> {
+pub async fn read_listing(response: reqwest::Response, what: &str) -> Result<Vec<u8>> {
     let status = response.status();
     if !status.is_success() {
         let text = error_body(response).await;
         return Err(create_failed(what, status, &text));
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| request_failed("Reading the answer", e))?
-    {
-        if body.len() + chunk.len() > LISTING_LIMIT {
-            return Err(Error::Generic("the bucket listing is too large".into()));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    read_whole(response, LISTING_LIMIT).await
 }
 
 /// One page of an XML bucket listing: the `Name` texts and the text of

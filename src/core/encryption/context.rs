@@ -25,11 +25,9 @@ impl EncryptionContext {
     /// Context holding only the reserved entries.
     #[must_use]
     pub fn new_reserved(object_key: Option<&str>) -> Self {
-        Self(
-            reserved_pairs(object_key)
-                .map(|(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
-        )
+        let mut map = BTreeMap::new();
+        map.extend(reserved_pairs(object_key).map(|(k, v)| (k.to_owned(), v.to_owned())));
+        Self(map)
     }
 
     /// Adds caller pairs. Fails on a reserved prefix or when the serialized

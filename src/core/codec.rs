@@ -131,7 +131,7 @@ pub(crate) mod sealed {
         /// Reads and decodes a whole object.
         fn get_bytes(
             &self,
-            loc: &Location,
+            loc: Location,
             result: GetResult,
         ) -> impl Future<Output = Result<Bytes>> + Send;
 
@@ -207,7 +207,7 @@ impl sealed::CodecImpl for Plain {
         stored.map(|chunk| chunk.map_err(Error::from)).boxed()
     }
 
-    async fn get_bytes(&self, _loc: &Location, result: GetResult) -> Result<Bytes> {
+    async fn get_bytes(&self, _loc: Location, result: GetResult) -> Result<Bytes> {
         if matches!(result.payload, GetResultPayload::File(..)) {
             return Ok(result.bytes().await?);
         }

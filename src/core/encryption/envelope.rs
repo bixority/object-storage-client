@@ -176,12 +176,12 @@ impl Envelope {
     /// Like [`CodecImpl::get_bytes`](sealed::CodecImpl::get_bytes), and the header must carry `required`.
     pub(crate) async fn get_bytes_requiring(
         &self,
-        loc: &Location,
+        loc: Location,
         result: GetResult,
         required: CallerContext,
     ) -> Result<Bytes> {
         let declared = result.meta.size;
-        let stream = self.decode_requiring(loc.clone(), body_stream(result), required);
+        let stream = self.decode_requiring(loc, body_stream(result), required);
         collect_bytes(stream, declared).await
     }
 
@@ -330,7 +330,7 @@ impl sealed::CodecImpl for Envelope {
         self.decode_requiring(loc, stored, CallerContext::new())
     }
 
-    async fn get_bytes(&self, loc: &Location, result: GetResult) -> Result<Bytes> {
+    async fn get_bytes(&self, loc: Location, result: GetResult) -> Result<Bytes> {
         self.get_bytes_requiring(loc, result, CallerContext::new())
             .await
     }

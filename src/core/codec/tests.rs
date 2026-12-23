@@ -52,7 +52,7 @@ async fn get_bytes_does_not_trust_the_declared_length() {
         extensions: http::Extensions::new(),
     };
     let got = Plain
-        .get_bytes(&at("test://b/a"), result)
+        .get_bytes(at("test://b/a"), result)
         .await
         .expect("bytes");
     assert_eq!(got.as_ref(), b"abcd");
@@ -84,7 +84,7 @@ async fn get_bytes_of_an_honest_length_holds_no_spare_capacity() {
     for declared in [total as u64, total as u64 / 2, 1] {
         let result = declared_result(declared, vec![chunk.clone(); count]);
         let got = Plain
-            .get_bytes(&at("test://b/a"), result)
+            .get_bytes(at("test://b/a"), result)
             .await
             .expect("bytes");
         assert_eq!(got.len(), total);
@@ -854,7 +854,7 @@ mod encrypted {
         Plain.copy(&src, &dst, Transfer::Move).await.expect("move");
         assert!(spy.inner.head(&ObjectPath::from("a")).await.is_err());
         let got = other.get(&ObjectPath::from("a")).await.expect("get");
-        let plain = env.get_bytes(&dst.loc, got).await.expect("decrypt");
+        let plain = env.get_bytes(dst.loc.clone(), got).await.expect("decrypt");
         assert_eq!(plain.as_ref(), b"payload");
     }
 

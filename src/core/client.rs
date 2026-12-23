@@ -188,7 +188,7 @@ impl<C: Codec> Client<C> {
     pub async fn get(&self, url: &str) -> Result<Bytes> {
         let r = self.resolve(url)?;
         let result = r.backend.store().get(&r.loc.path).await?;
-        self.codec.get_bytes(&r.loc, result).await
+        self.codec.get_bytes(r.loc, result).await
     }
 
     /// Deletes an object at the given URL.
@@ -512,7 +512,7 @@ impl Client<Envelope> {
         let r = self.resolve(url)?;
         let result = r.backend.store().get(&r.loc.path).await?;
         self.codec
-            .get_bytes_requiring(&r.loc, result, required.clone())
+            .get_bytes_requiring(r.loc, result, required.clone())
             .await
     }
 

@@ -350,7 +350,7 @@ async fn same_name_copy_to_another_store_is_reencrypted_and_a_move_deletes_the_s
     assert_ne!(after.message_id, before.message_id, "fresh message");
     assert_eq!(after.context["tenant"], "acme");
     let got = dst.backend.store().get(&dst.loc.path).await.expect("get");
-    let plain = env.get_bytes(&dst.loc, got).await.expect("decrypt");
+    let plain = env.get_bytes(dst.loc.clone(), got).await.expect("decrypt");
     assert_eq!(plain.as_ref(), b"payload");
     assert!(a.head(&src.loc.path).await.is_err());
 }
@@ -407,7 +407,10 @@ async fn an_unbound_clients_same_bucket_copy_is_reencrypted_not_server_side() {
         assert_ne!(after.message_id, before.message_id, "fresh message");
         let got = y.backend.store().get(&y.loc.path).await.expect("get");
         assert_eq!(
-            env.get_bytes(&y.loc, got).await.expect("decrypt").as_ref(),
+            env.get_bytes(y.loc.clone(), got)
+                .await
+                .expect("decrypt")
+                .as_ref(),
             b"payload"
         );
         assert_eq!(store.inner.head(&x.loc.path).await.is_err(), delete);
@@ -454,7 +457,7 @@ async fn same_key_copy_from_an_old_key_reencrypts_with_a_fresh_message() {
 
     let got = env
         .get_bytes(
-            &dst.loc,
+            dst.loc.clone(),
             dst.backend.store().get(&dst.loc.path).await.expect("get"),
         )
         .await
@@ -575,7 +578,7 @@ async fn copy_to_another_name_skips_the_probe_and_keeps_the_caller_context() {
     assert_eq!(after.context[KEY_OBJECT], "y");
     assert_ne!(after.message_id, before.message_id, "fresh message");
     let got = y.backend.store().get(&y.loc.path).await.expect("get");
-    let plain = env.get_bytes(&y.loc, got).await.expect("decrypt");
+    let plain = env.get_bytes(y.loc.clone(), got).await.expect("decrypt");
     assert_eq!(plain.as_ref(), b"payload");
 
     // An empty object has no frames to wait for, and still copies.
@@ -587,7 +590,7 @@ async fn copy_to_another_name_skips_the_probe_and_keeps_the_caller_context() {
     env.copy(&x, &y, Transfer::Move).await.expect("copy empty");
     let got = y.backend.store().get(&y.loc.path).await.expect("get");
     assert!(
-        env.get_bytes(&y.loc, got)
+        env.get_bytes(y.loc.clone(), got)
             .await
             .expect("decrypt")
             .is_empty()
@@ -819,7 +822,10 @@ async fn get_bytes_stops_reading_a_tampered_object_early() {
     // seen, long before 64 MiB were pulled.
     let pulled = Arc::new(AtomicUsize::new(0));
     let result = tailed_result(stored.slice(..header_len + stride), 1024, &pulled);
-    let e = env.get_bytes(&loc, result).await.expect_err("tampered");
+    let e = env
+        .get_bytes(loc.clone(), result)
+        .await
+        .expect_err("tampered");
     assert!(
         matches!(
             e,
@@ -832,7 +838,10 @@ async fn get_bytes_stops_reading_a_tampered_object_early() {
     // Garbage after a complete genuine message.
     let pulled = Arc::new(AtomicUsize::new(0));
     let result = tailed_result(stored.clone(), 1024, &pulled);
-    let e = env.get_bytes(&loc, result).await.expect_err("trailing");
+    let e = env
+        .get_bytes(loc.clone(), result)
+        .await
+        .expect_err("trailing");
     assert!(
         matches!(e, Error::Decryption(DecryptError::TrailingBytes)),
         "{e:?}"
@@ -862,7 +871,10 @@ async fn get_bytes_decrypts_a_single_oversized_chunk() {
         attributes: object_store::Attributes::new(),
         extensions: http::Extensions::new(),
     };
-    assert_eq!(env.get_bytes(&loc, result).await.expect("decrypt"), plain);
+    assert_eq!(
+        env.get_bytes(loc.clone(), result).await.expect("decrypt"),
+        plain
+    );
 }
 
 #[tokio::test]
@@ -993,7 +1005,7 @@ async fn cross_store_copy_of_a_source_that_fails_verification_commits_nothing() 
         .await
         .expect("genuine copy");
     let got = dst.backend.store().get(&path).await.expect("get");
-    let plain = env.get_bytes(&dst.loc, got).await.expect("decrypt");
+    let plain = env.get_bytes(dst.loc.clone(), got).await.expect("decrypt");
     assert_eq!(plain.as_ref(), vec![5u8; 200_000].as_slice());
 }
 
@@ -1181,7 +1193,7 @@ async fn copy_never_uses_the_stores_copy() {
         env.copy(&x, &y, Transfer::Move).await.expect("copy");
         assert_eq!(store.copies.load(Ordering::SeqCst), 0, "{scheme} {error}");
         let got = store.get(&y.loc.path).await.expect("copied");
-        let plain = env.get_bytes(&y.loc, got).await.expect("decrypt");
+        let plain = env.get_bytes(y.loc.clone(), got).await.expect("decrypt");
         assert_eq!(plain.as_ref(), b"payload");
         assert!(store.head(&x.loc.path).await.is_err());
     }
@@ -1437,7 +1449,7 @@ async fn seal_with(env: &Envelope, at: &Resolved, plain: &[u8]) -> Bytes {
 
 async fn read_back(env: &Envelope, at: &Resolved) -> Bytes {
     let got = at.backend.store().get(&at.loc.path).await.expect("get");
-    env.get_bytes(&at.loc, got).await.expect("decrypt")
+    env.get_bytes(at.loc.clone(), got).await.expect("decrypt")
 }
 
 async fn raw(at: &Resolved) -> Bytes {

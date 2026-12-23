@@ -23,7 +23,7 @@
 //!   old-plus-new allocation is not. Compare process RSS for buffer-growth work.
 //! - `file://` writes never take the multipart path and `file://` reads arrive
 //!   in 512 KiB chunks, not the ~16 KiB HTTP chunks. Multipart bytes in flight
-//!   and small-chunk decoding are guarded by the `src/upload.rs` and
+//!   and small-chunk decoding are guarded by the `src/core/upload.rs` and
 //!   `src/core/encryption/frame.rs` unit tests instead.
 
 #[path = "../benches/common/mod.rs"]
@@ -149,8 +149,8 @@ fn get_holds_the_object_and_a_few_mib() {
         // Measured: the result buffer plus about 2.5 MiB (enc).
         at_most("plain get peak", plain_use.peak_above_base, SIZE + 4 * MIB);
         at_most("enc get peak", enc_use.peak_above_base, SIZE + 4 * MIB);
-        // Measured: plain 24, enc 305.
-        at_most("plain get allocs", plain_use.allocs, 60);
+        // Measured: plain 23, enc 306.
+        at_most("plain get allocs", plain_use.allocs, 35);
         at_most("enc get allocs", enc_use.allocs, 460);
     });
 }
@@ -180,10 +180,14 @@ fn put_stream_allocates_per_frame_and_holds_a_few_mib() {
         show("plain put_stream 64 MiB", &plain_use);
         show("enc put_stream 64 MiB", &enc_use);
 
-        // Measured: plain 1075, enc 2130 allocations (the 1024 chunk slices
-        // and their stream items are in both).
-        at_most("plain put_stream allocs", plain_use.allocs, 1700);
-        at_most("enc put_stream allocs", enc_use.allocs, 3200);
+        // Measured: plain 180, enc 1233 allocations (one ciphertext buffer for
+        // each of the 1024 chunks).
+        at_most("plain put_stream allocs", plain_use.allocs, 270);
+        at_most("enc put_stream allocs", enc_use.allocs, 1850);
+        // Measured: plain 1.1 MB (the write buffers), enc 68.2 MB: the
+        // ciphertext is allocated once and never copied.
+        at_most("plain put_stream bytes", plain_use.bytes, 2 * MIB);
+        at_most("enc put_stream bytes", enc_use.bytes, SIZE + SIZE / 2);
         // Local staging writes in bounded chunks; a part is 8 MiB elsewhere,
         // but there is no multipart here, so nothing near that is held.
         at_most("plain put_stream peak", plain_use.peak_above_base, 4 * MIB);
@@ -206,6 +210,8 @@ fn put_of_a_buffer_holds_a_few_mib_beside_it() {
         // The caller's buffer is not counted: the ciphertext is never held whole.
         at_most("plain put peak", plain_use.peak_above_base, 4 * MIB);
         at_most("enc put peak", enc_use.peak_above_base, 4 * MIB);
+        // Measured: 68.7 MB, the ciphertext once.
+        at_most("enc put bytes", enc_use.bytes, SIZE + SIZE / 2);
 
         let n = drain_len(f.enc.get_stream(&ue).await.expect("stream")).await;
         assert_eq!(n, SIZE);
@@ -216,9 +222,9 @@ fn put_of_a_buffer_holds_a_few_mib_beside_it() {
 fn small_caller_chunks_do_not_multiply_allocations() {
     let f = fixture(8 * MIB);
     // The file:// writer buffers 512 KiB, so 4 KiB chunks cost no blocking-pool
-    // hop each (measured 2108 plain allocations before, 77 after).
+    // hop each (measured: plain 66 and 36, enc 210 and 66 allocations).
     runtime().block_on(async {
-        for (chunk, plain_max, enc_max) in [(4 * 1024, 120, 350), (MIB, 70, 140)] {
+        for (chunk, plain_max, enc_max) in [(4 * 1024, 100, 315), (MIB, 55, 100)] {
             let (up, ue) = (url(&f.out, "p"), url(&f.out, "e"));
             let ((), p) = measure(async || {
                 f.plain
@@ -263,7 +269,9 @@ fn reencrypting_copy_streams_in_bounded_memory() {
         let ((), usage) = measure(async || f.enc_b.copy(&src, &dst).await.expect("copy")).await;
         show("enc copy (re-encrypt) 64 MiB", &usage);
         // Measured: 1734 allocations (with a 64-entry caller context).
-        at_most("copy allocs", usage.allocs, 2800);
+        at_most("copy allocs", usage.allocs, 2600);
+        // Measured: 136.5 MB, the plaintext and the ciphertext once each.
+        at_most("copy bytes", usage.bytes, 2 * SIZE + SIZE / 2);
         at_most("copy peak", usage.peak_above_base, 4 * MIB);
 
         let n = drain_len(f.enc_b.get_stream(&dst).await.expect("stream")).await;

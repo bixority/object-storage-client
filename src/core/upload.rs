@@ -821,6 +821,10 @@ mod local {
                         Some(&mut output),
                         want,
                     ) {
+                        // Some kernels answer 0 for a file they cannot copy (`std::io::copy`
+                        // works around the same). A source that really is shorter fails
+                        // in the streaming copy.
+                        Ok(0) if output == 0 => return Ok(None),
                         Ok(0) => {
                             return Err(io_err(
                                 &io::Error::new(

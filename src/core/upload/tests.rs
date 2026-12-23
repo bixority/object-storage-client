@@ -1143,6 +1143,36 @@ async fn an_unsupported_range_copy_leaves_the_destination_untouched() {
     assert!(!dir.path().join("dest#1").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_range_copy_that_starts_with_zero_bytes_falls_back_to_streaming() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source_path, dest) = (dir.path().join("source"), dir.path().join("dest"));
+    // At the end of the file the kernel answers 0, as some do for a file they
+    // cannot copy.
+    std::fs::write(&source_path, b"").unwrap();
+    std::fs::write(&dest, b"old").unwrap();
+    let source = std::fs::File::open(&source_path).unwrap();
+    let copied = local::copy_file(&source, &dest, 0, 6, &UploadOptions::default(), None).await;
+    assert!(!copied.unwrap());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert!(!dir.path().join("dest#1").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_source_shortened_during_a_range_copy_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source_path, dest) = (dir.path().join("source"), dir.path().join("dest"));
+    std::fs::write(&source_path, b"abc").unwrap();
+    std::fs::write(&dest, b"old").unwrap();
+    let source = std::fs::File::open(&source_path).unwrap();
+    let copied = local::copy_file(&source, &dest, 0, 6, &UploadOptions::default(), None).await;
+    assert!(copied.unwrap_err().to_string().contains("shortened"));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert!(!dir.path().join("dest#1").exists());
+}
+
 /// A `file` backend with no private writer, as on Windows, so uploads
 /// reach `LocalFileSystem` itself.
 struct BareFileBackend {

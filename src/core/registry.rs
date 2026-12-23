@@ -182,7 +182,7 @@ impl StoreRegistry {
     }
 
     /// Caches `backend` as the one for the origin of `url`.
-    #[cfg(all(test, any(feature = "cli", feature = "encryption", feature = "gui")))]
+    #[cfg(all(test, feature = "encryption"))]
     pub(crate) fn preload(&self, url: &Url, backend: Arc<dyn Backend>) {
         self.keep(origin(url), backend);
     }

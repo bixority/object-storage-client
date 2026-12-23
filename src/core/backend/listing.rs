@@ -2,9 +2,7 @@
 //! page by page. Declared once under the `gui` feature, which is the only
 //! user of this capability.
 
-#[cfg(feature = "azure")]
 use super::azure;
-#[cfg(feature = "gcs")]
 use super::gcs;
 use super::raw::read_whole;
 use super::{
@@ -34,9 +32,7 @@ pub struct Tls {
 pub fn tls(scheme: &str, vars: &Vars) -> Option<Tls> {
     match Family::of(scheme) {
         Some(Family::S3) => Some(s3::tls(vars)),
-        #[cfg(feature = "gcs")]
         Some(Family::Gcs) => Some(gcs::tls(vars)),
-        #[cfg(feature = "azure")]
         Some(Family::Azure) => Some(azure::tls(vars)),
         _ => None,
     }
@@ -73,13 +69,11 @@ pub async fn list_buckets(
                 .list_buckets()
                 .await
         }
-        #[cfg(feature = "gcs")]
         Some(Family::Gcs) => {
             gcs::GcsBackend::with_shared(scheme, host, vars, shared)?
                 .list_buckets()
                 .await
         }
-        #[cfg(feature = "azure")]
         Some(Family::Azure) => {
             azure::AzureBackend::with_shared(scheme, host, vars, shared)?
                 .list_buckets()

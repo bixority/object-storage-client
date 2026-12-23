@@ -310,7 +310,7 @@ fn many_small_objects_cost_a_bounded_number_of_allocations() {
 }
 
 /// A canned `ListObjectsV2` page of `n` objects.
-#[cfg(all(feature = "gui", feature = "s3"))]
+#[cfg(feature = "gui")]
 fn s3_page(n: usize) -> String {
     use std::fmt::Write as _;
     let mut xml = String::from(
@@ -331,7 +331,7 @@ fn s3_page(n: usize) -> String {
 }
 
 /// Serves `body` to every request on a local port until the runtime ends.
-#[cfg(all(feature = "gui", feature = "s3"))]
+#[cfg(feature = "gui")]
 async fn serve_listing(body: String) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -364,7 +364,7 @@ async fn serve_listing(body: String) -> u16 {
     port
 }
 
-#[cfg(all(feature = "gui", feature = "s3"))]
+#[cfg(feature = "gui")]
 #[test]
 fn listing_a_page_allocates_a_bounded_number_per_entry() {
     use object_storage_client::gui::{location::Location, ops::list_page};

@@ -69,7 +69,7 @@ impl<C: Codec> Client<C> {
     }
 
     /// Serves the origin of `url` from `store`, for unit tests.
-    #[cfg(all(test, any(feature = "cli", feature = "encryption", feature = "gui")))]
+    #[cfg(all(test, feature = "encryption"))]
     pub(crate) fn preload_store(&self, url: &str, store: Arc<dyn ObjectStore>) {
         let backend = crate::backend::TestBackend {
             store,

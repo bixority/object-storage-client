@@ -8,7 +8,7 @@ mod suite;
 #[cfg(feature = "cli")]
 #[path = "functional/aws_profile.rs"]
 mod aws_profile;
-#[cfg(all(feature = "encryption", feature = "cli"))]
+#[cfg(feature = "cli")]
 #[path = "functional/cli.rs"]
 mod cli;
 #[cfg(feature = "encryption")]

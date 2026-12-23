@@ -24,7 +24,7 @@ mod http;
 #[cfg(feature = "gui")]
 mod listing;
 mod local;
-#[cfg(all(test, any(feature = "cli", feature = "gui")))]
+#[cfg(all(test, feature = "cli"))]
 pub mod marker;
 mod raw;
 mod s3;
@@ -463,7 +463,7 @@ fn unsupported_scheme(scheme: &str) -> Error {
 
 /// `text` as one path segment or query value: everything but unreserved
 /// characters is percent-encoded. The result only formats; it holds no copy.
-#[cfg(any(feature = "gcs", all(feature = "azure", feature = "gui")))]
+#[cfg(feature = "gcs")]
 pub fn encode(text: &str) -> percent_encoding::PercentEncode<'_> {
     percent_encoding::utf8_percent_encode(text, percent_encoding::NON_ALPHANUMERIC)
 }

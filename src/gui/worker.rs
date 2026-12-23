@@ -78,7 +78,7 @@ pub(super) fn spawn<C: Codec>(
 }
 
 /// The source and destination clients of a job.
-type Clients<C> = (Arc<Client<C>>, Arc<Client<C>>);
+type Clients<C> = (Client<C>, Client<C>);
 
 /// Sends events to the UI and wakes it.
 #[derive(Clone)]
@@ -134,7 +134,7 @@ struct Worker<C: Codec> {
     host: Arc<Host>,
     /// The client of each connection used so far, by connection id, with the
     /// definition it was built from: a changed definition builds a new one.
-    clients: HashMap<String, (Arc<Connection>, Arc<Client<C>>)>,
+    clients: HashMap<String, (Arc<Connection>, Client<C>)>,
     sink: Sink,
     /// The listing in flight per panel; a new one replaces it.
     listings: [Option<AbortHandle>; 2],
@@ -282,17 +282,17 @@ impl<C: Codec> Worker<C> {
     }
 
     /// The client of `conn`, built on first use.
-    fn client(&mut self, conn: &Arc<Connection>) -> Result<Arc<Client<C>>, String> {
+    fn client(&mut self, conn: &Arc<Connection>) -> Result<Client<C>, String> {
         // `Arc` equality is a pointer check first: the reducer reuses one
         // `Arc` per definition, so a hit costs no field comparison.
         if let Some((built, client)) = self.clients.get(&conn.id)
             && built == conn
         {
-            return Ok(Arc::clone(client));
+            return Ok(client.clone());
         }
-        let client = Arc::new((self.factory)(conn).map_err(|err| display::error(&err))?);
+        let client = (self.factory)(conn).map_err(|err| display::error(&err))?;
         self.clients
-            .insert(conn.id.clone(), (Arc::clone(conn), Arc::clone(&client)));
+            .insert(conn.id.clone(), (Arc::clone(conn), client.clone()));
         Ok(client)
     }
 

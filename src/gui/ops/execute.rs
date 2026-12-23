@@ -5,7 +5,7 @@ use super::planning::LINK_SKIPPED;
 use crate::codec::Transfer;
 use crate::{Client, Codec};
 use futures::{FutureExt as _, StreamExt as _};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use tokio_util::task::AbortOnDropHandle;
 
 /// What a running job got done so far, shared with the worker so it can report
@@ -87,8 +87,6 @@ pub async fn execute<C: Codec>(
         )
         .filter_map(Item::into_delete_object)
         .unzip();
-    let src = Arc::new(Client::clone(src));
-    let dst = Arc::new(Client::clone(dst));
     if !urls.is_empty() {
         src.delete_many(&urls, |index, result| {
             settle(&rels[index], result.map_err(RunError::Failed));
@@ -99,7 +97,7 @@ pub async fn execute<C: Codec>(
         .map(|mut item| {
             // Kept outside the task, so one that panics still has a name.
             let rel = std::mem::take(item.rel_mut());
-            let (src, dst) = (Arc::clone(&src), Arc::clone(&dst));
+            let (src, dst) = (src.clone(), dst.clone());
             AbortOnDropHandle::new(tokio::spawn(
                 async move { run((&src, &dst), kind, item).await },
             ))

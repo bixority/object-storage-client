@@ -2,6 +2,8 @@
 //! helper that runs blocking work and reports a failed task as an error.
 
 use crate::text;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -210,6 +212,16 @@ pub async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| Error::Generic(format!("{what} task failed: {e}")))
+}
+
+/// Sets the flag when dropped, so a cancelled future stops the [`blocking`]
+/// work that polls it.
+pub struct CancelOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]

@@ -251,7 +251,7 @@ impl sealed::CodecImpl for Plain {
         let mut options =
             UploadOptions::copying_from(src.backend.as_ref(), &src.loc.path, got.meta.size);
         options.move_source = delete_source;
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Some(dest) = dst.backend.local_path(&dst.loc.path)?
             && let object_store::GetResultPayload::File(file, _) = &got.payload
             && crate::upload::copy_local_file(

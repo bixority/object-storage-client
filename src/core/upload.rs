@@ -526,6 +526,12 @@ mod local {
     #[cfg(unix)]
     use std::path::Path;
     use std::path::PathBuf;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use {
+        crate::error::CancelOnDrop,
+        std::sync::Arc,
+        std::sync::atomic::{AtomicBool, Ordering},
+    };
 
     #[cfg(unix)]
     fn io_err(e: &io::Error, what: &str, path: &Path) -> Error {
@@ -747,126 +753,97 @@ mod local {
     }
 
     #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-    pub(super) static COPY_RANGE_BYTES: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     pub(super) static COPY_RANGE_FAULTS: std::sync::Mutex<Vec<PathBuf>> =
         std::sync::Mutex::new(Vec::new());
 
+    /// Copies `len` bytes of `from`, starting at `start`, to the beginning of
+    /// `to` with `copy_file_range`. Returns `false` with nothing copied when the
+    /// kernel or filesystem cannot service it, or as soon as `stop` is set.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    struct CancelCopy(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    impl Drop for CancelCopy {
-        fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    pub(super) fn copy_range(
+        from: &std::fs::File,
+        to: &std::fs::File,
+        start: u64,
+        len: u64,
+        stop: &AtomicBool,
+    ) -> io::Result<bool> {
+        let (mut input, mut output) = (start, 0_u64);
+        while output < len {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let want = usize::try_from((len - output).min(64 << 20)).unwrap_or(usize::MAX);
+            match rustix::fs::copy_file_range(from, Some(&mut input), to, Some(&mut output), want) {
+                // Some kernels answer 0 for a file they cannot copy
+                // (`std::io::copy` works around the same). A source that really
+                // is shorter fails in the streaming copy.
+                Ok(0) if output == 0 => return Ok(false),
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "the source was shortened during the copy",
+                    ));
+                }
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => {
+                    let e = io::Error::from(e);
+                    let unsupported = matches!(
+                        e.kind(),
+                        io::ErrorKind::Unsupported
+                            | io::ErrorKind::InvalidInput
+                            | io::ErrorKind::CrossesDevices
+                            | io::ErrorKind::PermissionDenied
+                    );
+                    return if output == 0 && unsupported {
+                        Ok(false)
+                    } else {
+                        Err(e)
+                    };
+                }
+            }
         }
+        Ok(true)
     }
 
     /// Copies a file range through the same private staging and durable commit
-    /// as `write`. Returns `false` before changing the destination when the
+    /// as [`write()`]. Returns `false` before changing the destination when the
     /// kernel or filesystem cannot service `copy_file_range`.
-    #[cfg(unix)]
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android")),
-        expect(clippy::unused_async)
-    )]
-    pub(super) async fn copy_file(
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub async fn copy_file(
         source: &std::fs::File,
         dest: &Path,
         start: u64,
         len: u64,
         opts: &UploadOptions,
-        guard: Option<&Guard>,
     ) -> Result<bool> {
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        {
-            let _ = (source, dest, start, len, opts, guard);
+        let source = source
+            .try_clone()
+            .map_err(|e| io_err(&e, "copy to", dest))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_on_drop = CancelOnDrop(Arc::clone(&stop));
+        let dest = dest.to_path_buf();
+        let (source_mode, source_path, moving) =
+            (opts.source_mode, opts.source_path.clone(), opts.move_source);
+        let copied = crate::error::blocking("Local kernel copy", move || {
+            let (file, staging, last) =
+                open_staging(&dest, source_mode, source_path.as_deref(), moving)?;
+            #[cfg(test)]
+            if COPY_RANGE_FAULTS
+                .lock()
+                .is_ok_and(|set| set.contains(&dest))
+            {
+                return Ok(None);
+            }
+            let copied = copy_range(&source, &file, start, len, &stop)
+                .map_err(|e| io_err(&e, "copy to", &dest))?;
+            Ok::<_, Error>(copied.then_some((file, staging, last, dest)))
+        })
+        .await??;
+        let Some((file, staging, last, dest)) = copied else {
             return Ok(false);
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, Ordering};
-
-            let source = source
-                .try_clone()
-                .map_err(|e| io_err(&e, "copy to", dest))?;
-            let cancel = Arc::new(AtomicBool::new(false));
-            let _cancel_guard = CancelCopy(Arc::clone(&cancel));
-            let stopped = Arc::clone(&cancel);
-            let dest = dest.to_path_buf();
-            let (source_mode, source_path, moving) =
-                (opts.source_mode, opts.source_path.clone(), opts.move_source);
-            let copied = crate::error::blocking("Local kernel copy", move || {
-                let (file, staging, last) =
-                    open_staging(&dest, source_mode, source_path.as_deref(), moving)?;
-                #[cfg(test)]
-                if COPY_RANGE_FAULTS
-                    .lock()
-                    .is_ok_and(|set| set.contains(&dest))
-                {
-                    return Ok(None);
-                }
-                let (mut input, mut output, mut left) = (start, 0_u64, len);
-                while left > 0 {
-                    if stopped.load(Ordering::Relaxed) {
-                        return Ok(None);
-                    }
-                    let want = usize::try_from(left.min(64 << 20)).unwrap_or(usize::MAX);
-                    match rustix::fs::copy_file_range(
-                        &source,
-                        Some(&mut input),
-                        &file,
-                        Some(&mut output),
-                        want,
-                    ) {
-                        // Some kernels answer 0 for a file they cannot copy (`std::io::copy`
-                        // works around the same). A source that really is shorter fails
-                        // in the streaming copy.
-                        Ok(0) if output == 0 => return Ok(None),
-                        Ok(0) => {
-                            return Err(io_err(
-                                &io::Error::new(
-                                    io::ErrorKind::UnexpectedEof,
-                                    "the source was shortened during the copy",
-                                ),
-                                "read",
-                                &dest,
-                            ));
-                        }
-                        Ok(n) => {
-                            left -= n as u64;
-                            #[cfg(test)]
-                            COPY_RANGE_BYTES.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        Err(rustix::io::Errno::INTR) => {}
-                        Err(e) => {
-                            let error = io::Error::from(e);
-                            if output == 0
-                                && matches!(
-                                    error.kind(),
-                                    io::ErrorKind::Unsupported
-                                        | io::ErrorKind::InvalidInput
-                                        | io::ErrorKind::CrossesDevices
-                                        | io::ErrorKind::PermissionDenied
-                                )
-                            {
-                                return Ok(None);
-                            }
-                            return Err(io_err(&error, "copy to", &dest));
-                        }
-                    }
-                }
-                Ok(Some((file, staging, last, dest)))
-            })
-            .await??;
-            let Some((file, staging, last, dest)) = copied else {
-                return Ok(false);
-            };
-            finish(file, last, dest, staging, guard).await?;
-            Ok(true)
-        }
+        };
+        finish(file, last, dest, staging, None).await?;
+        Ok(true)
     }
 
     #[cfg(not(unix))]
@@ -881,16 +858,8 @@ mod local {
     }
 }
 
-#[cfg(unix)]
-pub async fn copy_local_file(
-    source: &std::fs::File,
-    dest: &std::path::Path,
-    start: u64,
-    len: u64,
-    opts: &UploadOptions,
-) -> Result<bool> {
-    local::copy_file(source, dest, start, len, opts, None).await
-}
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use local::copy_file as copy_local_file;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

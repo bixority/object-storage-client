@@ -9,7 +9,7 @@
 //! in place, as `LocalFileSystem` without automatic cleanup does.
 
 use super::is_listed_name;
-use crate::error::{ERROR_PATH_CAP, ERROR_SOURCE_CAP, Error, Result};
+use crate::error::{CancelOnDrop, ERROR_PATH_CAP, ERROR_SOURCE_CAP, Error, Result};
 use object_store::path::Path as ObjectPath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,16 +18,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Deepest directory nesting the walk enters; deeper trees are an error, so a
 /// hostile tree cannot exhaust file descriptors or the stack.
 const MAX_DEPTH: usize = 128;
-
-/// Sets the flag when dropped, so a cancelled `delete_by_prefix` future stops
-/// the blocking walk at its next entry.
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
 
 fn check_walk(cancel: &AtomicBool, depth: usize) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {

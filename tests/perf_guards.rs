@@ -424,7 +424,7 @@ fn executing_a_large_plan_works_in_place() {
                 plan,
                 OnExisting::Skip,
                 &progress,
-                &|_, _, _| {},
+                &mut |_, _, _| {},
             )
             .now_or_never()
         })

@@ -19,8 +19,7 @@ use crate::upload::drain_pending_aborts;
 use crate::{Client, Codec};
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -32,8 +31,8 @@ mod tests;
 /// Commands queued for the worker before the UI must hold them back.
 const COMMAND_CAPACITY: usize = 64;
 
-/// Events queued for the UI. Intermediate progress is disposable when this is
-/// full; final progress and every other event apply backpressure instead.
+/// Events queued for the UI. Progress is disposable when this is full; every
+/// other event applies backpressure instead.
 pub(super) const EVENT_CAPACITY: usize = 64;
 
 /// The UI's ends of the worker's channels.
@@ -105,45 +104,22 @@ impl Sink {
     }
 }
 
-/// The least time between two progress events of a job, the last one aside.
+/// The least time between two progress events of a job.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Lets one event through per interval, so a job of a million items does not
-/// queue a million progress events. Shared by the concurrent items of a job.
-struct Throttle {
-    start: Instant,
-    interval: Duration,
-    /// Milliseconds after `start` of the last event let through; `NEVER`
-    /// before the first.
-    last: AtomicU64,
-}
+/// queue a million progress events.
+#[derive(Default)]
+struct Throttle(Option<Instant>);
 
 impl Throttle {
-    const NEVER: u64 = u64::MAX;
-
-    fn new(interval: Duration) -> Self {
-        Self {
-            start: Instant::now(),
-            interval,
-            last: AtomicU64::new(Self::NEVER),
+    /// Whether `interval` has passed since the last event let through.
+    fn due(&mut self, interval: Duration) -> bool {
+        let due = self.0.is_none_or(|last| last.elapsed() >= interval);
+        if due {
+            self.0 = Some(Instant::now());
         }
-    }
-
-    /// Whether to send an event now. `last_one` (the final count) always is.
-    fn due(&self, last_one: bool) -> bool {
-        let now = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
-        let before = self.last.load(Ordering::Relaxed);
-        let interval = u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX);
-        let elapsed = before == Self::NEVER || now.saturating_sub(before) >= interval;
-        if last_one {
-            self.last.store(now, Ordering::Relaxed);
-            return true;
-        }
-        elapsed
-            && self
-                .last
-                .compare_exchange(before, now, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+        due
     }
 }
 
@@ -288,35 +264,19 @@ impl<C: Codec> Worker<C> {
         let progress = Arc::new(Progress::new(std::mem::take(&mut plan.failures)));
         let counters = Arc::clone(&progress);
         let sink = self.sink.clone();
-        let notify_sink = sink.clone();
-        let final_progress = Arc::new(Mutex::new(None));
-        let final_slot = Arc::clone(&final_progress);
         self.start(job, Some(progress), async move {
-            let throttle = Throttle::new(PROGRESS_INTERVAL);
-            let notify = move |done: usize, total: usize, current: &str| {
-                let last_one = done == total;
-                if throttle.due(last_one) {
-                    let event = Event::Progress {
+            let mut throttle = Throttle::default();
+            let mut notify = |done: usize, total: usize, current: &str| {
+                if throttle.due(PROGRESS_INTERVAL) {
+                    sink.progress(Event::Progress {
                         job,
                         done,
                         total,
                         current: display::text(current),
-                    };
-                    if last_one {
-                        *final_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(event);
-                    } else {
-                        notify_sink.progress(event);
-                    }
+                    });
                 }
             };
-            let outcome = ops::execute(&src, &dst, plan, on_existing, &counters, &notify).await;
-            let final_event = final_progress
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            if let Some(event) = final_event {
-                sink.send(event).await;
-            }
+            let outcome = ops::execute(&src, &dst, plan, on_existing, &counters, &mut notify).await;
             Event::Finished { job, outcome }
         });
     }

@@ -5,42 +5,43 @@ use super::planning::LINK_SKIPPED;
 use crate::codec::Transfer;
 use crate::{Client, Codec};
 use futures::{FutureExt as _, StreamExt as _};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio_util::task::AbortOnDropHandle;
 
-/// A running job's counters, shared with the worker so it can report a
-/// cancelled job. Start each job with a fresh one, seeded with the plan's
+/// What a running job got done so far, shared with the worker so it can report
+/// a cancelled job. Start each job with a fresh one, seeded with the plan's
 /// failures.
 #[derive(Debug, Default)]
-pub struct Progress {
-    /// Items processed, failures included.
-    pub done: AtomicUsize,
-    /// Items that succeeded.
-    pub succeeded: AtomicUsize,
-    /// The plan's failures, then the items that failed so far.
-    pub failures: Mutex<Vec<Failure>>,
-}
+pub struct Progress(Mutex<Outcome>);
 
 impl Progress {
-    /// Counters for a job whose plan already failed on `planned`.
+    /// The progress of a job whose plan already failed on `planned`.
     #[must_use]
-    pub fn new(planned: Vec<Failure>) -> Self {
-        Self {
-            failures: Mutex::new(planned),
-            ..Self::default()
+    pub const fn new(planned: Vec<Failure>) -> Self {
+        Self(Mutex::new(Outcome {
+            done: 0,
+            cancelled: false,
+            failures: planned,
+        }))
+    }
+
+    /// Counts one finished item.
+    fn record(&self, rel: &str, result: Result<(), RunError>) {
+        let mut outcome = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match result {
+            Ok(()) => outcome.done += 1,
+            // A console folder marker: listed, but not a key.
+            Err(RunError::Skipped) => {}
+            Err(RunError::Failed(err)) => outcome.failures.push(Failure {
+                name: display::text(rel),
+                error: display::error(&err),
+            }),
         }
     }
 
-    /// What the job got done so far; takes the failures.
+    /// Takes what the job got done so far.
     pub fn outcome(&self) -> Outcome {
-        Outcome {
-            done: self.succeeded.load(Ordering::SeqCst),
-            cancelled: false,
-            failures: std::mem::take(
-                &mut *self.failures.lock().unwrap_or_else(PoisonError::into_inner),
-            ),
-        }
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -62,7 +63,7 @@ pub async fn execute<C: Codec>(
     plan: Plan,
     on_existing: OnExisting,
     progress: &Progress,
-    notify: &(dyn Fn(usize, usize, &str) + Send + Sync),
+    notify: &mut (dyn FnMut(usize, usize, &str) + Send),
 ) -> Outcome {
     let Plan {
         kind, mut items, ..
@@ -71,6 +72,12 @@ pub async fn execute<C: Codec>(
         items.retain(|item| item.exists() != Some(true));
     }
     let total = items.len();
+    let mut processed = 0;
+    let mut settle = |rel: &str, result| {
+        progress.record(rel, result);
+        processed += 1;
+        notify(processed, total, rel);
+    };
     // Selected objects on a bucket store go to the store's batched delete. They
     // are taken out of the plan in place, so no second copy of it is built.
     let (urls, rels): (Vec<String>, Vec<String>) = items
@@ -84,8 +91,7 @@ pub async fn execute<C: Codec>(
     let dst = Arc::new(Client::clone(dst));
     if !urls.is_empty() {
         src.delete_many(&urls, |index, result| {
-            let result = result.map_err(RunError::Failed);
-            record(progress, notify, total, &rels[index], result);
+            settle(&rels[index], result.map_err(RunError::Failed));
         })
         .await;
     }
@@ -107,38 +113,12 @@ pub async fn execute<C: Codec>(
             })
         })
         .buffer_unordered(OP_CONCURRENCY)
-        .for_each(|(rel, result)| async move {
-            record(progress, notify, total, &rel, result);
+        .for_each(|(rel, result)| {
+            settle(&rel, result);
+            std::future::ready(())
         })
         .await;
     progress.outcome()
-}
-
-/// Counts one finished item and tells `notify`.
-fn record(
-    progress: &Progress,
-    notify: &(dyn Fn(usize, usize, &str) + Send + Sync),
-    total: usize,
-    rel: &str,
-    result: Result<(), RunError>,
-) {
-    match result {
-        Ok(()) => {
-            progress.succeeded.fetch_add(1, Ordering::SeqCst);
-        }
-        // A console folder marker: listed, but not a key.
-        Err(RunError::Skipped) => {}
-        Err(RunError::Failed(err)) => progress
-            .failures
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Failure {
-                name: display::text(rel),
-                error: display::error(&err),
-            }),
-    }
-    let processed = progress.done.fetch_add(1, Ordering::SeqCst) + 1;
-    notify(processed, total, rel);
 }
 
 /// Whether a selected object is deleted with the store's batched delete. A

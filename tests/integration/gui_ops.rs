@@ -146,7 +146,7 @@ async fn gui_folder_copy_s3_to_azure() -> TestResult {
         planned,
         OnExisting::Overwrite,
         &progress,
-        &|_, _, _| {},
+        &mut |_, _, _| {},
     )
     .await;
     assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);

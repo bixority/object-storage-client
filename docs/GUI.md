@@ -195,9 +195,8 @@ lose data, and Esc cancels.
   and cursor.
 - Sizes of encrypted objects are their stored sizes, as in `osc ls`.
 - Worker events have a 64-event queue and the UI handles at most 64 per frame.
-  Completion, errors, page data, final progress and login events apply
-  backpressure instead of being dropped; intermediate progress may be
-  coalesced or skipped. Independent object operations run on bounded,
+  Completion, errors, page data and login events apply backpressure instead of
+  being dropped; progress may be skipped. Independent object operations run on bounded,
   abort-on-drop Tokio tasks.
 - Discovery reads regular configuration and credential files of at most 1 MiB.
   `az` token output is capped at 1 MiB, and an ARM account listing stops with a

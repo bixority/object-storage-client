@@ -512,9 +512,8 @@ async fn execute_reports_progress_and_finishes() {
             other => panic!("unexpected {other:?}"),
         }
     };
-    // Progress is throttled, but the final count always gets through.
-    progress.sort_unstable();
-    assert_eq!(progress.last(), Some(&(2, 2)));
+    // Progress is throttled: the first count gets through, later ones may not.
+    assert_eq!(progress.first(), Some(&(1, 2)));
     assert_eq!(outcome.done, 2);
     assert!(!outcome.cancelled);
     assert!(dst.path().join("a").exists() && dst.path().join("b").exists());
@@ -557,6 +556,48 @@ async fn abort_reports_cancelled() {
     // The plan's failures are reported with a cancelled job too.
     assert_eq!(outcome.failures.len(), 1);
     assert_eq!(outcome.failures[0].name, "planned");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_while_the_ui_is_behind_keeps_the_failures() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = dir_url(dir.path());
+    let (mut handle, _) = start();
+    // Fill the event queue, so the end of the job has to wait for room.
+    for _ in 0..EVENT_CAPACITY {
+        let (side, dir) = (Side::Left, loc(&url));
+        send(&handle, Command::MakeFolder { side, dir }).await;
+    }
+    while handle.events.len() < EVENT_CAPACITY {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let plan = Plan {
+        kind: OpKind::Copy,
+        items: vec![transfer(format!("{url}gone"), format!("{url}copy"))],
+        checked: true,
+        failures: Vec::new(),
+    };
+    let (src_conn, dst_conn) = (local(), local());
+    let execute = Command::Execute {
+        src_conn,
+        dst_conn,
+        job: JobId(5),
+        plan,
+        on_existing: OnExisting::Overwrite,
+    };
+    send(&handle, execute).await;
+    // Long enough for the item to fail; only the report is left.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    send(&handle, Command::Abort(JobId(5))).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let outcome = loop {
+        match next(&mut handle).await {
+            Event::Finished { outcome, .. } => break outcome,
+            Event::FolderMade { .. } | Event::Progress { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(outcome.failures.len(), 1, "{outcome:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -671,17 +712,9 @@ async fn make_folder_onto_a_file_is_an_error_not_an_existing_folder() {
 }
 
 #[test]
-fn throttle_lets_the_first_and_the_last_event_through_and_holds_back_the_rest() {
-    let throttle = Throttle::new(Duration::from_secs(3600));
-    assert!(throttle.due(false));
-    assert!(!throttle.due(false));
-    assert!(!throttle.due(false));
-    assert!(throttle.due(true));
-}
-
-#[test]
-fn throttle_lets_an_event_through_once_the_interval_has_passed() {
-    let throttle = Throttle::new(Duration::ZERO);
-    assert!(throttle.due(false));
-    assert!(throttle.due(false));
+fn throttle_lets_one_event_through_per_interval() {
+    let mut throttle = Throttle::default();
+    assert!(throttle.due(Duration::from_secs(3600)));
+    assert!(!throttle.due(Duration::from_secs(3600)));
+    assert!(throttle.due(Duration::ZERO));
 }

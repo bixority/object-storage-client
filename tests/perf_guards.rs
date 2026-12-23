@@ -309,6 +309,64 @@ fn many_small_objects_cost_a_bounded_number_of_allocations() {
     });
 }
 
+/// An S3 client for a stub that answers every request with an empty 200, on a
+/// thread of its own and with one buffer, so it adds nothing to the counters.
+fn s3_sink() -> ObjectStorageClient {
+    use std::io::{Read as _, Write as _};
+    const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: 0\r\n\r\n";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let mut buf = vec![0_u8; MIB];
+        for mut socket in listener.incoming().flatten() {
+            let mut len = 0;
+            while let Ok(n @ 1..) = socket.read(&mut buf[len..]) {
+                len += n;
+                // The objects of the guard end in the byte no head contains.
+                if buf[len - 1] == 0 {
+                    len = 0;
+                    let _ = socket.write_all(ANSWER);
+                }
+            }
+        }
+    });
+    ObjectStorageClient::with_vars(std::collections::HashMap::from([
+        ("S3_ENDPOINT".into(), format!("http://127.0.0.1:{port}")),
+        ("S3_REGION".into(), "us-east-1".into()),
+        ("S3_ACCESS_KEY_ID".into(), "guard".into()),
+        ("S3_SECRET_ACCESS_KEY".into(), "guard-secret".into()),
+        ("S3_ALLOW_HTTP".into(), "true".into()),
+    ]))
+}
+
+/// A small streamed object costs a small buffer: not the 64 KiB block that
+/// the chunks of a large one are gathered in.
+#[test]
+fn a_small_streamed_object_costs_a_small_buffer() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let n = 100;
+    runtime().block_on(async {
+        let client = s3_sink();
+        let chunks = [Bytes::from(vec![1_u8; 300]), Bytes::from(vec![0_u8; 1024])];
+        let put = async || {
+            let input = futures::stream::iter(chunks.clone().map(Ok));
+            client.put_stream("s3://guard/o", input).await.expect("put");
+        };
+        put().await;
+        let ((), used) = measure(async || {
+            for _ in 0..n {
+                put().await;
+            }
+        })
+        .await;
+        show("plain 100 x 1.3 KiB put_stream to S3", &used);
+        // Measured: about 46 KiB per object, all but 2 KiB of it the request.
+        at_most("small streamed object bytes", used.bytes, 60 * 1024 * n);
+    });
+}
+
 /// A canned `ListObjectsV2` page of `n` objects.
 #[cfg(feature = "gui")]
 fn s3_page(n: usize) -> String {

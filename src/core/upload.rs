@@ -343,6 +343,10 @@ pub async fn drain_pending_aborts(timeout: Duration) {
 /// Chunks below this size are copied into the writer's own buffer instead of
 /// being queued as separate segments, so many tiny chunks cannot pin memory.
 const COALESCE_BELOW: usize = 64 * 1024;
+/// The first block small chunks are copied into. Every further one is as large
+/// as what was read so far, up to [`COALESCE_BELOW`], so a small object does not
+/// cost a 64 KiB buffer.
+const FIRST_BLOCK: usize = 1024;
 
 /// Queues `bytes`, waiting for capacity first. Small chunks are coalesced by
 /// the writer; larger ones are handed over zero-copy in slices of `part_size`.
@@ -408,7 +412,7 @@ pub async fn upload_stream(
     // Nothing is sized by the hint: memory is allocated as data arrives. Small
     // chunks are copied into blocks of their own, so they cannot pin the
     // chunks they came in; large ones are kept as they are.
-    let mut payload = PutPayloadMut::new().with_block_size(COALESCE_BELOW);
+    let mut payload = PutPayloadMut::new();
 
     while let Some(chunk) = data.next().await {
         let chunk = chunk?;
@@ -417,6 +421,8 @@ pub async fn upload_stream(
             return Err(too_big());
         }
         if chunk.len() < COALESCE_BELOW {
+            let block = payload.content_length().clamp(FIRST_BLOCK, COALESCE_BELOW);
+            payload = payload.with_block_size(block);
             payload.extend_from_slice(&chunk);
         } else {
             payload.push(chunk);

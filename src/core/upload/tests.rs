@@ -1131,9 +1131,9 @@ async fn tiny_chunks_are_coalesced_for_a_single_put() {
         .unwrap();
     assert_eq!((c.put.load(SeqCst), c.multipart.load(SeqCst)), (1, 0));
     assert_eq!(stored(&store).await.as_ref(), data.as_slice());
-    // 16 000 bytes fit one block; a segment per chunk would be 1000.
+    // Blocks of 1, 1, 2, 4 and 8 KiB; a segment per chunk would be 1000.
     let segments = c.segment_ptrs.lock().unwrap().len();
-    assert_eq!(segments, 1, "{segments} segments");
+    assert_eq!(segments, 5, "{segments} segments");
 }
 
 // ---- the memory budget (CORE-UPLOAD-BUDGET) ----

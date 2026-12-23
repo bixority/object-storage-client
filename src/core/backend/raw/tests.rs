@@ -439,3 +439,42 @@ async fn a_silent_server_cannot_hang_a_bucket_request() {
     assert!(err.is_timeout(), "{err}");
     silent.abort();
 }
+
+/// A signed-looking request to `base`.
+fn copy_request(base: &str) -> HttpRequest {
+    http::Request::put(format!("{base}/k"))
+        .body(object_store::client::HttpRequestBody::empty())
+        .expect("request")
+}
+
+#[tokio::test]
+async fn a_copy_may_take_longer_than_a_bucket_call() {
+    let base = stub::serve_slow(1, 1, Duration::from_millis(300)).await;
+    let client = BucketClient::new(plain(), &Arc::default());
+    let limit = Duration::from_secs(20);
+    let answer = client.send_copy(copy_request(&base), limit).await;
+    let body = read_whole(answer.expect("answer"), 4096)
+        .await
+        .expect("body");
+    assert_eq!(body.len(), stub::CHUNK);
+}
+
+/// The limit covers the attempts together: a silent server does not get it
+/// three times.
+#[tokio::test]
+async fn the_attempts_of_a_copy_share_one_limit() {
+    // Connections wait in the backlog: nobody ever answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let client = BucketClient::new(plain(), &Arc::default());
+    let start = Instant::now();
+    let limit = Duration::from_secs(1);
+    let result = client.send_copy(copy_request(&base), limit).await;
+    drop(listener);
+    assert!(result.is_err());
+    let took = start.elapsed();
+    // One limit and the two pauses of 0.6 s, not three limits.
+    assert!(took >= limit && took < 2 * limit + limit / 2, "{took:?}");
+}

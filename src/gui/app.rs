@@ -6,7 +6,7 @@ use super::model::{AppState, Closing};
 use super::view;
 use super::worker::{EVENT_CAPACITY, WorkerHandle};
 use eframe::egui;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 
@@ -20,8 +20,6 @@ pub(super) struct App {
     worker: WorkerHandle,
     /// Commands not yet taken by the worker, in order.
     pending: VecDeque<Command>,
-    /// Whether `Event::WorkerGone` was fed already.
-    gone: bool,
     /// Shortcuts pressed this frame, mapped before egui saw the keys.
     keys: Vec<Action>,
 }
@@ -33,7 +31,6 @@ impl App {
             state,
             worker,
             pending: commands.into(),
-            gone: false,
             keys: Vec::new(),
         }
     }
@@ -45,8 +42,7 @@ impl App {
 
     /// Feeds `Event::WorkerGone`, once.
     fn worker_gone(&mut self) {
-        if !self.gone {
-            self.gone = true;
+        if self.state.worker_alive {
             self.pending.clear();
             self.apply(Msg::Event(Event::WorkerGone));
         }
@@ -71,43 +67,19 @@ impl App {
     }
 }
 
-fn coalesce_progress(events: Vec<Event>) -> impl Iterator<Item = Event> {
-    let mut latest = HashMap::new();
-    for (index, event) in events.iter().enumerate() {
-        if let Event::Progress { job, .. } = event {
-            latest.insert(*job, index);
-        }
-    }
-    events
-        .into_iter()
-        .enumerate()
-        .filter(move |(index, event)| match event {
-            Event::Progress { job, .. } => latest.get(job) == Some(index),
-            _ => true,
-        })
-        .map(|(_, event)| event)
-}
-
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let mut events = Vec::with_capacity(EVENT_CAPACITY);
-        let mut disconnected = false;
         for _ in 0..EVENT_CAPACITY {
             match self.worker.events.try_recv() {
-                Ok(event) => events.push(event),
+                Ok(event) => self.apply(Msg::Event(event)),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    disconnected = true;
+                    self.worker_gone();
                     break;
                 }
             }
         }
-        for event in coalesce_progress(events) {
-            self.apply(Msg::Event(event));
-        }
-        if disconnected {
-            self.worker_gone();
-        } else if !self.worker.events.is_empty() {
+        if !self.worker.events.is_empty() {
             ctx.request_repaint();
         }
         if ctx.input(|i| i.viewport().close_requested()) && self.state.closing != Closing::Done {
@@ -182,37 +154,5 @@ impl eframe::App for StartupErrorApp {
         if view::draw_startup_error(ui, &self.message) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gui::model::{JobId, Outcome};
-
-    fn progress(done: usize) -> Event {
-        Event::Progress {
-            job: JobId(1),
-            done,
-            total: 10,
-            current: "x".to_owned(),
-        }
-    }
-
-    #[test]
-    fn only_older_progress_is_coalesced() {
-        let finished = Event::Finished {
-            job: JobId(1),
-            outcome: Outcome::default(),
-        };
-        let got: Vec<_> = coalesce_progress(vec![
-            progress(1),
-            Event::Interrupted,
-            progress(2),
-            progress(3),
-            finished.clone(),
-        ])
-        .collect();
-        assert_eq!(got, vec![Event::Interrupted, progress(3), finished]);
     }
 }

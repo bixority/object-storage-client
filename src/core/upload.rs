@@ -514,7 +514,7 @@ pub static SYNC_FAULTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
 /// replaces a private destination with a world-readable file. Here the staging
 /// file is private until it is complete.
 mod local {
-    use super::{Guard, InputStream, Result, UploadOptions};
+    use super::{Bytes, Guard, InputStream, Result, UploadOptions};
     #[cfg(unix)]
     use crate::error::Error;
     #[cfg(unix)]
@@ -605,38 +605,77 @@ mod local {
         create_staging(dest, create).map(|(f, s)| (f, s, last))
     }
 
-    /// Writes `data` into `file` (the staging file at `staged`). Returns the
-    /// flushed file, not yet synced.
+    /// Writes every chunk of `chunks` to `file` with vectored writes and hands
+    /// the emptied list back for reuse.
+    #[cfg(unix)]
+    fn write_chunks(mut file: &std::fs::File, mut chunks: Vec<Bytes>) -> io::Result<Vec<Bytes>> {
+        use std::io::Write as _;
+        let mut slices: Vec<_> = chunks.iter().map(|c| io::IoSlice::new(c)).collect();
+        let mut left = &mut slices[..];
+        // Drops empty leading chunks, so a zero-length write means a full device.
+        io::IoSlice::advance_slices(&mut left, 0);
+        while !left.is_empty() {
+            match file.write_vectored(left) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => io::IoSlice::advance_slices(&mut left, n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        drop(slices);
+        chunks.clear();
+        Ok(chunks)
+    }
+
+    /// Writes `data` into `file` (the staging file at `staged`), not synced.
+    /// Chunks are gathered up to `FILE_BUF` bytes and written as they are, one
+    /// blocking-pool hop per batch, while the next batch is read.
     #[cfg(unix)]
     async fn fill(
         file: std::fs::File,
-        mut data: InputStream<'_>,
+        data: InputStream<'_>,
         staged: &Path,
-    ) -> Result<tokio::fs::File> {
-        use tokio::io::AsyncWriteExt;
-
-        // Network chunks are small (a TLS record is 16 KiB): buffer them so a
-        // write is one blocking-pool hop per `FILE_BUF`, not per chunk.
-        let mut out = tokio::io::BufWriter::with_capacity(
-            crate::backend::FILE_BUF,
-            tokio::fs::File::from_std(file),
-        );
-        while let Some(chunk) = data.next().await {
-            out.write_all(&chunk?)
-                .await
-                .map_err(|e| io_err(&e, "write", staged))?;
+    ) -> Result<std::fs::File> {
+        const WHAT: &str = "Local write";
+        /// Chunks per batch: the most one `writev` takes.
+        const BATCH: usize = 1024;
+        let mut data = data.fuse();
+        let file = std::sync::Arc::new(file);
+        let mut spare = Vec::new();
+        let mut writing: Option<tokio::task::JoinHandle<io::Result<Vec<Bytes>>>> = None;
+        loop {
+            let mut batch = std::mem::take(&mut spare);
+            let mut held = 0;
+            while held < crate::backend::FILE_BUF
+                && batch.len() < BATCH
+                && let Some(chunk) = data.next().await
+            {
+                let chunk = chunk?;
+                held += chunk.len();
+                batch.push(chunk);
+            }
+            if let Some(task) = writing.take() {
+                spare = task
+                    .await
+                    .map_err(|e| Error::Generic(format!("{WHAT} task failed: {e}")))?
+                    .map_err(|e| io_err(&e, "write", staged))?;
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let file = std::sync::Arc::clone(&file);
+            writing = Some(tokio::task::spawn_blocking(move || {
+                write_chunks(&file, batch)
+            }));
         }
-        // The flush drains the buffer and the file's own; `into_inner` would
-        // discard unflushed data.
-        out.flush().await.map_err(|e| io_err(&e, "write", staged))?;
-        let file = out.into_inner();
-        Ok(file)
+        std::sync::Arc::into_inner(file)
+            .ok_or_else(|| Error::Generic(format!("{WHAT}: the file is still in use")))
     }
 
     /// Applies the final mode, syncs and commits a filled staging file.
     #[cfg(unix)]
     async fn finish(
-        file: tokio::fs::File,
+        file: std::fs::File,
         last: Option<u32>,
         dest: PathBuf,
         mut staging: RemoveOnDrop,
@@ -645,27 +684,27 @@ mod local {
         use std::os::unix::fs::PermissionsExt;
 
         let staged = staging.path();
-        if let Some(mode) = last {
-            file.set_permissions(std::fs::Permissions::from_mode(mode))
-                .await
-                .map_err(|e| io_err(&e, "set permissions of", staged))?;
-        }
-
         // Only a successful fsync reports a deferred write error (full disk,
         // quota, I/O error), and `drop` would discard a failing close. A
         // failure leaves the staging guard to remove the file, so the old
         // destination stays.
         #[cfg(test)]
-        if super::SYNC_FAULTS
+        let fault = super::SYNC_FAULTS
             .lock()
-            .is_ok_and(|set| set.contains(&dest))
-        {
-            return Err(io_err(&io::Error::other("injected"), "sync", staged));
-        }
-        file.sync_all()
-            .await
-            .map_err(|e| io_err(&e, "sync", staged))?;
-        drop(file);
+            .is_ok_and(|set| set.contains(&dest));
+        crate::error::blocking("Local write", move || {
+            if let Some(mode) = last {
+                file.set_permissions(std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| (e, "set permissions of"))?;
+            }
+            #[cfg(test)]
+            if fault {
+                return Err((io::Error::other("injected"), "sync"));
+            }
+            file.sync_all().map_err(|e| (e, "sync"))
+        })
+        .await?
+        .map_err(|(e, what)| io_err(&e, what, staged))?;
         if let Some(guard) = guard {
             // On a mismatch the staging guard removes the file.
             guard
@@ -820,7 +859,7 @@ mod local {
             let Some((file, staging, last, dest)) = copied else {
                 return Ok(false);
             };
-            finish(tokio::fs::File::from_std(file), last, dest, staging, guard).await?;
+            finish(file, last, dest, staging, guard).await?;
             Ok(true)
         }
     }

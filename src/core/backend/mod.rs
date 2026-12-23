@@ -60,9 +60,11 @@ use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use raw::conditional_delete_outcome;
+#[cfg(feature = "gcs")]
+pub use raw::send_with_retry;
 pub use raw::{
     BucketClient, ERROR_TEXT_LIMIT, Transport, bucket_exists_from_response, create_failed,
-    error_body, read_document, redact_error_body, send_signed, send_with_retry,
+    error_body, read_document, redact_error_body, send_signed,
 };
 #[cfg(feature = "gui")]
 pub use s3::{PROFILE_ENDPOINT_REFUSED, S3Backend};

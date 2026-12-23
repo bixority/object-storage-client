@@ -194,3 +194,27 @@ async fn a_delete_without_an_etag_is_plain() {
             .contains("if-match")
     );
 }
+
+/// A failed credential lookup is not a request without an answer: the helper
+/// runs once, and the call fails without the retry pauses.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failing_credential_helper_is_asked_once() {
+    let log = tempfile::NamedTempFile::new().expect("log");
+    let config = format!(
+        "[profile p]\nregion = us-east-1\ncredential_process = echo x >> {}; exit 1\n",
+        log.path().display()
+    );
+    let (_dir, vars) = profiled(&config, None, &[]);
+    let profile = AwsProfile::new("p".into(), &vars);
+    let backend = S3Backend::new(Some("bkt"), &vars, Some(&profile)).expect("build");
+    let result = backend
+        .try_delete_if_unchanged(&ObjectPath::from("a"), &meta(Some("\"e\"")))
+        .await;
+    assert!(result.is_err());
+    let runs = std::fs::read_to_string(log.path())
+        .expect("log")
+        .lines()
+        .count();
+    assert_eq!(runs, 1);
+}

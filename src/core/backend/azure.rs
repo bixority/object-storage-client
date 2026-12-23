@@ -255,7 +255,7 @@ impl AzureBackend {
         &self,
         method: Method,
         path: &ObjectPath,
-        headers: &[(&'static str, http::HeaderValue)],
+        headers: &[Option<(&'static str, &str)>],
     ) -> Result<HttpRequest> {
         let url = self.blob_url(path)?;
         self.signed_request(method, url.as_str(), headers).await
@@ -278,7 +278,7 @@ impl AzureBackend {
         &self,
         method: Method,
         uri: &str,
-        headers: &[(&'static str, http::HeaderValue)],
+        headers: &[Option<(&'static str, &str)>],
     ) -> Result<HttpRequest> {
         let account = &self.endpoint()?.account;
         let credential = self.credential().await?;
@@ -286,8 +286,8 @@ impl AzureBackend {
         if method == Method::PUT {
             builder = builder.header(http::header::CONTENT_LENGTH, "0");
         }
-        for (name, value) in headers {
-            builder = builder.header(*name, value);
+        for (name, value) in headers.iter().flatten() {
+            builder = builder.header(*name, *value);
         }
         let mut request: HttpRequest = builder
             .body(HttpRequestBody::empty())
@@ -391,10 +391,8 @@ impl Backend for AzureBackend {
         if let Some(token) = token {
             let _ = write!(uri, "&marker={}", encode(&token));
         }
-        let response = self
-            .http
-            .send_retrying(|| self.signed_request(Method::GET, &uri, &[]))
-            .await?;
+        let request = self.signed_request(Method::GET, &uri, &[]).await?;
+        let response = self.http.send_retrying(request).await?;
         let body = read_listing(response, "Azure List Blobs").await?;
         let xml = String::from_utf8_lossy(&body);
         let invalid = |e: object_store::path::Error| object_store::Error::from(e);
@@ -503,22 +501,17 @@ impl Backend for AzureBackend {
             return Ok(false);
         }
         let source_url = source.blob_url(src_path)?;
-        let value = |text: &str| {
-            http::HeaderValue::from_str(text)
-                .map_err(|_| Error::Generic("Azure copy source is not a header value".into()))
-        };
-        let mut headers = vec![("x-ms-copy-source", value(source_url.as_str())?)];
-        if let Some(etag) = known.and_then(|meta| meta.e_tag.as_deref()) {
-            // An e-tag that is no header value cannot be matched: stream.
-            let Ok(etag) = value(etag) else {
-                return Ok(false);
-            };
-            headers.push(("x-ms-source-if-match", etag));
+        // An e-tag that is no header value cannot be matched: stream.
+        let etag = known.and_then(|meta| meta.e_tag.as_deref());
+        if etag.is_some_and(|etag| http::HeaderValue::from_str(etag).is_err()) {
+            return Ok(false);
         }
-        let response = self
-            .http
-            .send_retrying(|| self.blob_request(Method::PUT, dst_path, &headers))
-            .await?;
+        let headers = [
+            Some(("x-ms-copy-source", source_url.as_str())),
+            etag.map(|etag| ("x-ms-source-if-match", etag)),
+        ];
+        let request = self.blob_request(Method::PUT, dst_path, &headers).await?;
+        let response = self.http.send_retrying(request).await?;
         let status = response.status();
         if status.is_success() {
             return Ok(true);
@@ -552,15 +545,14 @@ impl Backend for AzureBackend {
         let Some(etag) = read
             .e_tag
             .as_deref()
-            .and_then(|etag| http::HeaderValue::from_str(etag).ok())
+            .filter(|etag| http::HeaderValue::from_str(etag).is_ok())
         else {
             return Ok(false);
         };
-        let headers = [("If-Match", etag)];
-        let response = self
-            .http
-            .send_retrying(|| self.blob_request(Method::DELETE, path, &headers))
+        let request = self
+            .blob_request(Method::DELETE, path, &[Some(("If-Match", etag))])
             .await?;
+        let response = self.http.send_retrying(request).await?;
         let status = response.status();
         let code = crate::text::escape(ms_error_code(response.headers()).unwrap_or_default(), 64)
             .into_owned();

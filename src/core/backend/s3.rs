@@ -245,10 +245,10 @@ impl S3Backend {
         method: Method,
         uri: &str,
         body: Bytes,
-        headers: &[(&'static str, &str)],
+        headers: &[Option<(&'static str, &str)>],
     ) -> Result<HttpRequest> {
         let mut builder = http::Request::builder().method(method).uri(uri);
-        for (name, value) in headers {
+        for (name, value) in headers.iter().flatten() {
             builder = builder.header(*name, *value);
         }
         let mut request: HttpRequest = builder
@@ -479,18 +479,11 @@ impl Backend for S3Backend {
             let _ = write!(uri, "&continuation-token={}", encode(&token));
         }
         let attrs = ("x-amz-optional-object-attributes", "RestoreStatus");
-        let with_payer;
-        let headers: &[_] = match self.payer() {
-            Some(payer) => {
-                with_payer = [attrs, payer];
-                &with_payer
-            }
-            None => &[attrs],
-        };
-        let response = self
-            .http
-            .send_retrying(|| self.signed_request(Method::GET, &uri, Bytes::new(), headers))
+        let headers = [Some(attrs), self.payer()];
+        let request = self
+            .signed_request(Method::GET, &uri, Bytes::new(), &headers)
             .await?;
+        let response = self.http.send_retrying(request).await?;
         if let Some(err) = self.wrong_region(&response) {
             return Err(err);
         }
@@ -579,22 +572,15 @@ impl Backend for S3Backend {
             Some(etag) if http::HeaderValue::from_str(etag).is_err() => return Ok(false),
             etag => etag,
         };
-        let with_etag;
-        let headers: &[_] = match etag {
-            Some(etag) => {
-                with_etag = [
-                    ("x-amz-copy-source", copy_source.as_str()),
-                    ("x-amz-copy-source-if-match", etag),
-                ];
-                &with_etag
-            }
-            None => &[("x-amz-copy-source", copy_source.as_str())],
-        };
+        let headers = [
+            Some(("x-amz-copy-source", copy_source.as_str())),
+            etag.map(|etag| ("x-amz-copy-source-if-match", etag)),
+        ];
         let dst = self.object_uri(dst_path);
-        let response = self
-            .http
-            .send_retrying(|| self.signed_request(Method::PUT, &dst, Bytes::new(), headers))
+        let request = self
+            .signed_request(Method::PUT, &dst, Bytes::new(), &headers)
             .await?;
+        let response = self.http.send_retrying(request).await?;
         let status = response.status();
         let text = if status.is_success() {
             let text = read_document(response).await?;
@@ -632,18 +618,11 @@ impl Backend for S3Backend {
             return Ok(false);
         };
         let uri = self.object_uri(path);
-        let with_payer;
-        let headers: &[_] = match self.payer() {
-            Some(payer) => {
-                with_payer = [("if-match", etag), payer];
-                &with_payer
-            }
-            None => &[("if-match", etag)],
-        };
-        let response = self
-            .http
-            .send_retrying(|| self.signed_request(Method::DELETE, &uri, Bytes::new(), headers))
+        let headers = [Some(("if-match", etag)), self.payer()];
+        let request = self
+            .signed_request(Method::DELETE, &uri, Bytes::new(), &headers)
             .await?;
+        let response = self.http.send_retrying(request).await?;
         let status = response.status();
         let text = if status.is_success() || status.as_u16() == 404 {
             String::new()

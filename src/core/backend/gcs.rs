@@ -12,6 +12,7 @@ use crate::error::{Error, Result};
 use crate::sign::{SignMethod, SignOptions};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use http::Method;
 use object_store::gcp::{
     GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey,
 };
@@ -116,18 +117,52 @@ impl GcsBackend {
         Ok(Some(self.inner.credentials().get_credential().await?))
     }
 
-    /// Sends `request`, with the bearer token as [`with_bearer`] attaches it.
-    /// `what` names the call in the error.
+    /// A request of the JSON API to `uri` with `body` (JSON, or empty) and the
+    /// bearer token, as [`with_bearer`] attaches it. `what` names the call in
+    /// the error.
+    async fn request(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Bytes,
+        what: &str,
+    ) -> Result<reqwest::Request> {
+        let credential = self.credential().await?;
+        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
+        let mut request = self.http.get()?.request(method, uri);
+        if !body.is_empty() {
+            request = request.header(http::header::CONTENT_TYPE, "application/json");
+        }
+        with_bearer(request.body(body), &self.base_url, bearer)
+            .build()
+            .map_err(|e| request_failed(what, e))
+    }
+
+    /// Sends one [`Self::request`], once.
     async fn send(
         &self,
-        request: reqwest::RequestBuilder,
-        bearer: Option<&str>,
+        method: Method,
+        uri: &str,
+        body: Bytes,
         what: &str,
     ) -> Result<reqwest::Response> {
-        with_bearer(request, &self.base_url, bearer)
-            .send()
+        let request = self.request(method, uri, body, what).await?;
+        self.http
+            .get()?
+            .execute(request)
             .await
             .map_err(|e| request_failed(what, e))
+    }
+
+    /// Sends one empty-bodied [`Self::request`] with [`send_with_retry`].
+    async fn send_retrying(
+        &self,
+        method: Method,
+        uri: &str,
+        what: &str,
+    ) -> Result<reqwest::Response> {
+        let request = self.request(method, uri, Bytes::new(), what).await?;
+        send_with_retry(self.http.get()?, request, what).await
     }
 
     /// `buckets.list` for the project: the names of all its buckets, sorted,
@@ -141,8 +176,6 @@ impl GcsBackend {
                     .into(),
             )
         })?;
-        let credential = self.credential().await?;
-        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
         collect_pages(|token| async move {
             let mut uri = format!(
                 "{}/storage/v1/b?project={}&fields=items/name,nextPageToken",
@@ -153,11 +186,7 @@ impl GcsBackend {
                 let _ = write!(uri, "&pageToken={}", encode(&token));
             }
             let response = self
-                .send(
-                    self.http.get()?.get(uri),
-                    bearer,
-                    "GCS buckets.list request",
-                )
+                .send(Method::GET, &uri, Bytes::new(), "GCS buckets.list request")
                 .await?;
             let body = read_listing(response, "GCS buckets.list").await?;
             let page: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
@@ -196,7 +225,7 @@ impl GcsBackend {
     /// `buckets.list?prefix=<bucket>&maxResults=1`: names sort, so the bucket
     /// is the first item when it is in the project. Anything else, a failed
     /// answer included, is an error.
-    async fn check_owned(&self, bearer: Option<&str>, project: &str) -> Result<()> {
+    async fn check_owned(&self, project: &str) -> Result<()> {
         let uri = format!(
             "{}/storage/v1/b?project={}&prefix={}&maxResults=1&fields=items/name",
             self.base_url,
@@ -204,11 +233,7 @@ impl GcsBackend {
             encode(&self.bucket)
         );
         let response = self
-            .send(
-                self.http.get()?.get(uri),
-                bearer,
-                "GCS buckets.list request",
-            )
+            .send(Method::GET, &uri, Bytes::new(), "GCS buckets.list request")
             .await?;
         let status = response.status();
         let listed = if status.is_success() {
@@ -330,19 +355,11 @@ impl Backend for GcsBackend {
             )
         })?;
 
-        let credential = self.credential().await?;
-        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
         let body = Bytes::from(serde_json::json!({ "name": self.bucket }).to_string());
         let uri = format!("{}/storage/v1/b?project={}", self.base_url, encode(project));
 
-        let request = self
-            .http
-            .get()?
-            .post(uri)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(body);
         let response = self
-            .send(request, bearer, "GCS buckets.insert request")
+            .send(Method::POST, &uri, body, "GCS buckets.insert request")
             .await?;
 
         let status = response.status();
@@ -350,7 +367,7 @@ impl Backend for GcsBackend {
             return Ok(());
         }
         if status.as_u16() == 409 {
-            return self.check_owned(bearer, project).await;
+            return self.check_owned(project).await;
         }
         let text = error_body(response).await;
         Err(create_failed("GCS buckets.insert", status, &text))
@@ -362,11 +379,9 @@ impl Backend for GcsBackend {
     /// objects: HTTP `200` means it exists and `404` that it does not. A `403` or
     /// `401` is an error: existence is unknown.
     async fn bucket_exists(&self, _path: &ObjectPath) -> Result<bool> {
-        let credential = self.credential().await?;
-        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
         let uri = format!("{}/storage/v1/b/{}", self.base_url, encode(&self.bucket));
         let response = self
-            .send(self.http.get()?.get(uri), bearer, "GCS buckets.get request")
+            .send(Method::GET, &uri, Bytes::new(), "GCS buckets.get request")
             .await?;
         bucket_exists_from_response(response, "GCS").await
     }
@@ -410,20 +425,11 @@ impl Backend for GcsBackend {
                 '&'
             });
         let fixed = uri.len();
-        let client = self.http.get()?;
         for _ in 0..REWRITE_CALLS_MAX {
-            // A long rewrite outlives one token, so ask the cache every call.
-            let credential = self.credential().await?;
-            let bearer = credential.as_deref().map(|c| c.bearer.as_str());
-            let response = send_with_retry(|| async {
-                self.send(
-                    client.post(&uri).body(Bytes::new()),
-                    bearer,
-                    "GCS objects.rewrite request",
-                )
-                .await
-            })
-            .await?;
+            // A long rewrite outlives one token; every request asks the cache.
+            let response = self
+                .send_retrying(Method::POST, &uri, "GCS objects.rewrite request")
+                .await?;
             let status = response.status();
             if status.as_u16() == 412 {
                 return Err(Error::SourceChanged { url: String::new() });
@@ -471,8 +477,6 @@ impl Backend for GcsBackend {
         else {
             return Ok(false);
         };
-        let credential = self.credential().await?;
-        let bearer = credential.as_deref().map(|c| c.bearer.as_str());
         let uri = format!(
             "{}/storage/v1/b/{}/o/{}?ifGenerationMatch={}",
             self.base_url,
@@ -480,12 +484,9 @@ impl Backend for GcsBackend {
             encode(path.as_ref()),
             encode(generation),
         );
-        let client = self.http.get()?;
-        let response = send_with_retry(|| async {
-            self.send(client.delete(&uri), bearer, "GCS objects.delete request")
-                .await
-        })
-        .await?;
+        let response = self
+            .send_retrying(Method::DELETE, &uri, "GCS objects.delete request")
+            .await?;
         let status = response.status();
         let text = if status.is_success() || status.as_u16() == 404 {
             String::new()

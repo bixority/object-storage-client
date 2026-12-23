@@ -164,23 +164,28 @@ const COPY_ATTEMPTS: u32 = 3;
 /// The pause before the second attempt; it doubles after each.
 const COPY_RETRY_PAUSE: Duration = Duration::from_millis(200);
 
-/// Sends the copy request `send` builds, again after a pause when it fails
-/// before any answer (a connection error) or is answered `429`, `500`, `502`,
-/// `503` or `504`, up to three attempts in all. Any other answer, and the last
-/// one, is returned. A request that was answered `2xx` is never sent again.
+/// Sends `request`, again after a pause when it fails before any answer (a
+/// connection error) or is answered `429`, `500`, `502`, `503` or `504`, up to
+/// three attempts in all. Any other answer, and the last one, is returned. A
+/// request that was answered `2xx` is never sent again. `what` names the call
+/// in the error.
 ///
 /// # Errors
 ///
 /// Returns the error of the last attempt if none was answered.
-pub async fn send_with_retry<F, Fut>(mut send: F) -> Result<reqwest::Response>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<reqwest::Response>>,
-{
+pub async fn send_with_retry(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    what: &str,
+) -> Result<reqwest::Response> {
     let mut pause = COPY_RETRY_PAUSE;
     // Every attempt but the last may be retried; the last one is returned as is.
     for _ in 1..COPY_ATTEMPTS {
-        match send().await {
+        // Only a streaming body cannot be cloned, and no caller has one.
+        let Some(attempt) = request.try_clone() else {
+            break;
+        };
+        match client.execute(attempt).await {
             Ok(response) if !matches!(response.status().as_u16(), 429 | 500 | 502 | 503 | 504) => {
                 return Ok(response);
             }
@@ -189,7 +194,10 @@ where
         tokio::time::sleep(pause).await;
         pause *= 2;
     }
-    send().await
+    client
+        .execute(request)
+        .await
+        .map_err(|e| request_failed(what, e))
 }
 
 /// The elements of an XML error document that are kept.
@@ -275,6 +283,14 @@ pub async fn send_signed(
     client: &reqwest::Client,
     request: HttpRequest,
 ) -> Result<reqwest::Response> {
+    client
+        .execute(signed(client, request)?)
+        .await
+        .map_err(|e| request_failed("Signed request", e))
+}
+
+/// `request`, already signed, as a request of `client`.
+fn signed(client: &reqwest::Client, request: HttpRequest) -> Result<reqwest::Request> {
     let (parts, body) = request.into_parts();
     let body = body
         .as_bytes()
@@ -284,8 +300,7 @@ pub async fn send_signed(
         .request(parts.method, parts.uri.to_string())
         .headers(parts.headers)
         .body(body)
-        .send()
-        .await
+        .build()
         .map_err(|e| request_failed("Signed request", e))
 }
 
@@ -423,26 +438,14 @@ impl BucketClient {
         &self.transport
     }
 
-    /// Sends the request `build` makes, built again for every attempt, with
-    /// [`super::send_with_retry`] and [`super::send_signed`].
+    /// Sends the signed `request` with [`send_with_retry`].
     ///
     /// # Errors
     ///
-    /// Returns the error of the client, of `build` or of the last attempt.
-    pub async fn send_retrying<F, Fut>(
-        &self,
-        mut build: F,
-    ) -> crate::error::Result<reqwest::Response>
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = crate::error::Result<HttpRequest>>,
-    {
+    /// Returns the error of the client or of the last attempt.
+    pub async fn send_retrying(&self, request: HttpRequest) -> Result<reqwest::Response> {
         let client = self.get()?;
-        super::send_with_retry(|| {
-            let request = build();
-            async move { super::send_signed(client, request.await?).await }
-        })
-        .await
+        send_with_retry(client, signed(client, request)?, "Signed request").await
     }
 
     /// The client, built on first use.

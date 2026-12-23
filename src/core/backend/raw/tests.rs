@@ -109,18 +109,15 @@ fn an_oversized_single_chunk_is_capped_before_it_is_appended() {
 async fn a_request_that_never_gets_an_answer_is_sent_three_times() {
     let port = stub::closed_port();
     let client = stub::client();
-    let attempts = std::sync::atomic::AtomicU32::new(0);
-    let result = send_with_retry(|| async {
-        attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        client
-            .put(format!("http://127.0.0.1:{port}/"))
-            .send()
-            .await
-            .map_err(|e| request_failed("Copy", e))
-    })
-    .await;
+    let request = client
+        .put(format!("http://127.0.0.1:{port}/"))
+        .build()
+        .expect("request");
+    let start = tokio::time::Instant::now();
+    let result = send_with_retry(&client, request, "Copy").await;
     assert!(result.is_err());
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 3);
+    // Two pauses, so three attempts.
+    assert_eq!(start.elapsed(), Duration::from_millis(600));
 }
 
 const SENTINEL: &str = "SENTINEL-TOKEN-0123";

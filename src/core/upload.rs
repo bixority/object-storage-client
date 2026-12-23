@@ -545,8 +545,9 @@ mod local {
         use std::os::unix::fs::OpenOptionsExt;
         let mut n = 1_u64;
         loop {
-            let mut name = dest.as_os_str().to_owned();
-            name.push(format!("#{n}"));
+            let mut name = std::ffi::OsString::with_capacity(dest.as_os_str().len() + 4);
+            name.push(dest);
+            let _ = std::fmt::Write::write_fmt(&mut name, format_args!("#{n}"));
             let path = PathBuf::from(name);
             let mut options = std::fs::OpenOptions::new();
             options

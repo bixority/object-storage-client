@@ -69,10 +69,17 @@ pub async fn sync_parent(path: PathBuf) -> Result<(), (std::io::Error, PathBuf)>
 fn current_umask() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("Umask:"))
+        use std::io::Read;
+        // `Umask:` is the second line, right after a name of at most 64
+        // escaped bytes: one short read holds it.
+        let mut head = [0_u8; 256];
+        let n = std::fs::File::open("/proc/self/status")
+            .and_then(|mut f| f.read(&mut head))
+            .ok()?;
+        head[..n]
+            .split(|b| *b == b'\n')
+            .find_map(|l| l.strip_prefix(b"Umask:"))
+            .and_then(|v| std::str::from_utf8(v).ok())
             .and_then(|v| u32::from_str_radix(v.trim(), 8).ok())
     }
     #[cfg(not(target_os = "linux"))]

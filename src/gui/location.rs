@@ -33,6 +33,10 @@ impl Location {
                 url.scheme()
             )));
         }
+        // The client refuses them too, but only once a job runs.
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err("a folder address has no query or fragment".to_owned());
+        }
         if !url.path().ends_with('/') {
             let path = format!("{}/", url.path());
             url.set_path(&path);

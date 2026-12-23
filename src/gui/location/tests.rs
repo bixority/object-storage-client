@@ -30,6 +30,13 @@ fn parse_error_is_text() {
 }
 
 #[test]
+fn parse_refuses_a_query_or_fragment() {
+    for text in ["file:///tmp/x?q=1", "s3://b/p#f", "s3://b/?"] {
+        assert!(Location::parse(text).is_err(), "{text}");
+    }
+}
+
+#[test]
 fn parent_stops_at_bucket_root() {
     let a = loc("s3://b/p/q/");
     let b = a.parent().expect("parent");

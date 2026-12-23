@@ -1377,7 +1377,8 @@ fn wait_in_flight(child: &mut std::process::Child, what: &str, reached: impl Fn(
 }
 
 /// Sends `signal` (`-INT`, `-TERM`) to the child and returns its exit code,
-/// after checking that it handled the signal instead of dying on it.
+/// after checking that it handled the signal instead of dying on it. Fails,
+/// instead of hanging, if it does not exit within 10 s.
 #[cfg(unix)]
 fn signal_and_wait(child: &mut std::process::Child, signal: &str) -> i32 {
     use std::os::unix::process::ExitStatusExt;
@@ -1386,7 +1387,18 @@ fn signal_and_wait(child: &mut std::process::Child, signal: &str) -> i32 {
         .status()
         .expect("kill");
     assert!(status.success());
-    let exit = child.wait().expect("wait");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let exit = loop {
+        if let Some(exit) = child.try_wait().expect("wait") {
+            break exit;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("osc did not exit after {signal}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     assert!(exit.signal().is_none(), "died on the signal: {exit:?}");
     exit.code().expect("exit code")
 }
@@ -1713,8 +1725,7 @@ fn interrupted_put_removes_the_staging_file_on_sigint() {
 #[cfg(unix)]
 #[test]
 fn sigint_interrupts_a_get_blocked_opening_a_fifo() {
-    use std::os::unix::process::ExitStatusExt;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let store = tempdir().expect("store");
     std::fs::write(store.path().join("obj"), b"data").expect("obj");
@@ -1734,26 +1745,7 @@ fn sigint_interrupts_a_get_blocked_opening_a_fifo() {
     // Let it reach the blocking open (no reader on the FIFO).
     std::thread::sleep(Duration::from_millis(1000));
     assert!(child.try_wait().expect("wait").is_none(), "must be blocked");
-    let status = Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .expect("kill");
-    assert!(status.success());
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let exit = loop {
-        if let Some(exit) = child.try_wait().expect("wait") {
-            break exit;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("osc did not exit after SIGINT while blocked on a FIFO");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(exit.signal().is_none(), "died on the signal: {exit:?}");
-    assert_eq!(exit.code(), Some(130));
+    assert_eq!(signal_and_wait(&mut child, "-INT"), 130);
 }
 
 /// Starts `osc` with standard output a pipe that nobody reads, waits until
@@ -1761,10 +1753,10 @@ fn sigint_interrupts_a_get_blocked_opening_a_fifo() {
 /// hanging, when `osc` does not exit within a few seconds.
 #[cfg(unix)]
 fn sigterm_with_stdout_never_read(args: &[&str]) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
-    let mut child = Osc::new()
+    use std::time::Duration;
+    let mut osc = Osc::new();
+    let mut child = osc
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1774,25 +1766,7 @@ fn sigterm_with_stdout_never_read(args: &[&str]) -> i32 {
     // The output is well over the pipe's capacity, so osc blocks on it.
     std::thread::sleep(Duration::from_millis(1500));
     assert!(child.try_wait().expect("wait").is_none(), "must be blocked");
-    let status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .expect("kill");
-    assert!(status.success());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let exit = loop {
-        if let Some(exit) = child.try_wait().expect("wait") {
-            break exit;
-        }
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("osc did not exit after SIGTERM while stdout was blocked");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(exit.signal().is_none(), "died on the signal: {exit:?}");
-    exit.code().expect("exit code")
+    signal_and_wait(&mut child, "-TERM")
 }
 
 /// A directory of `count` small files with long names, so that listing or

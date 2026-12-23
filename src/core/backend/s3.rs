@@ -348,59 +348,38 @@ fn is_copy_result(text: &str) -> bool {
 
     let mut reader = quick_xml::Reader::from_str(text);
     reader.config_mut().check_end_names = true;
-    let mut depth = 0usize;
-    let mut root = false;
-    let mut closed = false;
+    // Open elements, and whether the root was closed; nothing may follow it.
+    let (mut depth, mut closed) = (0usize, false);
     loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => return root && closed && depth == 0,
-            Ok(Event::Start(tag)) => {
-                if tag.local_name().as_ref() == "Error"
-                    || closed
-                    || (depth == 0 && (root || tag.local_name().as_ref() != "CopyObjectResult"))
-                {
-                    return false;
-                }
-                root = true;
-                depth += 1;
-            }
-            Ok(Event::Empty(tag)) => {
-                if tag.local_name().as_ref() == "Error" {
-                    return false;
-                }
-                if depth == 0 {
-                    if root || closed || tag.local_name().as_ref() != "CopyObjectResult" {
-                        return false;
-                    }
-                    root = true;
-                    closed = true;
-                }
-            }
+        let opens = match reader.read_event() {
+            Ok(Event::Eof) => return closed,
+            Ok(Event::Start(tag)) => Some((tag, true)),
+            Ok(Event::Empty(tag)) => Some((tag, false)),
             Ok(Event::End(_)) => {
-                if depth == 0 {
+                let Some(left) = depth.checked_sub(1) else {
                     return false;
-                }
-                depth -= 1;
+                };
+                depth = left;
                 closed = depth == 0;
+                None
             }
-            Ok(Event::Text(text))
-                if depth == 0 && !text.as_ref().bytes().all(|b| b.is_ascii_whitespace()) =>
+            Ok(Event::Text(text)) if text.as_ref().bytes().all(|b| b.is_ascii_whitespace()) => None,
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_)) if depth == 0 && !closed => None,
+            Ok(Event::DocType(_) | Event::Decl(_)) | Err(_) => return false,
+            // Text, references, comments and the like belong inside the root.
+            Ok(_) if depth > 0 => None,
+            Ok(_) => return false,
+        };
+        if let Some((tag, open)) = opens {
+            let name = tag.local_name();
+            if closed
+                || name.as_ref() == "Error"
+                || (depth == 0 && name.as_ref() != "CopyObjectResult")
             {
                 return false;
             }
-            Ok(Event::CData(_)) if depth == 0 => return false,
-            Ok(Event::DocType(_)) | Err(_) => return false,
-            Ok(Event::Comment(_) | Event::PI(_)) if closed => return false,
-            Ok(Event::Decl(_)) if root || depth != 0 => return false,
-            Ok(
-                Event::Comment(_)
-                | Event::PI(_)
-                | Event::Decl(_)
-                | Event::Text(_)
-                | Event::CData(_),
-            ) => {}
-            Ok(_) if depth != 0 => {}
-            Ok(_) => return false,
+            depth += usize::from(open);
+            closed = depth == 0;
         }
     }
 }

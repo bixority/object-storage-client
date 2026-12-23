@@ -216,8 +216,6 @@ impl Size {
     }
 }
 
-/// Whether `key` is in a reserved namespace. ASCII case-insensitive, so
-/// `OSC:key` cannot pose as (or be read as) a library entry.
 /// The reserved entries of a context, with `osc:key` when the object key is
 /// bound: the one source of [`EncryptionContext::new_reserved`] and
 /// [`EncryptionContext::validate`].
@@ -225,6 +223,8 @@ fn reserved_pairs(object_key: Option<&str>) -> impl Iterator<Item = (&str, &str)
     std::iter::once((KEY_FORMAT, FORMAT_V1)).chain(object_key.map(|key| (KEY_OBJECT, key)))
 }
 
+/// Whether `key` is in a reserved namespace. ASCII case-insensitive, so
+/// `OSC:key` cannot pose as (or be read as) a library entry.
 pub(crate) fn is_reserved(key: &str) -> bool {
     let has_prefix = |prefix: &str| {
         key.as_bytes()

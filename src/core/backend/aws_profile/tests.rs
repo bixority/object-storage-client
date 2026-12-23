@@ -27,6 +27,15 @@ fn creds(profile: &str, files: EnvConfigFiles) -> ProfileCredentials {
     ProfileCredentials::new(profile.to_owned(), None, files)
 }
 
+fn a_source(profile: &str, files: EnvConfigFiles) -> Source {
+    Source {
+        profile: profile.to_owned(),
+        env_region: None,
+        files,
+        hooks: Hooks::default(),
+    }
+}
+
 /// What the recording connector saw of one request.
 #[derive(Debug)]
 struct Seen {
@@ -99,14 +108,14 @@ fn role_files(base_region: &str, region: &str) -> EnvConfigFiles {
 /// return the one request's `SigV4` authorization header.
 async fn sts_scope(config: EnvConfigFiles, env_region: Option<&str>) -> String {
     let (client, seen) = recording(&sts_reply("AssumeRole"));
-    let creds = ProfileCredentials {
+    let creds = ProfileCredentials::of(Source {
         hooks: Hooks {
             http_client: Some(client),
             ..Hooks::default()
         },
         env_region: env_region.map(str::to_owned),
-        ..creds("r", config)
-    };
+        ..a_source("r", config)
+    });
     let got = creds.get_credential().await.expect("assumed role");
     assert_eq!(got.key_id, "ASIAROLE");
     assert_eq!(got.token.as_deref(), Some("roletok"));
@@ -149,12 +158,12 @@ async fn a_web_identity_profile_reaches_sts() {
     let token = dir.path().join("token");
     std::fs::write(&token, "dummy-web-identity-token").expect("write");
     let (client, seen) = recording(&sts_reply("AssumeRoleWithWebIdentity"));
-    let creds = ProfileCredentials {
+    let creds = ProfileCredentials::of(Source {
         hooks: Hooks {
             http_client: Some(client),
             ..Hooks::default()
         },
-        ..creds(
+        ..a_source(
             "wi",
             files(&format!(
                 "[profile wi]\nrole_arn = arn:aws:iam::123456789012:role/wi\n\
@@ -162,7 +171,7 @@ async fn a_web_identity_profile_reaches_sts() {
                 token.display()
             )),
         )
-    };
+    });
     let got = creds.get_credential().await.expect("web identity");
     assert_eq!(got.key_id, "ASIAROLE");
     let seen = seen.lock().expect("lock");
@@ -582,13 +591,13 @@ impl ProvideCredentials for Fake {
 /// Profile `profile` of `config`, with `fake` registered as credential
 /// source `name`.
 fn with_fake(profile: &str, config: &str, name: &'static str, fake: &Fake) -> ProfileCredentials {
-    ProfileCredentials {
+    ProfileCredentials::of(Source {
         hooks: Hooks {
             sources: vec![(name, SharedCredentialsProvider::new(fake.clone()))],
             ..Hooks::default()
         },
-        ..creds(profile, files(config))
-    }
+        ..a_source(profile, files(config))
+    })
 }
 
 const FAKE_PROFILE: &str = "[profile t]\ncredential_source = Fake\n";
@@ -713,13 +722,13 @@ fn counted_silent_profile() -> (
         silent: Arc::clone(&flag),
         calls: Arc::clone(&calls),
     };
-    let creds = ProfileCredentials {
+    let creds = ProfileCredentials::of(Source {
         hooks: Hooks {
             sources: vec![("Fake", SharedCredentialsProvider::new(source))],
             ..Hooks::default()
         },
-        ..creds("t", files(FAKE_PROFILE))
-    };
+        ..a_source("t", files(FAKE_PROFILE))
+    });
     (creds, flag, calls)
 }
 
@@ -921,13 +930,13 @@ async fn credential_source_with_role_arn_assumes_the_role() {
                       credential_source = Environment\nregion = eu-west-3\n";
     let fake = Fake::new("AKIDENV", None);
     let (client, seen) = recording(&sts_reply("AssumeRole"));
-    let creds = ProfileCredentials {
+    let creds = ProfileCredentials::of(Source {
         hooks: Hooks {
             http_client: Some(client),
             sources: vec![("Environment", SharedCredentialsProvider::new(fake.clone()))],
         },
-        ..creds("envrole", files(config))
-    };
+        ..a_source("envrole", files(config))
+    });
     let got = creds.get_credential().await.expect("assumed role");
     assert_eq!(got.key_id, "ASIAROLE");
     assert_eq!(fake.calls(), 1);

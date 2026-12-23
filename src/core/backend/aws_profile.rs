@@ -17,8 +17,8 @@
 //! environment's `AWS_REGION`, else the profile's `region`, else `us-east-1`.
 //! Configuration errors show their cause; every other failure shows a fixed
 //! text, because a `credential_process` helper's stderr or a response body can
-//! carry secrets. A failed lookup drops the SDK provider, so the next call
-//! re-reads the profile files and reports the real reason. While the cached
+//! carry secrets. Every lookup builds its own SDK provider, so it reads the
+//! profile files as they are then and reports the real reason. While the cached
 //! credential has at least a minute left, a slow or failed refresh is not an
 //! error: the cached credential is served and the refresh is retried after 30
 //! seconds.
@@ -155,8 +155,6 @@ impl InFlight {
 /// What the lock guards. It is never held across an await.
 #[derive(Default)]
 struct State {
-    /// The SDK provider, dropped after any failure.
-    provider: Option<Arc<ProfileFileCredentialsProvider>>,
     /// The last good credential.
     cached: Option<Cached>,
     in_flight: Option<InFlight>,
@@ -173,17 +171,6 @@ enum Step {
     Await {
         id: u64,
         lookup: Lookup,
-        fallback: Option<Arc<AwsCredential>>,
-    },
-}
-
-/// The first half of a decision, taken under the lock.
-enum Plan {
-    Done(Step),
-    /// Start a lookup. The provider is the cached one, if any; building a new
-    /// one reads the profile files, which must not happen under the lock.
-    Start {
-        provider: Option<Arc<ProfileFileCredentialsProvider>>,
         fallback: Option<Arc<AwsCredential>>,
     },
 }
@@ -205,10 +192,16 @@ struct Hooks {
 
 /// An [`object_store`] credential provider backed by one AWS profile.
 ///
-/// Construction does no I/O; the SDK provider is built on the first
-/// [`get_credential`](CredentialProvider::get_credential). Resolved credentials
-/// are reused until shortly before they expire (SSO credentials are temporary).
+/// Construction does no I/O; each lookup builds an SDK provider. Resolved
+/// credentials are reused until shortly before they expire (SSO credentials
+/// are temporary).
 pub struct ProfileCredentials {
+    source: Arc<Source>,
+    state: Mutex<State>,
+}
+
+/// What a lookup needs; each lookup owns a reference to it.
+struct Source {
     profile: String,
     /// `AWS_REGION` / `AWS_DEFAULT_REGION`, the first choice for STS.
     env_region: Option<String>,
@@ -216,7 +209,6 @@ pub struct ProfileCredentials {
     files: EnvConfigFiles,
     #[cfg(test)]
     hooks: Hooks,
-    state: Mutex<State>,
 }
 
 // Only the profile name: never anything that could carry key material, which
@@ -224,7 +216,7 @@ pub struct ProfileCredentials {
 impl fmt::Debug for ProfileCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProfileCredentials")
-            .field("profile", &self.profile)
+            .field("profile", &self.source.profile)
             .finish_non_exhaustive()
     }
 }
@@ -235,49 +227,13 @@ impl ProfileCredentials {
     }
 
     /// Decide what the caller does: use the cache, or await a lookup, starting
-    /// one if none is running.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "one lock checks for a running lookup and registers the new one"
-    )]
+    /// one if none is running. Nothing here does I/O: a lookup runs only when
+    /// it is awaited.
     fn step(&self) -> Step {
-        let (provider, fallback) = match self.plan() {
-            Plan::Done(step) => return step,
-            Plan::Start { provider, fallback } => (provider, fallback),
-        };
-        // Building reads the profile files, and the SDK logs that.
-        let provider = provider.unwrap_or_else(|| {
-            tracing::subscriber::with_default(NoSubscriber::default(), || {
-                Arc::new(self.build_provider())
-            })
-        });
-        let tick = Instant::now();
-        let mut state = self.state();
-        // Another caller may have started one meanwhile.
-        if let Some(f) = &state.in_flight {
-            return f.join(fallback);
-        }
-        let provider = Arc::clone(state.provider.get_or_insert(provider));
-        let lookup = Self::start(self.profile.clone(), provider);
-        state.started += 1;
-        let id = state.started;
-        state.in_flight = Some(InFlight {
-            id,
-            started: tick,
-            lookup: lookup.clone(),
-        });
-        Step::Await {
-            id,
-            lookup,
-            fallback,
-        }
-    }
-
-    fn plan(&self) -> Plan {
         let (now, tick) = (SystemTime::now(), Instant::now());
         let mut state = self.state();
         if let Some(c) = state.cached.as_ref().filter(|c| c.is_fresh(now)) {
-            return Plan::Done(Step::Ready(Arc::clone(&c.credential)));
+            return Step::Ready(Arc::clone(&c.credential));
         }
         let fallback = state
             .cached
@@ -299,11 +255,10 @@ impl ProfileCredentials {
             .is_some_and(|f| tick.duration_since(f.started) >= limit)
         {
             state.in_flight = None;
-            state.provider = None;
             if fallback.is_some() {
                 tracing::warn!(
                     "AWS profile `{}` credential refresh did not finish; using the cached credential",
-                    self.profile
+                    self.source.profile
                 );
             }
         }
@@ -312,43 +267,23 @@ impl ProfileCredentials {
         if let Some(credential) = &fallback
             && (state.in_flight.is_some() || state.retry_after.is_some_and(|t| tick < t))
         {
-            return Plan::Done(Step::Ready(Arc::clone(credential)));
+            return Step::Ready(Arc::clone(credential));
         }
         if let Some(f) = &state.in_flight {
-            return Plan::Done(f.join(fallback));
+            return f.join(fallback);
         }
-        Plan::Start {
-            provider: state.provider.clone(),
-            fallback,
-        }
-    }
-
-    /// The lookup itself. The SDK traces each request with its headers, and the
-    /// redaction list of aws-smithy-runtime-api leaves out
-    /// `x-amz-sso_bearer_token`, so it runs without a subscriber: no host log
-    /// may see that token, nor a helper's error text.
-    fn start(profile: String, provider: Arc<ProfileFileCredentialsProvider>) -> Lookup {
-        async move {
-            let creds = provider
-                .provide_credentials()
-                .await
-                .map_err(|e| describe(&profile, &e))?;
-            Ok(Cached {
-                credential: Arc::new(AwsCredential {
-                    key_id: creds.access_key_id().to_owned(),
-                    secret_key: creds.secret_access_key().to_owned(),
-                    token: creds.session_token().map(str::to_owned),
-                }),
-                expires: creds.expiry(),
-            })
-        }
-        .with_subscriber(NoSubscriber::default())
-        .boxed()
-        .shared()
+        state.started += 1;
+        let started = InFlight {
+            id: state.started,
+            started: tick,
+            lookup: Arc::clone(&self.source).start(),
+        };
+        let step = started.join(fallback);
+        state.in_flight = Some(started);
+        step
     }
 
     /// Record the outcome of lookup `id`; only the first caller to see it does.
-    /// A failed provider is dropped and rebuilt, re-reading the files.
     fn finish(&self, id: u64, result: &std::result::Result<Cached, String>) {
         let mut state = self.state();
         if state.in_flight.as_ref().is_none_or(|f| f.id != id) {
@@ -359,7 +294,6 @@ impl ProfileCredentials {
             state.cached = Some(cached.clone());
             state.retry_after = None;
         } else {
-            state.provider = None;
             state.retry_after = Some(Instant::now() + RETRY_BACKOFF);
         }
     }
@@ -386,7 +320,7 @@ impl ProfileCredentials {
         let result = waited.unwrap_or_else(|_| {
             Err(format!(
                 "AWS profile `{}` credentials unavailable: timed out after {} s",
-                self.profile,
+                self.source.profile,
                 LOOKUP_TIMEOUT.as_secs()
             ))
         });
@@ -415,14 +349,48 @@ impl ProfileCredentials {
     /// own `region` (or `us-east-1`) is used. `files` are the profile files
     /// (see [`files`]).
     pub fn new(profile: String, env_region: Option<String>, files: EnvConfigFiles) -> Self {
-        Self {
+        Self::of(Source {
             profile,
             env_region,
             files,
             #[cfg(test)]
             hooks: Hooks::default(),
-            state: Mutex::new(State::default()),
+        })
+    }
+
+    fn of(source: Source) -> Self {
+        Self {
+            source: Arc::new(source),
+            state: Mutex::default(),
         }
+    }
+}
+
+impl Source {
+    /// The lookup itself. It builds the SDK provider, which reads the profile
+    /// files. The SDK traces each request with its headers, and the
+    /// redaction list of aws-smithy-runtime-api leaves out
+    /// `x-amz-sso_bearer_token`, so it runs without a subscriber: no host log
+    /// may see that token, nor a helper's error text.
+    fn start(self: Arc<Self>) -> Lookup {
+        async move {
+            let creds = self
+                .build_provider()
+                .provide_credentials()
+                .await
+                .map_err(|e| describe(&self.profile, &e))?;
+            Ok(Cached {
+                credential: Arc::new(AwsCredential {
+                    key_id: creds.access_key_id().to_owned(),
+                    secret_key: creds.secret_access_key().to_owned(),
+                    token: creds.session_token().map(str::to_owned),
+                }),
+                expires: creds.expiry(),
+            })
+        }
+        .with_subscriber(NoSubscriber::default())
+        .boxed()
+        .shared()
     }
 
     /// The SDK provider. Building it does no I/O apart from the profile lookup.
@@ -458,7 +426,7 @@ impl ProfileCredentials {
 
 /// The state of one named AWS profile, built once per registry and shared by
 /// every S3 backend it creates: the S3 settings are read once, the credential
-/// provider re-reads the profile files when it is (re)built, and all backends
+/// provider reads the profile files at every lookup, and all backends
 /// sign through one credential cache.
 pub struct AwsProfile {
     /// `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS`: skip the profile's endpoint.
@@ -472,7 +440,7 @@ pub struct AwsProfile {
 impl fmt::Debug for AwsProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AwsProfile")
-            .field("name", &self.credentials.profile)
+            .field("name", &self.credentials.source.profile)
             .finish_non_exhaustive()
     }
 }
@@ -500,8 +468,8 @@ impl AwsProfile {
             return Ok(settings);
         }
         let read = settings(
-            &self.credentials.profile,
-            &self.credentials.files,
+            &self.credentials.source.profile,
+            &self.credentials.source.files,
             self.ignore_endpoints,
         )?;
         Ok(self.settings.get_or_init(|| read))

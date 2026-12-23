@@ -11,6 +11,15 @@
   the feature to keep it: `features = ["s3", "aws-profile"]`. No other source of
   credentials needs the feature.
 
+### Python
+
+- Python 3.13 is no longer supported. The wheels are for 3.14 and 3.15.
+
+### Command line
+
+- `osc get` onto a symbolic link whose target does not exist is refused. Before,
+  it replaced the link.
+
 ## From 0.4.12 to 0.4.13
 
 ### Cargo features

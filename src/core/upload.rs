@@ -514,11 +514,13 @@ pub static SYNC_FAULTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
 /// replaces a private destination with a world-readable file. Here the staging
 /// file is private until it is complete.
 mod local {
-    use super::{Bytes, Guard, InputStream, Result, UploadOptions};
+    use super::{Guard, InputStream, Result, UploadOptions};
     #[cfg(unix)]
     use crate::error::Error;
     #[cfg(unix)]
     use crate::fsmode::{self, RemoveOnDrop};
+    #[cfg(unix)]
+    use bytes::Bytes;
     #[cfg(unix)]
     use futures::StreamExt;
     #[cfg(unix)]

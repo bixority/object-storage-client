@@ -6,7 +6,7 @@ use alloc_counter::Usage;
 use bytes::Bytes;
 use chrono::NaiveDate;
 use futures::{Stream, StreamExt};
-use object_storage_client::encryption::{EncryptionConfig, Keyring, new_keyring, rotate_keyring};
+use object_storage_client::encryption::{EncryptionConfig, Keyring, new_keyring};
 use object_storage_client::{EncryptedObjectStorageClient, ObjectStorageClient, Result};
 use std::path::Path;
 use std::sync::Arc;
@@ -25,20 +25,10 @@ fn config_for(text: &str) -> EncryptionConfig {
     EncryptionConfig::new(Arc::new(Keyring::parse(text).expect("parse")))
 }
 
-/// Two encrypted clients over keyrings with different active keys, so that a
-/// copy between them re-encrypts: the second keyring also holds the first
-/// client's key.
-pub fn encrypted_pair(
-    first: &str,
-    second: &str,
-) -> (EncryptedObjectStorageClient, EncryptedObjectStorageClient) {
+/// An encrypted client over a new keyring whose key id starts with `prefix`.
+pub fn encrypted(prefix: &str) -> EncryptedObjectStorageClient {
     let day = NaiveDate::from_ymd_opt(2026, 10, 27).expect("date");
-    let one = new_keyring(first, day).expect("keyring");
-    let both = rotate_keyring(&one, second, day).expect("rotate");
-    (
-        EncryptedObjectStorageClient::new(config_for(&one)),
-        EncryptedObjectStorageClient::new(config_for(&both)),
-    )
+    EncryptedObjectStorageClient::new(config_for(&new_keyring(prefix, day).expect("keyring")))
 }
 
 pub fn plain() -> ObjectStorageClient {

@@ -31,7 +31,7 @@ mod common;
 
 use alloc_counter::Usage;
 use bytes::Bytes;
-use common::{MIB, chunked, drain_len, encrypted_pair, measure, payload, plain, url};
+use common::{MIB, chunked, drain_len, encrypted, measure, payload, plain, url};
 use object_storage_client::{EncryptedObjectStorageClient, ObjectStorageClient};
 use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
@@ -50,7 +50,6 @@ struct Fixture {
     out: std::path::PathBuf,
     plain: ObjectStorageClient,
     enc: EncryptedObjectStorageClient,
-    enc_b: EncryptedObjectStorageClient,
     data: Bytes,
     // Last field: the lock is released only after everything else is dropped.
     _serial: MutexGuard<'static, ()>,
@@ -63,12 +62,10 @@ fn fixture(len: usize) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let out = dir.path().join("out");
     std::fs::create_dir(&out).expect("out");
-    let (enc, enc_b) = encrypted_pair("guard-a", "guard-b");
     Fixture {
         _serial: serial,
         plain: plain(),
-        enc,
-        enc_b,
+        enc: encrypted("guard"),
         data: payload(len),
         out,
         _dir: dir,
@@ -265,8 +262,7 @@ fn reencrypting_copy_streams_in_bounded_memory() {
             .await
             .expect("seed");
 
-        // `enc_b` has a different active key, so this is a re-encryption.
-        let ((), usage) = measure(async || f.enc_b.copy(&src, &dst).await.expect("copy")).await;
+        let ((), usage) = measure(async || f.enc.copy(&src, &dst).await.expect("copy")).await;
         show("enc copy (re-encrypt) 64 MiB", &usage);
         // Measured: 1734 allocations (with a 64-entry caller context).
         at_most("copy allocs", usage.allocs, 2600);
@@ -274,7 +270,7 @@ fn reencrypting_copy_streams_in_bounded_memory() {
         at_most("copy bytes", usage.bytes, 2 * SIZE + SIZE / 2);
         at_most("copy peak", usage.peak_above_base, 4 * MIB);
 
-        let n = drain_len(f.enc_b.get_stream(&dst).await.expect("stream")).await;
+        let n = drain_len(f.enc.get_stream(&dst).await.expect("stream")).await;
         assert_eq!(n, SIZE, "the copy must hold the whole object");
     });
 }

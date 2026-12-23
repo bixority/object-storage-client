@@ -19,7 +19,7 @@
 
 mod common;
 
-use common::{MIB, chunked, drain_len, encrypted_pair, measure, payload, plain, url};
+use common::{MIB, chunked, drain_len, encrypted, measure, payload, plain, url};
 use std::future::Future;
 use std::path::Path;
 use std::time::Instant;
@@ -75,9 +75,7 @@ where
 async fn scenarios(dir: &Path, mib: usize, runs: usize) -> Vec<Row> {
     let mut rows = vec![];
     let plain = plain();
-    // The second client's active key differs (and it holds the first's key),
-    // to force re-encryption.
-    let (enc, enc_b) = encrypted_pair("bench-a", "bench-b");
+    let enc = encrypted("bench");
 
     let size = mib * MIB;
     let data = payload(size);
@@ -180,7 +178,7 @@ async fn scenarios(dir: &Path, mib: usize, runs: usize) -> Vec<Row> {
     )
     .await;
 
-    // Reads with enc, writes with enc_b: a new data key and message id.
+    // Every copy decrypts and re-encrypts under a new data key and message id.
     let src = url(&out, "enc.bin");
     let dst = url(&out, "recrypt.bin");
     bench(
@@ -189,7 +187,7 @@ async fn scenarios(dir: &Path, mib: usize, runs: usize) -> Vec<Row> {
         size,
         runs,
         async || {
-            enc_b.copy(&src, &dst).await.expect("copy");
+            enc.copy(&src, &dst).await.expect("copy");
         },
     )
     .await;
@@ -206,7 +204,7 @@ async fn scenarios(dir: &Path, mib: usize, runs: usize) -> Vec<Row> {
         size * jobs,
         runs,
         async || {
-            let copies = dsts.iter().map(|d| enc_b.copy(&src, d));
+            let copies = dsts.iter().map(|d| enc.copy(&src, d));
             for r in futures::future::join_all(copies).await {
                 r.expect("copy");
             }
@@ -222,7 +220,7 @@ async fn scenarios(dir: &Path, mib: usize, runs: usize) -> Vec<Row> {
             let tasks: Vec<_> = dsts
                 .iter()
                 .map(|d| {
-                    let (c, s, d) = (enc_b.clone(), src.clone(), d.clone());
+                    let (c, s, d) = (enc.clone(), src.clone(), d.clone());
                     tokio::spawn(async move { c.copy(&s, &d).await })
                 })
                 .collect();
@@ -232,19 +230,6 @@ async fn scenarios(dir: &Path, mib: usize, runs: usize) -> Vec<Row> {
         },
     )
     .await;
-    // The same client, which may byte-copy where the key and path allow.
-    let dst = url(&out, "bytecopy.bin");
-    bench(
-        &mut rows,
-        &format!("enc copy (same client) {label}"),
-        size,
-        runs,
-        async || {
-            enc.copy(&src, &dst).await.expect("copy");
-        },
-    )
-    .await;
-
     // Per-object overhead: 1000 x 4 KiB, each a put then a get.
     let many = out.join("many");
     std::fs::create_dir(&many).expect("many dir");

@@ -82,44 +82,35 @@ pub async fn execute<C: Codec>(
         .unzip();
     let src = Arc::new(Client::clone(src));
     let dst = Arc::new(Client::clone(dst));
-    let each = futures::stream::iter(items)
-        .map(|item| {
-            let failed_rel = match &item {
-                Item::Transfer { rel, .. }
-                | Item::RenameLink { rel, .. }
-                | Item::DeleteObject { rel, .. }
-                | Item::DeletePrefix { rel, .. } => rel.clone(),
-            };
+    if !urls.is_empty() {
+        src.delete_many(&urls, |index, result| {
+            let result = result.map_err(RunError::Failed);
+            record(progress, notify, total, &rels[index], result);
+        })
+        .await;
+    }
+    futures::stream::iter(items)
+        .map(|mut item| {
+            // Kept outside the task, so one that panics still has a name.
+            let rel = std::mem::take(item.rel_mut());
             let (src, dst) = (Arc::clone(&src), Arc::clone(&dst));
             AbortOnDropHandle::new(tokio::spawn(
                 async move { run((&src, &dst), kind, item).await },
             ))
             .map(move |joined| {
-                joined.unwrap_or_else(|_| {
-                    (
-                        failed_rel,
-                        Err(RunError::Failed(crate::Error::Generic(
-                            "internal error: an object task failed".into(),
-                        ))),
-                    )
-                })
+                let result = joined.unwrap_or_else(|_| {
+                    Err(RunError::Failed(crate::Error::Generic(
+                        "internal error: an object task failed".into(),
+                    )))
+                });
+                (rel, result)
             })
         })
         .buffer_unordered(OP_CONCURRENCY)
         .for_each(|(rel, result)| async move {
             record(progress, notify, total, &rel, result);
-        });
-    let batched = async {
-        if !urls.is_empty() {
-            src.delete_many(&urls, |index, result| {
-                let result = result.map_err(RunError::Failed);
-                record(progress, notify, total, &rels[index], result);
-            })
-            .await;
-        }
-    };
-    batched.await;
-    each.await;
+        })
+        .await;
     progress.outcome()
 }
 
@@ -166,52 +157,39 @@ enum RunError {
     Failed(crate::Error),
 }
 
-/// Runs one item, returning its raw relative name and the result.
+/// Runs one item. Its `rel` may have been taken: it is not read.
 async fn run<C: Codec>(
     (src_client, dst_client): (&Client<C>, &Client<C>),
     kind: OpKind,
     item: Item,
-) -> (String, Result<(), RunError>) {
-    let (rel, result) = match item {
-        Item::Transfer {
-            src,
-            dst,
-            rel,
-            size,
-            ..
-        } => {
-            // A zero size may be a console folder marker: let the copy find out.
-            let result = src_client
-                .transfer(
-                    dst_client,
-                    &src,
-                    &dst,
-                    if kind == OpKind::Copy {
-                        Transfer::Copy {
-                            size: (size > 0).then_some(size),
-                        }
-                    } else {
-                        Transfer::Move
-                    },
-                )
-                .await;
-            return (
-                rel,
-                result.map_err(|err| match err {
+) -> Result<(), RunError> {
+    match item {
+        Item::Transfer { src, dst, size, .. } => {
+            let how = if kind == OpKind::Copy {
+                // A zero size may be a console folder marker: let the copy find out.
+                Transfer::Copy {
+                    size: (size > 0).then_some(size),
+                }
+            } else {
+                Transfer::Move
+            };
+            return src_client
+                .transfer(dst_client, &src, &dst, how)
+                .await
+                .map_err(|err| match err {
                     crate::Error::ObjectStore(object_store::Error::NotFound { .. })
                         if size == 0 =>
                     {
                         RunError::Skipped
                     }
                     err => RunError::Failed(err),
-                }),
-            );
+                });
         }
-        Item::RenameLink { src, dst, rel, .. } => (rel, rename_link(&src, &dst).await),
-        Item::DeleteObject { url, rel } => (rel, src_client.delete(&url).await),
-        Item::DeletePrefix { url, rel } => (rel, src_client.delete_by_prefix(&url).await),
-    };
-    (rel, result.map_err(RunError::Failed))
+        Item::RenameLink { src, dst, .. } => rename_link(&src, &dst).await,
+        Item::DeleteObject { url, .. } => src_client.delete(&url).await,
+        Item::DeletePrefix { url, .. } => src_client.delete_by_prefix(&url).await,
+    }
+    .map_err(RunError::Failed)
 }
 
 /// Renames the symlink `src` to `dst` (both `file://` URLs) with `rename(2)`.

@@ -331,6 +331,16 @@ impl Item {
         }
     }
 
+    /// The item's name as listed.
+    pub(crate) const fn rel_mut(&mut self) -> &mut String {
+        match self {
+            Self::Transfer { rel, .. }
+            | Self::RenameLink { rel, .. }
+            | Self::DeleteObject { rel, .. }
+            | Self::DeletePrefix { rel, .. } => rel,
+        }
+    }
+
     /// The URL and relative name of a selected object delete.
     #[must_use]
     pub(crate) fn into_delete_object(self) -> Option<(String, String)> {

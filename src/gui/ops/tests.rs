@@ -1078,6 +1078,8 @@ struct SpyStore {
     heads: std::sync::atomic::AtomicUsize,
     failing: Vec<&'static str>,
     slow: Vec<(&'static str, u64)>,
+    /// Reading this key panics.
+    broken: Option<&'static str>,
 }
 
 impl SpyStore {
@@ -1101,6 +1103,7 @@ forward_object_store! {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            assert_ne!(Some(location.as_ref()), self.broken, "broken key");
             if options.head {
                 self.heads.fetch_add(1, Ordering::SeqCst);
             }
@@ -1231,6 +1234,33 @@ async fn a_batched_delete_reports_each_failure_and_forgives_a_missing_key() {
     // The refused keys are still there.
     assert!(client.get("s3://b/d/b").await.is_ok());
     assert!(client.get("s3://b/d/a").await.is_err());
+}
+
+#[tokio::test]
+async fn an_item_whose_task_panics_fails_under_its_name() {
+    let (client, _spy) = spy_client(SpyStore {
+        broken: Some("a/1"),
+        ..SpyStore::default()
+    })
+    .await;
+    let copy = |name: &str| Item::Transfer {
+        src: format!("s3://b/{name}"),
+        dst: format!("s3://b/dst/{name}"),
+        rel: name.to_owned(),
+        size: 3,
+        exists: Some(false),
+    };
+    let plan = Plan {
+        kind: OpKind::Copy,
+        items: vec![copy("a/1"), copy("b.txt")],
+        checked: true,
+        failures: Vec::new(),
+    };
+    let outcome = run_plan(&client, plan).await;
+    assert_eq!(outcome.done, 1);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].name, "a/1");
+    assert!(outcome.failures[0].error.contains("internal error"));
 }
 
 #[tokio::test]

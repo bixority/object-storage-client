@@ -104,16 +104,18 @@ impl Urls {
         addressing: AddressingStyle,
         bucket: &str,
         region: &str,
+        dualstack: bool,
     ) -> Self {
         let custom = endpoint.is_some();
+        let s3 = if dualstack { "s3.dualstack" } else { "s3" };
         let endpoint: Box<str> = endpoint.map_or_else(
-            || format!("https://s3.{region}.amazonaws.com").into(),
+            || format!("https://{s3}.{region}.amazonaws.com").into(),
             |ep| ep.trim_end_matches('/').into(),
         );
         let bucket_url = match (addressing, custom) {
             (AddressingStyle::Virtual, true) => endpoint.clone(),
             (AddressingStyle::Virtual, false) => {
-                format!("https://{bucket}.s3.{region}.amazonaws.com").into()
+                format!("https://{bucket}.{s3}.{region}.amazonaws.com").into()
             }
             (AddressingStyle::Path, _) => format!("{endpoint}/{bucket}").into(),
         };

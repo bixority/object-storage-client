@@ -129,6 +129,7 @@ impl S3Backend {
             builder = builder.with_credentials(Arc::clone(credentials));
         }
 
+        let dualstack = flag(builder.get_config_value(&AmazonS3ConfigKey::UseDualstackEndpoint));
         let request_payer = flag(builder.get_config_value(&AmazonS3ConfigKey::RequestPayer));
         let provider_policy = Self::provider_policy(&builder);
         let client_key = |k| builder.get_config_value(&AmazonS3ConfigKey::Client(k));
@@ -143,7 +144,7 @@ impl S3Backend {
             inner,
             skip_signature,
             bucket: bucket.to_string(),
-            urls: Urls::resolve(endpoint, addressing, bucket, &region),
+            urls: Urls::resolve(endpoint, addressing, bucket, &region, dualstack),
             region,
             #[cfg(feature = "gui")]
             regions: Arc::clone(&shared.regions),

@@ -473,3 +473,35 @@ async fn provider_side_encryption_and_express_make_the_copy_stream() {
     }
     assert!(stub.requests().is_empty());
 }
+
+/// Bucket and object calls name the host the store signs for.
+#[tokio::test]
+async fn raw_calls_use_the_dual_stack_host_of_the_store() {
+    use object_store::signer::Signer as _;
+    let path = ObjectPath::from("k");
+    for style in ["path", "virtual"] {
+        for dualstack in ["true", "false"] {
+            let store = S3Backend::new(
+                Some("bkt"),
+                &Vars::from_pairs(&[
+                    ("S3_REGION", "eu-west-1"),
+                    ("S3_ADDRESSING_STYLE", style),
+                    ("S3_ACCESS_KEY_ID", "a"),
+                    ("S3_SECRET_ACCESS_KEY", "s"),
+                    ("AWS_USE_DUALSTACK_ENDPOINT", dualstack),
+                ]),
+                None,
+            )
+            .expect("build");
+            let signed = store
+                .inner
+                .signed_url(Method::GET, &path, std::time::Duration::from_secs(60))
+                .await
+                .expect("sign");
+            let raw = Url::parse(&store.object_uri(&path)).expect("url");
+            assert_eq!(signed.host_str(), raw.host_str(), "{style} {dualstack}");
+            assert_eq!(signed.path(), raw.path(), "{style} {dualstack}");
+            assert_eq!(raw.as_str().contains("dualstack"), dualstack == "true");
+        }
+    }
+}

@@ -96,7 +96,10 @@ fn open_staging(
 
 /// Writes every chunk of `chunks` to `file` with vectored writes and hands
 /// the emptied list back for reuse.
-fn write_chunks(mut file: &std::fs::File, mut chunks: Vec<Bytes>) -> io::Result<Vec<Bytes>> {
+pub(super) fn write_chunks(
+    mut file: &std::fs::File,
+    mut chunks: Vec<Bytes>,
+) -> io::Result<Vec<Bytes>> {
     use std::io::Write as _;
     let mut slices: Vec<_> = chunks.iter().map(|c| io::IoSlice::new(c)).collect();
     let mut left = &mut slices[..];
@@ -118,7 +121,11 @@ fn write_chunks(mut file: &std::fs::File, mut chunks: Vec<Bytes>) -> io::Result<
 /// Writes `data` into `file` (the staging file at `staged`), not synced.
 /// Chunks are gathered up to `FILE_BUF` bytes and written as they are, one
 /// blocking-pool hop per batch, while the next batch is read.
-async fn fill(file: std::fs::File, data: InputStream<'_>, staged: &Path) -> Result<std::fs::File> {
+pub(super) async fn fill(
+    file: std::fs::File,
+    data: InputStream<'_>,
+    staged: &Path,
+) -> Result<std::fs::File> {
     const WHAT: &str = "Local write";
     /// Chunks per batch: the most one `writev` takes.
     const BATCH: usize = 1024;

@@ -686,6 +686,97 @@ async fn a_failed_sync_leaves_the_destination_untouched() {
     assert_eq!(std::fs::read(&file).unwrap(), b"new");
 }
 
+/// Writes `chunks` with [`local::fill`] and returns what the file holds.
+#[cfg(unix)]
+async fn filled(chunks: Vec<Result<Bytes>>) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("staged");
+    let file = std::fs::File::create(&path).unwrap();
+    local::fill(file, stream::iter(chunks).boxed(), &path).await?;
+    Ok(std::fs::read(&path).unwrap())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_write_keeps_every_byte_whatever_the_chunks() {
+    let (none, half) = (Bytes::new, crate::backend::FILE_BUF / 2);
+    let numbered = |n: usize, len: usize| -> Vec<Bytes> {
+        (0..n)
+            .map(|i| Bytes::from(vec![u8::try_from(i % 251).unwrap(); len]))
+            .collect()
+    };
+    let cases = [
+        vec![],
+        vec![none(), none()],
+        vec![
+            none(),
+            Bytes::from_static(b"a"),
+            none(),
+            none(),
+            Bytes::from_static(b"b"),
+            none(),
+        ],
+        // More chunks than one `writev` takes, then more bytes than a batch.
+        numbered(3000, 1),
+        numbered(7, half + 1),
+        numbered(1, 5 * half),
+        // A whole batch of empty chunks between data.
+        [numbered(2, 3), vec![none(); 2000], numbered(2, 5)].concat(),
+    ];
+    for (i, chunks) in cases.into_iter().enumerate() {
+        let want = chunks.concat();
+        let got = filled(chunks.into_iter().map(Ok).collect()).await.unwrap();
+        assert!(
+            got == want,
+            "case {i}: {} of {} bytes",
+            got.len(),
+            want.len()
+        );
+    }
+}
+
+/// One `writev` takes at most 1024 chunks, so this write comes back short.
+#[cfg(unix)]
+#[test]
+fn a_short_write_goes_on_where_it_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("staged");
+    let file = std::fs::File::create(&path).unwrap();
+    let chunks: Vec<_> = (0..3000_u32)
+        .map(|i| Bytes::copy_from_slice(&i.to_be_bytes()))
+        .collect();
+    let want = chunks.concat();
+    let spare = local::write_chunks(&file, chunks).unwrap();
+    assert_eq!(spare.len(), 0);
+    assert!(std::fs::read(&path).unwrap() == want);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failing_source_fails_the_local_write() {
+    let chunk = Bytes::from(vec![1; crate::backend::FILE_BUF]);
+    let broken = Err(Error::Generic("source broke".into()));
+    let err = filled(vec![Ok(chunk.clone()), Ok(chunk), broken]).await;
+    assert!(err.unwrap_err().to_string().contains("source broke"));
+}
+
+/// `/dev/full` fails every write with `ENOSPC`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_full_disk_fails_the_local_write() {
+    for batches in [1, 4] {
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let chunk = Bytes::from(vec![1; crate::backend::FILE_BUF]);
+        let data = stream::iter(vec![chunk; batches]).map(Ok).boxed();
+        let err = local::fill(full, data, std::path::Path::new("staged")).await;
+        let text = err.unwrap_err().to_string();
+        assert!(text.contains("Unable to write staged"), "{text}");
+    }
+}
+
 /// The default creation mode of a new file in `dir`: `0o666` less the
 /// umask, learned from a file created here.
 #[cfg(unix)]

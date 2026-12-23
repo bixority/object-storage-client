@@ -177,13 +177,13 @@ fn put_stream_allocates_per_frame_and_holds_a_few_mib() {
         show("plain put_stream 64 MiB", &plain_use);
         show("enc put_stream 64 MiB", &enc_use);
 
-        // Measured: plain 180, enc 1233 allocations (one ciphertext buffer for
-        // each of the 1024 chunks).
-        at_most("plain put_stream allocs", plain_use.allocs, 270);
-        at_most("enc put_stream allocs", enc_use.allocs, 1850);
-        // Measured: plain 1.1 MB (the write buffers), enc 68.2 MB: the
-        // ciphertext is allocated once and never copied.
-        at_most("plain put_stream bytes", plain_use.bytes, 2 * MIB);
+        // Measured: plain 300, enc 1336 allocations (two per 512 KiB written,
+        // and one ciphertext buffer for each of the 1024 chunks).
+        at_most("plain put_stream allocs", plain_use.allocs, 460);
+        at_most("enc put_stream allocs", enc_use.allocs, 2000);
+        // Measured: plain 56 KB, enc 67.2 MB: chunks are written as they are,
+        // and the ciphertext is allocated once and never copied.
+        at_most("plain put_stream bytes", plain_use.bytes, 256 * 1024);
         at_most("enc put_stream bytes", enc_use.bytes, SIZE + SIZE / 2);
         // Local staging writes in bounded chunks; a part is 8 MiB elsewhere,
         // but there is no multipart here, so nothing near that is held.
@@ -207,7 +207,7 @@ fn put_of_a_buffer_holds_a_few_mib_beside_it() {
         // The caller's buffer is not counted: the ciphertext is never held whole.
         at_most("plain put peak", plain_use.peak_above_base, 4 * MIB);
         at_most("enc put peak", enc_use.peak_above_base, 4 * MIB);
-        // Measured: 68.7 MB, the ciphertext once.
+        // Measured: 67.2 MB, the ciphertext once.
         at_most("enc put bytes", enc_use.bytes, SIZE + SIZE / 2);
 
         let n = drain_len(f.enc.get_stream(&ue).await.expect("stream")).await;
@@ -218,8 +218,8 @@ fn put_of_a_buffer_holds_a_few_mib_beside_it() {
 #[test]
 fn small_caller_chunks_do_not_multiply_allocations() {
     let f = fixture(8 * MIB);
-    // The file:// writer buffers 512 KiB, so 4 KiB chunks cost no blocking-pool
-    // hop each (measured: plain 66 and 36, enc 210 and 66 allocations).
+    // The file:// writer gathers 512 KiB, so 4 KiB chunks cost no blocking-pool
+    // hop each (measured: plain 83 and 41, enc 217 and 69 allocations).
     runtime().block_on(async {
         for (chunk, plain_max, enc_max) in [(4 * 1024, 100, 315), (MIB, 55, 100)] {
             let (up, ue) = (url(&f.out, "p"), url(&f.out, "e"));
@@ -264,9 +264,9 @@ fn reencrypting_copy_streams_in_bounded_memory() {
 
         let ((), usage) = measure(async || f.enc.copy(&src, &dst).await.expect("copy")).await;
         show("enc copy (re-encrypt) 64 MiB", &usage);
-        // Measured: 1734 allocations (with a 64-entry caller context).
+        // Measured: 1826 allocations (with a 64-entry caller context).
         at_most("copy allocs", usage.allocs, 2600);
-        // Measured: 136.5 MB, the plaintext and the ciphertext once each.
+        // Measured: 135.5 MB, the plaintext and the ciphertext once each.
         at_most("copy bytes", usage.bytes, 2 * SIZE + SIZE / 2);
         at_most("copy peak", usage.peak_above_base, 4 * MIB);
 
@@ -298,10 +298,14 @@ fn many_small_objects_cost_a_bounded_number_of_allocations() {
         .await;
         show("plain 1000 x 4 KiB put+get", &plain_use);
         show("enc 1000 x 4 KiB put+get", &enc_use);
-        // Measured: 66 (plain) and 107 (enc) allocations per object.
+        // Measured: 52 (plain) and 91 (enc) allocations per object, a few more
+        // with a deeper temporary directory.
         at_most("plain small objects allocs", plain_use.allocs, 90 * n);
-        at_most("enc small objects allocs", enc_use.allocs, 175 * n);
-        at_most("small objects peak", enc_use.peak_above_base, 4 * MIB);
+        at_most("enc small objects allocs", enc_use.allocs, 150 * n);
+        // No buffer of a fixed size, larger than the object.
+        at_most("plain small objects bytes", plain_use.bytes, 16 * 1024 * n);
+        at_most("enc small objects bytes", enc_use.bytes, 40 * 1024 * n);
+        at_most("small objects peak", enc_use.peak_above_base, 256 * 1024);
     });
 }
 

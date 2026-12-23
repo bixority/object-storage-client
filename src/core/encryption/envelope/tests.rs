@@ -23,17 +23,12 @@ use crate::encryption::keys::{DataKey, EncryptedDataKey};
 
 type StoredStream = BoxStream<'static, object_store::Result<Bytes>>;
 
-fn plain_expecting(
-    env: &Envelope,
-    loc: &Location,
-    stored: StoredStream,
-    expect: Option<Header>,
-) -> ByteStream {
-    env.decode_stream(
+fn decoder(env: &Envelope, loc: &Location, stored: StoredStream) -> DecodeState {
+    env.decoder(
         loc.url.clone(),
         stored,
-        env.bound_key(loc),
-        expect.map(OnHeader::Expect),
+        env.bound_key(loc).map(str::to_owned),
+        CallerContext::new(),
     )
 }
 
@@ -728,15 +723,15 @@ async fn decode_fails_when_the_header_differs_from_the_one_probed() {
         .header;
 
     let raw = x.backend.store().get(&x.loc.path).await.expect("get");
-    let mut ok = plain_expecting(&env, &x.loc, raw.into_stream(), Some(probed.clone()));
+    let mut ok = decoder(&env, &x.loc, raw.into_stream());
+    assert_eq!(ok.open().await.expect("same header"), probed);
+    let mut ok = ok.into_stream();
     while let Some(frame) = ok.next().await {
         frame.expect("same header");
     }
     let forged_stream = stream::once(async move { Ok(forged) }).boxed();
-    let mut bad = plain_expecting(&env, &x.loc, forged_stream, Some(probed));
-    let err = bad.next().await.expect("item").expect_err("changed");
-    assert!(matches!(err, Error::Changed), "{err:?}");
-    assert!(bad.next().await.is_none(), "nothing follows the error");
+    let mut bad = decoder(&env, &x.loc, forged_stream);
+    assert_ne!(bad.open().await.expect("authentic"), probed);
 }
 
 #[tokio::test]
@@ -759,20 +754,17 @@ async fn expected_header_is_compared_once_whatever_the_chunking() {
         let chunks: Vec<_> = b.iter().map(|&c| Ok(Bytes::from(vec![c]))).collect();
         stream::iter(chunks).boxed()
     };
-    let mut ok = plain_expecting(&env, &x.loc, one_byte(&bytes), Some(right.clone()));
+    let mut ok = decoder(&env, &x.loc, one_byte(&bytes));
+    assert_eq!(ok.open().await.expect("same header"), right);
+    let mut ok = ok.into_stream();
     let mut out = Vec::new();
     while let Some(frame) = ok.next().await {
         out.extend_from_slice(&frame.expect("same header"));
     }
     assert_eq!(out, b"data");
 
-    let mut bad = plain_expecting(&env, &x.loc, one_byte(&other), Some(right));
-    let mut failed = false;
-    while let Some(frame) = bad.next().await {
-        assert!(!failed, "nothing follows the error");
-        failed = frame.is_err();
-    }
-    assert!(failed);
+    let mut bad = decoder(&env, &x.loc, one_byte(&other));
+    assert_ne!(bad.open().await.expect("authentic"), right);
 }
 
 /// A streamed `GetResult` of `head` followed by `garbage_chunks` chunks of
@@ -884,7 +876,7 @@ async fn an_oversized_stored_chunk_is_fed_in_slices() {
     let one_chunk = |b: &Bytes| stream::iter(vec![Ok(b.clone())]).boxed();
 
     let mut got = BytesMut::new();
-    let mut dec = plain_expecting(&env, &loc, one_chunk(&stored), None);
+    let mut dec = decoder(&env, &loc, one_chunk(&stored)).into_stream();
     while let Some(frame) = dec.next().await {
         got.extend_from_slice(&frame.expect("decrypt"));
     }

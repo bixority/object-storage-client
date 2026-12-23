@@ -1,7 +1,7 @@
 //! The [`Envelope`] codec: ESDK-compatible client-side encryption behind the
 //! [`Codec`] seam.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
@@ -32,7 +32,7 @@ use crate::url::redacted;
 pub(crate) use probe::inspect_encryption_raw;
 use probe::read_header;
 pub(crate) use probe::{StoredHeader, encryption_info, probe_header};
-use stream::{DecodeState, EncodeState, OnHeader};
+use stream::{DecodeState, EncodeState};
 
 /// Default frame length of new messages.
 const DEFAULT_FRAME_LENGTH: u32 = 65536;
@@ -170,8 +170,7 @@ impl Envelope {
     ) -> ByteStream {
         let Location { url, path } = loc;
         let bound = self.cfg.bind_object_key.then(|| String::from(path));
-        let dec = self.decryptor(bound, required);
-        self.decode_with(dec, url, stored, None)
+        self.decoder(url, stored, bound, required).into_stream()
     }
 
     /// Like [`CodecImpl::get_bytes`](sealed::CodecImpl::get_bytes), and the header must carry `required`.
@@ -186,51 +185,28 @@ impl Envelope {
         collect_bytes(stream, declared).await
     }
 
-    /// A decryptor with this envelope's limits; the header must carry
-    /// `expected_key` (if any) as its `osc:key` and all of `required`.
-    fn decryptor(&self, expected_key: Option<String>, required: CallerContext) -> Decryptor {
-        Decryptor::new(self.cfg.limits.clone(), expected_key).require_context(required)
-    }
-
     /// The `osc:key` a header stored at `loc` must carry, if keys are bound.
-    fn bound_key(&self, loc: &Location) -> Option<String> {
-        self.cfg.bind_object_key.then(|| loc.bound_key().to_owned())
+    fn bound_key<'l>(&self, loc: &'l Location) -> Option<&'l str> {
+        self.cfg.bind_object_key.then(|| loc.bound_key())
     }
 
-    /// A decrypting stream of the plaintext; `on_header` says what it checks
-    /// or records once the header authenticated. `expected_key` is the
-    /// `osc:key` the header must carry, if any.
-    fn decode_stream(
+    /// Decrypts `stored`; the header must carry `expected_key` (if any) as its
+    /// `osc:key` and all of `required`.
+    fn decoder(
         &self,
         url: Url,
         stored: BoxStream<'static, object_store::Result<Bytes>>,
         expected_key: Option<String>,
-        on_header: Option<OnHeader>,
-    ) -> ByteStream {
-        let dec = self.decryptor(expected_key, CallerContext::new());
-        self.decode_with(dec, url, stored, on_header)
-    }
-
-    /// [`Self::decode_stream`] with the decryptor given.
-    fn decode_with(
-        &self,
-        dec: Decryptor,
-        url: Url,
-        stored: BoxStream<'static, object_store::Result<Bytes>>,
-        on_header: Option<OnHeader>,
-    ) -> ByteStream {
-        futures::stream::unfold(
-            DecodeState {
-                stored,
-                cur: Bytes::new(),
-                dec: Some(dec),
-                cfg: Arc::clone(&self.cfg),
-                url,
-                on_header,
-            },
-            DecodeState::step,
-        )
-        .boxed()
+        required: CallerContext,
+    ) -> DecodeState {
+        let dec = Decryptor::new(self.cfg.limits.clone(), expected_key).require_context(required);
+        DecodeState {
+            stored,
+            cur: Bytes::new(),
+            dec: Some(dec),
+            cfg: Arc::clone(&self.cfg),
+            url,
+        }
     }
 
     /// Encrypting stream that writes a header with `context`.
@@ -250,26 +226,6 @@ impl Envelope {
         .boxed()
     }
 
-    /// Encrypting stream for `loc` whose caller context is taken from `slot`
-    /// when `plain` first yields; see [`EncodeState::Deferred`].
-    fn encode_deferred(
-        &self,
-        loc: Location,
-        slot: Arc<OnceLock<CallerContext>>,
-        plain: ByteStream,
-    ) -> ByteStream {
-        futures::stream::unfold(
-            EncodeState::Deferred {
-                envelope: self.clone(),
-                loc,
-                slot,
-                plain,
-            },
-            EncodeState::step,
-        )
-        .boxed()
-    }
-
     /// The context of a message written to `loc`. Fails on reserved caller
     /// keys, before any I/O.
     fn context<K, V>(
@@ -281,7 +237,7 @@ impl Envelope {
         K: AsRef<str> + Into<String>,
         V: Into<String>,
     {
-        self.context_bound(self.cfg.bind_object_key.then(|| loc.bound_key()), ctx)
+        self.context_bound(self.bound_key(loc), ctx)
     }
 
     /// Like [`Self::context`] with the `osc:key` binding given explicitly.
@@ -405,9 +361,9 @@ impl sealed::CodecImpl for Envelope {
     /// destination. The header is never re-wrapped or byte-copied: it binds the
     /// object name, and a second header tag under the same data key and message
     /// ID would reuse a GCM nonce. The new header's caller context comes from
-    /// the source header once its tag and binding verified, and a bad source
-    /// fails the stream before the upload commits. Onto itself, it does
-    /// nothing.
+    /// the source header once its tag and binding verified; a bad header fails
+    /// before the upload starts, a bad frame before it commits. Onto itself, it
+    /// does nothing.
     async fn copy(&self, src: &Resolved, dst: &Resolved, how: Transfer) -> Result<()> {
         let delete_source = matches!(how, Transfer::Move);
         let in_place = same_object(src, dst).await;
@@ -416,21 +372,18 @@ impl sealed::CodecImpl for Envelope {
             return Ok(());
         }
         self.check_frame_length()?;
-        EncryptionContext::validate(
-            self.cfg.bind_object_key.then(|| dst.loc.bound_key()),
-            std::iter::empty::<(&str, &str)>(),
-        )
-        .map_err(|e| write_err(&e))?;
+        EncryptionContext::validate(self.bound_key(&dst.loc), std::iter::empty::<(&str, &str)>())
+            .map_err(|e| write_err(&e))?;
         let got = src.backend.store().get(&src.loc.path).await?;
         let (read, _, body) = into_parts(got);
-        let slot = Arc::new(OnceLock::new());
-        let plain = self.decode_stream(
+        let mut source = self.decoder(
             src.loc.url.clone(),
             body,
-            self.bound_key(&src.loc),
-            Some(OnHeader::Fill(Arc::clone(&slot))),
+            self.bound_key(&src.loc).map(str::to_owned),
+            CallerContext::new(),
         );
-        let upload = self.encode_deferred(dst.loc.clone(), slot, plain);
+        let caller = caller_context(source.open().await?);
+        let upload = self.encode_with(self.context(&dst.loc, caller)?, source.into_stream());
         let mut options =
             UploadOptions::copying_from(src.backend.as_ref(), &src.loc.path, read.size);
         options.move_source = delete_source;

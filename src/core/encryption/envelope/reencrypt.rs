@@ -5,10 +5,9 @@ use std::ops::ControlFlow;
 use object_store::{GetOptions, ObjectStore, UpdateVersion};
 
 use super::probe::StoredHeader;
-use super::stream::OnHeader;
 use super::{Envelope, caller_pairs, read_err};
 use crate::backend::body_stream;
-use crate::codec::{Location, Resolved};
+use crate::codec::{CallerContext, Location, Resolved};
 use crate::encryption::context::KEY_OBJECT;
 use crate::encryption::header::Header;
 use crate::encryption::keys::KeyError;
@@ -90,13 +89,17 @@ impl Envelope {
             Err(e) => return Err(e.into()),
         };
         let size = got.meta.size;
-        let plain = self.decode_stream(
+        let mut plain = self.decoder(
             r.loc.url.clone(),
             body_stream(got),
             binding,
-            Some(OnHeader::Expect(stored.header)),
+            CallerContext::new(),
         );
-        let upload = self.encode_with(context, plain);
+        // The body must be the message whose header was screened.
+        if plain.open().await? != stored.header {
+            return Ok(Reencrypted::Changed);
+        }
+        let upload = self.encode_with(context, plain.into_stream());
         let options = UploadOptions {
             if_unchanged: Some(version),
             ..UploadOptions::copying_from(r.backend.as_ref(), &r.loc.path, size)

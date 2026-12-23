@@ -473,17 +473,6 @@ impl Decryptor {
         self.ready.pop_front()
     }
 
-    /// The parsed header, once available.
-    ///
-    /// The header (context, `osc:key`, EDKs) is unauthenticated until a data
-    /// key has been accepted by `set_data_key` or
-    /// [`Self::unwrap_with`]: use it only to select a key, never as trusted
-    /// data.
-    #[must_use]
-    pub const fn header(&self) -> Option<&Header> {
-        self.header.as_ref()
-    }
-
     /// Takes the parsed header after its data key has been accepted.
     pub(crate) const fn take_authenticated_header(&mut self) -> Option<Header> {
         match self.state {

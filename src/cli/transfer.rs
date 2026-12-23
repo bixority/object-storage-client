@@ -283,11 +283,23 @@ struct Target {
 /// Only a regular file (or absent path) can be replaced atomically; it gets a
 /// temp file next to it. A FIFO, device or `/dev/fd/N` is written through. A
 /// symlink is followed, so the temp file and the rename target are the link's
-/// target.
+/// target. A link whose target does not exist is refused and stays.
 async fn open_target(dst: &Path) -> std::io::Result<Target> {
     let dst = dst.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let meta = fs::metadata(&dst).ok();
+        let meta = match fs::metadata(&dst) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if dst.is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "it is a symbolic link whose target does not exist",
+                    ));
+                }
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let direct = meta.as_ref().is_some_and(|m| !m.is_file());
         let dst = if meta.is_some() {
             fs::canonicalize(&dst)?

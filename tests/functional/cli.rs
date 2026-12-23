@@ -1229,6 +1229,25 @@ async fn get_follows_a_symlink_destination() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn get_refuses_a_symlink_without_a_target() {
+    let w = tempdir().expect("work");
+    let store = tempdir().expect("store");
+    std::fs::write(store.path().join("obj"), b"payload").expect("obj");
+    let url = format!("file://{}/obj", store.path().display());
+    // The second link points to itself: looking at it fails another way.
+    for (name, target) in [("dangling", "missing"), ("loop", "loop")] {
+        let link = w.path().join(name);
+        std::os::unix::fs::symlink(w.path().join(target), &link).expect("symlink");
+        assert!(osc(&["get", &url, s(&link)]).await.is_err(), "{name}");
+        let kept = std::fs::read_link(&link).expect("still a link");
+        assert_eq!(kept, w.path().join(target));
+        assert_eq!(names(w.path()), [name]);
+        std::fs::remove_file(&link).expect("remove");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn get_writes_through_a_fifo() {
     use std::os::unix::fs::FileTypeExt;
     let w = tempdir().expect("work");

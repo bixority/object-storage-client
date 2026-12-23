@@ -35,7 +35,7 @@ the crate, so CPU tuning (for example `-C target-cpu=native`) belongs in
 | `gcs` (default)        | The `gs://` and `gcs://` backend (`object_store/gcp`)            |
 | `azure` (default)      | The `az://`, `wasb(s)://` and `abfs(s)://` backend (`object_store/azure`) |
 | `http` (default)       | The `http://` and `https://` backend (`object_store/http`)       |
-| `aws-profile` (default)| SSO and `credential_process` for named AWS profiles (`aws-config/sso` and `aws-config/credentials-process`) |
+| `aws-profile` (default)| Named AWS profiles (`Client::with_s3_profile`), SSO and `credential_process` included, with `aws-config`, `aws-runtime` and `aws-types` |
 | `gui`                  | The `osc-gui` binary; implies `cli` and `encryption`             |
 | `python`               | The pyo3 bindings, built by maturin; implies every backend       |
 | `fuzzing`              | Exposes `encryption::fuzzing` entry points for the `fuzz/` crate |

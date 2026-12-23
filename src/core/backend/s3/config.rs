@@ -1,4 +1,3 @@
-use super::super::aws_profile;
 use super::super::{AwsProfile, BucketClient, Shared, Transport, Vars, flag, parse_bool};
 use super::{
     AddressingStyle, ENCRYPTION_KEYS, Error, ObjectStore, PROFILE_ENDPOINT_REFUSED, Policy, Result,
@@ -245,7 +244,7 @@ impl S3Backend {
     fn variable_region(vars: &Vars) -> Option<String> {
         vars.get("S3_REGION")
             .filter(|v| !v.is_empty())
-            .or_else(|| aws_profile::env_region(vars))
+            .or_else(|| vars.aws_region())
     }
 
     /// Whether the environment provides any credential source other than the

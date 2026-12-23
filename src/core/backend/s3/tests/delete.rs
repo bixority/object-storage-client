@@ -197,7 +197,7 @@ async fn a_delete_without_an_etag_is_plain() {
 
 /// A failed credential lookup is not a request without an answer: the helper
 /// runs once, and the call fails without the retry pauses.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "aws-profile"))]
 #[tokio::test]
 async fn a_failing_credential_helper_is_asked_once() {
     let log = tempfile::NamedTempFile::new().expect("log");

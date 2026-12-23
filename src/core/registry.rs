@@ -225,6 +225,7 @@ impl StoreRegistry {
 
     /// A new, empty registry with this registry's configuration whose S3
     /// backends take their credentials from the AWS profile `profile`.
+    #[cfg(any(feature = "aws-profile", test))]
     pub fn with_profile(&self, profile: String) -> Self {
         Self {
             profile: Some(Arc::new(AwsProfile::new(profile, &self.vars))),

@@ -104,14 +104,6 @@ pub fn files_at(config: Option<&Path>, credentials: Option<&Path>) -> EnvConfigF
     builder.build()
 }
 
-/// `AWS_REGION`, then `AWS_DEFAULT_REGION`; empty values are ignored. This is
-/// the AWS-only region, the one `STS` is called in.
-pub fn env_region(vars: &Vars) -> Option<String> {
-    ["AWS_REGION", "AWS_DEFAULT_REGION"]
-        .into_iter()
-        .find_map(|key| vars.get(key).filter(|v| !v.is_empty()))
-}
-
 /// A resolved credential and when it stops being usable.
 #[derive(Clone)]
 struct Cached {
@@ -449,7 +441,7 @@ impl AwsProfile {
     /// The profile `name`, with its files and STS region taken from `vars`.
     /// Does no I/O.
     pub fn new(name: String, vars: &Vars) -> Self {
-        let env_region = env_region(vars);
+        let env_region = vars.aws_region();
         let ignore_endpoints = flag(vars.get("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"));
         Self {
             credentials: Arc::new(ProfileCredentials::new(name, env_region, files(vars))),

@@ -204,8 +204,9 @@ The `encryption`, `cli`, `s3`, `gcs`, `azure`, `http` and `aws-profile` features
 are on by default. A library that does not need the CLI can drop `clap` and
 `tokio-util`, and one that uses a single backend can leave the others out (a URL
 of a backend that is not built fails with an error naming the missing feature).
-`aws-profile` adds SSO and `credential_process` for named AWS profiles. S3-only,
-with SSO profiles:
+`aws-profile` adds named AWS profiles (`with_s3_profile`), SSO and
+`credential_process` included, and the AWS SDK that resolves them; every other
+credential source works without it. S3-only, with profiles:
 
 ```toml
 object-storage-client = { version = "0.4", registry = "bixority", default-features = false, features = ["encryption", "s3", "aws-profile"] }

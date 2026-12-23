@@ -1,5 +1,16 @@
 # Upgrading
 
+## From 0.5 to 0.6
+
+### Cargo features
+
+- `Client::with_s3_profile`, and the AWS SDK it needs, are built only with the
+  feature `aws-profile`. It stays on by default, and `cli` and `python` imply
+  it, so only a build with `default-features = false` changes. Before, such a
+  build had the function for profiles with static keys or an assumed role; name
+  the feature to keep it: `features = ["s3", "aws-profile"]`. No other source of
+  credentials needs the feature.
+
 ## From 0.4.12 to 0.4.13
 
 ### Cargo features

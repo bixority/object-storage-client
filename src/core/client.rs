@@ -597,6 +597,7 @@ impl Client<Plain> {
     ///
     /// [`Error::InvalidInput`] when the profile name is empty or only
     /// whitespace.
+    #[cfg(any(feature = "aws-profile", test))]
     pub fn with_s3_profile(&self, profile: impl Into<String>) -> Result<Self> {
         let profile = profile.into();
         if profile.trim().is_empty() {
@@ -618,7 +619,7 @@ impl Client<Plain> {
     ///
     /// For writes that must outlive a restart of the store. A request is not
     /// signed again for a retry, so keep the window below 5 minutes. Like
-    /// [`Self::with_s3_profile`] the result has its own store registry and
+    /// `with_s3_profile` the result has its own store registry and
     /// keeps this client's configuration source; it keeps the profile too.
     #[must_use]
     pub fn with_retry_window(&self, window: Duration) -> Self {

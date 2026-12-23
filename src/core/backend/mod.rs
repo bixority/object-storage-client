@@ -12,6 +12,10 @@
 //! carries — is constructed once and reused across calls rather than rebuilt on
 //! every request.
 
+#[cfg(any(feature = "aws-profile", test))]
+mod aws_profile;
+#[cfg(not(any(feature = "aws-profile", test)))]
+#[path = "no_aws_profile.rs"]
 mod aws_profile;
 #[cfg(feature = "azure")]
 mod azure;
@@ -148,6 +152,7 @@ impl Shared {
     }
 
     /// The same settings with nothing cached.
+    #[cfg(any(feature = "aws-profile", test))]
     pub fn renewed(&self) -> Self {
         Self {
             retry: self.retry.clone(),

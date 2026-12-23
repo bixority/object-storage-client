@@ -51,6 +51,14 @@ impl Vars {
         }
     }
 
+    /// `AWS_REGION`, then `AWS_DEFAULT_REGION`; empty values are ignored. This is
+    /// the AWS-only region, the one `STS` is called in.
+    pub fn aws_region(&self) -> Option<String> {
+        ["AWS_REGION", "AWS_DEFAULT_REGION"]
+            .into_iter()
+            .find_map(|key| self.get(key).filter(|v| !v.is_empty()))
+    }
+
     /// Whether `key` is set to a value the builders read (Unicode, for the environment).
     pub(super) fn contains(&self, key: &str) -> bool {
         match self {

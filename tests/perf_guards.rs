@@ -75,6 +75,9 @@ fn fixture(len: usize) -> Fixture {
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        // A busy machine starts a thread more for a blocking call when the last one
+        // is not idle yet, and each start allocates: the counts would vary.
+        .max_blocking_threads(1)
         .enable_all()
         .build()
         .expect("runtime")
@@ -309,25 +312,26 @@ fn many_small_objects_cost_a_bounded_number_of_allocations() {
     });
 }
 
-/// An S3 client for a stub that answers every request with an empty 200, on a
-/// thread of its own and with one buffer, so it adds nothing to the counters.
+/// An S3 client for a stub that answers every request with an empty 200, on
+/// threads of its own and with buffers on their stacks, so it adds next to
+/// nothing to the counters. One thread per connection: on a busy machine the
+/// client opens a second one before the first is idle again.
 fn s3_sink() -> ObjectStorageClient {
     use std::io::{Read as _, Write as _};
     const ANSWER: &[u8] = b"HTTP/1.1 200 OK\r\nETag: \"x\"\r\nContent-Length: 0\r\n\r\n";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
-        let mut buf = vec![0_u8; MIB];
         for mut socket in listener.incoming().flatten() {
-            let mut len = 0;
-            while let Ok(n @ 1..) = socket.read(&mut buf[len..]) {
-                len += n;
-                // The objects of the guard end in the byte no head contains.
-                if buf[len - 1] == 0 {
-                    len = 0;
-                    let _ = socket.write_all(ANSWER);
+            std::thread::spawn(move || {
+                let mut buf = [0_u8; 16 * 1024];
+                while let Ok(n @ 1..) = socket.read(&mut buf) {
+                    // The objects of the guard end in the byte no head contains.
+                    if buf[n - 1] == 0 {
+                        let _ = socket.write_all(ANSWER);
+                    }
                 }
-            }
+            });
         }
     });
     ObjectStorageClient::with_vars(std::collections::HashMap::from([

@@ -19,6 +19,7 @@ use object_store::client::{
     ReqwestConnector,
 };
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -32,7 +33,7 @@ const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(5);
 /// How many clients a [`ClientCache`] keeps. A registry needs a handful (the
 /// data, STS and metadata clients of each provider); at the cap the cache is
 /// emptied, and later stores build theirs again.
-pub(super) const MAX_SHARED_CLIENTS: usize = 32;
+const MAX_SHARED_CLIENTS: usize = 32;
 
 /// Wraps `C` so that its responses are bounded; see the module documentation.
 #[derive(Debug)]
@@ -98,25 +99,31 @@ pub struct SharedConnector<C = ReqwestConnector> {
 
 impl<C: HttpConnector> HttpConnector for SharedConnector<C> {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let key = format!("{options:?}");
-        let lock = || {
-            self.cache
-                .clients
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        if let Some(client) = lock().get(&key) {
-            return Ok(client.clone());
-        }
-        // Built outside the lock: it reads the CA store. A racing build is
-        // dropped and both callers get the first one stored.
-        let client = self.inner.connect(options)?;
-        let mut clients = lock();
-        if clients.len() >= MAX_SHARED_CLIENTS && !clients.contains_key(&key) {
-            clients.clear();
-        }
-        Ok(clients.entry(key).or_insert(client).clone())
+        cached(&self.cache.clients, &format!("{options:?}"), || {
+            self.inner.connect(options)
+        })
     }
+}
+
+/// The client under `key` in `cache`, built with `build` when there is none.
+/// It is built outside the lock, because that reads the CA store: a racing
+/// build is dropped and both callers get the first one stored.
+pub(super) fn cached<K: Eq + Hash + Clone, V: Clone, E>(
+    cache: &Mutex<HashMap<K, V>>,
+    key: &K,
+    build: impl FnOnce() -> Result<V, E>,
+) -> Result<V, E> {
+    let lock = || cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let found = lock().get(key).cloned();
+    if let Some(client) = found {
+        return Ok(client);
+    }
+    let client = build()?;
+    let mut clients = lock();
+    if clients.len() >= MAX_SHARED_CLIENTS && !clients.contains_key(key) {
+        clients.clear();
+    }
+    Ok(clients.entry(key.clone()).or_insert(client).clone())
 }
 
 #[derive(Debug)]

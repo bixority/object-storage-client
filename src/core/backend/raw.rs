@@ -2,12 +2,12 @@
 //! requests sent through it (retries, error bodies, response documents).
 
 use super::Vars;
-use super::connector::{ClientCache, MAX_SHARED_CLIENTS};
+use super::connector::{ClientCache, cached};
 use crate::error::{Error, Result};
 use object_store::ClientConfigKey;
 use object_store::client::HttpRequest;
 use std::fmt::Write as _;
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Interpret the HTTP response of a direct bucket / container existence probe,
@@ -458,28 +458,9 @@ impl BucketClient {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
-        let lock = || {
-            self.cache
-                .bucket
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
-        let cached = lock().get(&self.transport).cloned();
-        let client = if let Some(client) = cached {
-            client
-        } else {
-            // Built outside the lock: it reads the CA store. A racing build is
-            // dropped and both callers get the first one stored.
-            let client = self.transport.client()?;
-            let mut clients = lock();
-            if clients.len() >= MAX_SHARED_CLIENTS && !clients.contains_key(&self.transport) {
-                clients.clear();
-            }
-            clients
-                .entry(self.transport.clone())
-                .or_insert(client)
-                .clone()
-        };
+        let client = cached(&self.cache.bucket, &self.transport, || {
+            self.transport.client()
+        })?;
         // A racing builder simply loses; `OnceLock::get_or_try_init` is unstable.
         Ok(self.client.get_or_init(|| client))
     }

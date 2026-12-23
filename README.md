@@ -195,7 +195,7 @@ export CARGO_REGISTRIES_BIXORITY_INDEX="sparse+https://codeberg.org/api/packages
 
 ```toml
 [dependencies]
-object-storage-client = { version = "0.4", registry = "bixority" }
+object-storage-client = { version = "0.6", registry = "bixority" }
 # or: object-storage-client = { git = "https://codeberg.org/bixority/object-storage-client" }
 tokio = { version = "1", features = ["full"] }
 ```
@@ -209,7 +209,7 @@ of a backend that is not built fails with an error naming the missing feature).
 credential source works without it. S3-only, with profiles:
 
 ```toml
-object-storage-client = { version = "0.4", registry = "bixority", default-features = false, features = ["encryption", "s3", "aws-profile"] }
+object-storage-client = { version = "0.6", registry = "bixority", default-features = false, features = ["encryption", "s3", "aws-profile"] }
 ```
 
 ```rust

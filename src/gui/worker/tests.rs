@@ -672,43 +672,25 @@ async fn make_folder_creates_nested_and_reports_an_existing_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn make_folder_through_a_file_fails() {
+async fn make_folder_through_or_onto_a_file_fails() {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("f"), b"x").expect("write");
-    let url = dir_url(&dir.path().join("f/sub"));
-    let (mut handle, _) = start();
-    send(
-        &handle,
-        Command::MakeFolder {
-            side: Side::Left,
-            dir: loc(&url),
-        },
-    )
-    .await;
-    let Event::FolderMade { result, .. } = next(&mut handle).await else {
-        panic!("expected FolderMade");
-    };
-    assert!(result.is_err(), "{result:?}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn make_folder_onto_a_file_is_an_error_not_an_existing_folder() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("f"), b"x").expect("write");
-    let url = dir_url(&dir.path().join("f"));
-    let (mut handle, _) = start();
-    send(
-        &handle,
-        Command::MakeFolder {
-            side: Side::Left,
-            dir: loc(&url),
-        },
-    )
-    .await;
-    let Event::FolderMade { result, .. } = next(&mut handle).await else {
-        panic!("expected FolderMade");
-    };
-    assert!(result.is_err(), "{result:?}");
+    for path in ["f/sub", "f"] {
+        let url = dir_url(&dir.path().join(path));
+        let (mut handle, _) = start();
+        send(
+            &handle,
+            Command::MakeFolder {
+                side: Side::Left,
+                dir: loc(&url),
+            },
+        )
+        .await;
+        let Event::FolderMade { result, .. } = next(&mut handle).await else {
+            panic!("expected FolderMade");
+        };
+        assert!(result.is_err(), "{path}: {result:?}");
+    }
 }
 
 #[test]

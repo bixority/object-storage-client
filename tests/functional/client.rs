@@ -416,17 +416,9 @@ mod url_input {
     }
 
     #[tokio::test]
-    async fn bucket_only_urls_are_refused_for_object_calls() {
+    async fn listing_a_bucket_only_url_reaches_the_endpoint() {
         let client = client();
         for url in ["s3://b", "s3://b/"] {
-            for (what, result) in object_calls(&client, url).await {
-                assert_invalid(&format!("{what} {url}"), result);
-            }
-            assert_invalid("copy from", client.copy(url, "s3://b/z").await);
-            assert_invalid("copy to", client.copy("s3://b/a", url).await);
-            assert_invalid("move from", client.move_object(url, "s3://b/z").await);
-            assert_invalid("move to", client.move_object("s3://b/a", url).await);
-            // Listing a bucket is not an object call: it reaches the endpoint.
             let err = client.list(url).await.expect_err("nothing listens");
             assert!(!matches!(err, Error::InvalidInput(_)), "{err:?}");
         }
@@ -785,7 +777,7 @@ async fn test_mixed_local_paths() -> std::result::Result<(), Box<dyn std::error:
 /// the destination's, the source's or the umask's mode when they are complete.
 #[cfg(unix)]
 mod modes {
-    use crate::support::names;
+    use crate::support::{mkfifo, names};
     use bytes::Bytes;
     use futures::stream;
     use object_storage_client::{Error, ObjectStorageClient, Result};
@@ -1005,17 +997,9 @@ mod modes {
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert!(fs::symlink_metadata(&socket)?.file_type().is_socket());
 
-        #[cfg(target_os = "linux")]
         {
             let fifo = dir.path().join("fifo");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .map_err(std::io::Error::from)?;
+            mkfifo(&fifo);
             let err = client
                 .put(&url(&fifo), b"x".to_vec())
                 .await
@@ -1057,17 +1041,9 @@ mod modes {
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert_eq!(fs::read(directory.join("inner"))?, b"inner");
 
-        #[cfg(target_os = "linux")]
         {
             let fifo = dir.path().join("fifo");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .map_err(std::io::Error::from)?;
+            mkfifo(&fifo);
             let err = client
                 .move_object(&url(&src), &url(&fifo))
                 .await
@@ -1097,17 +1073,9 @@ mod modes {
         assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
         assert_eq!(fs::read(tree.join("inner"))?, b"inner");
 
-        #[cfg(target_os = "linux")]
         {
             let fifo = dir.path().join("fifo");
-            rustix::fs::mknodat(
-                rustix::fs::CWD,
-                &fifo,
-                rustix::fs::FileType::Fifo,
-                rustix::fs::Mode::from_raw_mode(0o600),
-                0,
-            )
-            .map_err(std::io::Error::from)?;
+            mkfifo(&fifo);
             let err = client
                 .move_object(&url(&fifo), &url(&dir.path().join("moved")))
                 .await

@@ -1,6 +1,8 @@
 //! Functional tests of the `osc` CLI over `file://` stores.
 
 use crate::support::Osc;
+#[cfg(unix)]
+use crate::support::mkfifo;
 use crate::support::mock::{Mock, Response};
 use crate::support::{names, pattern};
 use chrono::NaiveDate;
@@ -1152,38 +1154,22 @@ fn status_configured_checks_the_configured_source() {
 fn keyring_files_with_open_permissions_are_refused() {
     use std::os::unix::fs::PermissionsExt;
     let Setup { ring, id, .. } = setup();
+    let status = || {
+        let args = ["keyring", "status", "--configured", "--keyring", s(&ring)];
+        osc_run(
+            &[&args[..], &["--max-age-days", "100000"]].concat(),
+            None,
+            &[],
+        )
+    };
     std::fs::set_permissions(&*ring, std::fs::Permissions::from_mode(0o644)).expect("chmod");
-    let out = osc_run(
-        &[
-            "keyring",
-            "status",
-            "--configured",
-            "--keyring",
-            s(&ring),
-            "--max-age-days",
-            "100000",
-        ],
-        None,
-        &[],
-    );
+    let out = status();
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("has mode 644"), "{}", stderr(&out));
     assert!(!stdout(&out).contains(&id));
     // Group read is fine.
     std::fs::set_permissions(&*ring, std::fs::Permissions::from_mode(0o640)).expect("chmod");
-    let out = osc_run(
-        &[
-            "keyring",
-            "status",
-            "--configured",
-            "--keyring",
-            s(&ring),
-            "--max-age-days",
-            "100000",
-        ],
-        None,
-        &[],
-    );
+    let out = status();
     assert!(out.status.success(), "{}", stderr(&out));
 }
 
@@ -1250,13 +1236,7 @@ async fn get_writes_through_a_fifo() {
     std::fs::write(store.path().join("obj"), b"payload").expect("obj");
     let url = format!("file://{}/obj", store.path().display());
     let fifo = w.path().join("pipe");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo")
-            .success()
-    );
+    mkfifo(&fifo);
     let reader = {
         let fifo = fifo.clone();
         std::thread::spawn(move || std::fs::read(fifo).expect("read fifo"))
@@ -1682,8 +1662,7 @@ fn interrupted_put_removes_the_staging_file_on_sigint() {
     let src_dir = tempdir().expect("src");
     let store = tempdir().expect("store");
     let fifo = src_dir.path().join("big");
-    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
-    assert!(status.success());
+    mkfifo(&fifo);
     let url = format!("file://{}/big", store.path().display());
 
     let mut osc = Osc::new();
@@ -1731,8 +1710,7 @@ fn sigint_interrupts_a_get_blocked_opening_a_fifo() {
     std::fs::write(store.path().join("obj"), b"data").expect("obj");
     let out = tempdir().expect("out");
     let fifo = out.path().join("fifo");
-    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
-    assert!(status.success());
+    mkfifo(&fifo);
     let url = format!("file://{}/obj", store.path().display());
 
     let mut osc = Osc::new();

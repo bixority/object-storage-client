@@ -25,6 +25,14 @@ pub fn config_for(text: &str) -> object_storage_client::encryption::EncryptionCo
     EncryptionConfig::new(std::sync::Arc::new(Keyring::parse(text).expect("parse")))
 }
 
+/// Creates a FIFO at `path` with the `mkfifo` command: rustix's `mknodat` is
+/// compiled out on macOS.
+#[cfg(unix)]
+pub fn mkfifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(status.expect("mkfifo").success());
+}
+
 /// Sorted names of the entries of `dir`.
 pub fn names(dir: &Path) -> Vec<String> {
     let mut all: Vec<String> = std::fs::read_dir(dir)

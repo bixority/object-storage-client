@@ -5,7 +5,7 @@ use bytes::{Bytes, BytesMut};
 use proptest::prelude::*;
 
 use super::context::{CallerContext, EncryptionContext};
-use super::fixtures::{dek, drive, drive_whole, edk, encrypt, encrypt_with, plain, small_limits};
+use super::fixtures::{dek, drive, edk, encrypt, encrypt_with, plain, small_limits};
 use super::frame::{Decryptor, Encryptor, FrameLayout, Progress, encrypt_full_final};
 use super::header::{DecodeLimits, FormatError};
 use super::suite::DecryptError;
@@ -33,16 +33,13 @@ fn run(
 /// original plaintext was ever yielded.
 #[track_caller]
 fn assert_rejected(msg: &[u8], original: &[u8], limits: &DecodeLimits, what: &str) {
-    for piece in [0, 1] {
+    for piece in [0, 1, 5] {
         let (out, r) = run(msg, piece, 0x42, limits.clone());
         assert!(r.is_err(), "{what}: accepted (piece {piece})");
         assert!(
             original.starts_with(&out),
             "{what}: yielded unverified bytes (piece {piece})"
         );
-    }
-    for piece in [0, 1, 5] {
-        assert_same_outcome(msg, piece, 0x42, limits, what);
     }
 }
 
@@ -120,6 +117,11 @@ fn appended_byte_is_rejected() {
     assert!(data.starts_with(&out), "only genuine bytes may be yielded");
     let (_, r) = run(&msg, 1, 0x42, small_limits());
     assert!(matches!(r, Err(DecryptError::TrailingBytes)));
+    // Nor a second whole message.
+    msg.pop();
+    let twice = msg.repeat(2);
+    let (_, r) = run(&twice, 0, 0x42, small_limits());
+    assert!(matches!(r, Err(DecryptError::TrailingBytes)));
 }
 
 #[test]
@@ -184,16 +186,13 @@ fn swapping_headers_between_two_messages_is_rejected() {
         swapped.extend_from_slice(&ma[ha..]);
         // Decrypting with A's key: B's header fails the commitment/tag, or
         // (same key, other ID) the frames fail.
-        for (key, piece) in [ka, kb].into_iter().flat_map(|k| [(k, 0), (k, 1)]) {
+        for (key, piece) in [ka, kb].into_iter().flat_map(|k| [(k, 0), (k, 1), (k, 5)]) {
             let (out, r) = run(&swapped, piece, key, small_limits());
             assert!(
                 r.is_err(),
                 "swapped header accepted ({ka:#x},{ida},{kb:#x},{idb}, piece {piece})"
             );
             assert_eq!(out, Vec::<u8>::new(), "piece {piece}");
-            for p in [0, 1, 5] {
-                assert_same_outcome(&swapped, p, key, &small_limits(), "swapped header");
-            }
         }
     }
 }
@@ -357,128 +356,9 @@ proptest! {
     }
 }
 
-/// Decrypts and collects `msg`, feeding `piece` bytes at a time.
-fn run_whole(msg: &[u8], piece: usize, limits: DecodeLimits) -> Result<Vec<u8>, DecryptError> {
-    run_whole_keyed(msg, piece, limits, 0x42)
-}
-
-fn run_whole_keyed(
-    msg: &[u8],
-    piece: usize,
-    limits: DecodeLimits,
-    key: u8,
-) -> Result<Vec<u8>, DecryptError> {
-    drive_whole(
-        Decryptor::new(limits, None),
-        msg,
-        || piece,
-        |d| d.set_data_key(&dek(key)),
-    )
-    .map(|b| b.to_vec())
-}
-
-/// The whole-object path must accept and reject exactly what the streaming
-/// one does, with the same error, and release the same plaintext.
-#[track_caller]
-fn assert_same_outcome(msg: &[u8], piece: usize, key: u8, limits: &DecodeLimits, what: &str) {
-    let piece = if piece == 0 { usize::MAX } else { piece };
-    let (out, streamed) = run(msg, piece, key, limits.clone());
-    let whole = run_whole_keyed(msg, piece, limits.clone(), key);
-    match (streamed, whole) {
-        (Ok(()), Ok(got)) => assert_eq!(got, out, "{what}"),
-        (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "{what}"),
-        (a, b) => panic!(
-            "{what}: streaming {a:?} but whole-object {:?}",
-            b.map(|v| v.len())
-        ),
-    }
-}
-
-#[test]
-fn whole_object_decrypt_agrees_with_streaming_on_every_bit_flip() {
-    let data = plain(3 * 64 - 5, 0);
-    let (msg, _) = encrypt(&data, 64);
-    let limits = small_limits();
-    assert_eq!(
-        run_whole(&msg, usize::MAX, limits.clone()).expect("clean"),
-        data
-    );
-    for piece in [0, 1, 5] {
-        assert_same_outcome(&msg, piece, 0x42, &limits, "clean");
-        for at in 0..msg.len() {
-            for bit in 0..8 {
-                let mut m = msg.clone();
-                m[at] ^= 1 << bit;
-                assert_same_outcome(
-                    &m,
-                    piece,
-                    0x42,
-                    &limits,
-                    &format!("flip {at}/{bit} piece {piece}"),
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn whole_object_decrypt_rejects_every_truncation() {
-    let data = plain(1024, 0);
-    let (msg, _) = encrypt(&data, 128);
-    let limits = small_limits();
-    for cut in 0..msg.len() {
-        assert!(
-            run_whole(&msg[..cut], usize::MAX, limits.clone()).is_err(),
-            "cut at {cut} accepted"
-        );
-        assert_same_outcome(&msg[..cut], 0, 0x42, &limits, &format!("cut {cut}"));
-    }
-}
-
-#[test]
-fn whole_object_decrypt_rejects_trailing_bytes_and_a_missing_final_frame() {
-    let f = 64usize;
-    let data = plain(3 * f + 1, 0);
-    let (mut msg, hl) = encrypt(&data, f as u32);
-    let limits = small_limits();
-    let stride = f + TAG_AND_PREFIX;
-    // The last full frame without the final one.
-    let r = run_whole(&msg[..hl + 3 * stride], usize::MAX, limits.clone());
-    assert!(matches!(r, Err(DecryptError::MissingFinalFrame)), "{r:?}");
-    msg.push(0);
-    for piece in [usize::MAX, 1] {
-        let r = run_whole(&msg, piece, limits.clone());
-        assert!(matches!(r, Err(DecryptError::TrailingBytes)), "{r:?}");
-    }
-    // Nor a second whole message appended.
-    let (again, _) = encrypt(&data, f as u32);
-    let mut twice = again.clone();
-    twice.extend_from_slice(&again);
-    assert!(run_whole(&twice, usize::MAX, limits).is_err());
-}
-
-#[test]
-fn whole_object_decrypt_handles_empty_and_exact_multiples() {
-    let limits = small_limits();
-    for n in [0usize, 1, 63, 64, 65, 128, 192] {
-        let data = plain(n, 3);
-        let (msg, _) = encrypt(&data, 64);
-        assert_eq!(
-            run_whole(&msg, usize::MAX, limits.clone()).expect("whole"),
-            data,
-            "{n}"
-        );
-        assert_eq!(
-            run_whole(&msg, 7, limits.clone()).expect("pieces"),
-            data,
-            "{n}"
-        );
-    }
-}
-
-/// The first error of a whole-object decryptor fed `msg` in `piece`-byte
+/// The first error of a decryptor fed `msg` in `piece`-byte
 /// pieces, with the number of bytes fed when it arrived.
-fn first_whole_error(msg: &[u8], piece: usize) -> (DecryptError, usize) {
+fn first_error(msg: &[u8], piece: usize) -> (DecryptError, usize) {
     let mut d = Decryptor::new(small_limits(), None);
     let mut fed = 0;
     for chunk in msg.chunks(piece) {
@@ -498,7 +378,7 @@ fn first_whole_error(msg: &[u8], piece: usize) -> (DecryptError, usize) {
 }
 
 #[test]
-fn whole_object_rejects_a_bad_frame_before_buffering_the_rest() {
+fn a_bad_frame_is_rejected_before_the_rest_is_buffered() {
     let f = 64usize;
     let (msg, hl) = encrypt(&plain(3 * f + 1, 0), f as u32);
     let stride = f + TAG_AND_PREFIX;
@@ -506,7 +386,7 @@ fn whole_object_rejects_a_bad_frame_before_buffering_the_rest() {
     let mut m = msg[..hl + stride].to_vec();
     m[hl + 20] ^= 1;
     m.resize(m.len() + (1 << 20), 0xA5);
-    let (e, fed) = first_whole_error(&m, 1024);
+    let (e, fed) = first_error(&m, 1024);
     assert!(matches!(e, DecryptError::FrameAuth { seq: 1 }), "{e:?}");
     assert!(
         fed <= hl + stride + 1024,
@@ -515,11 +395,11 @@ fn whole_object_rejects_a_bad_frame_before_buffering_the_rest() {
 }
 
 #[test]
-fn whole_object_rejects_bytes_after_the_final_frame_at_once() {
+fn bytes_after_the_final_frame_are_rejected_at_once() {
     let (msg, _) = encrypt(&plain(3 * 64 + 1, 0), 64);
     let mut m = msg.clone();
     m.resize(m.len() + (1 << 20), 0xA5);
-    let (e, fed) = first_whole_error(&m, 1024);
+    let (e, fed) = first_error(&m, 1024);
     assert!(matches!(e, DecryptError::TrailingBytes), "{e:?}");
     assert!(fed <= msg.len() + 1024, "{fed} bytes fed before the error");
 }

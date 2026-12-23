@@ -57,19 +57,6 @@ pub fn drive(
     (out, d.finish())
 }
 
-/// Collects verified frames from the streaming decryptor into whole bytes.
-/// Plaintext is returned only when every feed, key and final-frame check passes.
-#[cfg(test)]
-pub fn drive_whole(
-    d: Decryptor,
-    msg: &[u8],
-    piece: impl FnMut() -> usize,
-    key: impl FnMut(&mut Decryptor) -> Result<Progress, DecryptError>,
-) -> Result<Bytes, DecryptError> {
-    let (out, result) = drive(d, msg, piece, key);
-    result.map(|()| Bytes::from(out))
-}
-
 #[cfg(test)]
 pub use test_only::*;
 

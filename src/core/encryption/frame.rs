@@ -139,8 +139,7 @@ impl FrameCipher {
     /// length, IV, tag) and opens it in place; its plaintext is then
     /// `buf[prefix..prefix + content_len]`. `None` when `buf` holds less than a
     /// whole frame. The sequence number advances after a verified regular
-    /// frame. The one copy of these checks, for the streaming and the
-    /// whole-object paths alike.
+    /// frame. The one copy of these checks.
     fn open(&mut self, buf: &mut [u8]) -> Result<Option<Opened>, DecryptError> {
         let Some(first) = buf.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)) else {
             return Ok(None);

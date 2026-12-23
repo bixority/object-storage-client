@@ -1890,6 +1890,49 @@ async fn an_object_replaced_at_each_step_of_a_single_put_is_changed() {
     }
 }
 
+/// The body read is another genuine message than the header screened, under
+/// the same e-tag: nothing is written.
+#[tokio::test]
+async fn a_body_with_another_header_than_the_one_screened_is_changed() {
+    let (old, env) = rotated();
+    let store = Arc::new(TestStore {
+        full: Some(InMemory::new()),
+        ..TestStore::default()
+    });
+    let at = resolved("bucket", "dir/obj", store.clone(), false);
+    let screened = seal_with(&old, &at, b"payload").await;
+    let other = old
+        .encode(&at.loc, &CallerContext::new(), Bytes::from_static(b"other"))
+        .await
+        .expect("encode");
+    let full = store.full.as_ref().expect("full");
+    full.put(&at.loc.path, other.into()).await.expect("put");
+
+    let got = env.reencrypt(&at, &from_kek1(None, false)).await;
+    assert_eq!(got.expect("reencrypt"), Reencrypted::Changed);
+    let kept = store.inner.get(&at.loc.path).await.expect("get");
+    assert_eq!(kept.bytes().await.expect("bytes"), screened);
+}
+
+/// The source header is checked before the upload starts, so a refused copy
+/// creates neither the destination nor its folders.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_refused_for_its_header_leaves_no_folder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = |name: &str| {
+        let url = Url::from_file_path(dir.path().join(name)).expect("url");
+        url.to_string()
+    };
+    let (env, _, _, _) = fixture();
+    let client = crate::EncryptedObjectStorageClient::new(env.cfg.as_ref().clone());
+    client.put(&url("a"), b"data".to_vec()).await.expect("put");
+    // Bound to `a`, so it does not open under another name.
+    std::fs::rename(dir.path().join("a"), dir.path().join("b")).expect("rename");
+    assert!(client.copy(&url("b"), &url("new/sub/c")).await.is_err());
+    assert!(!dir.path().join("new").exists());
+}
+
 #[tokio::test]
 async fn an_object_deleted_before_the_commit_is_changed_and_stays_deleted() {
     for when in [When::Get, When::Head] {

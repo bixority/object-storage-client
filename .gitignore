@@ -23,6 +23,8 @@ target
 #Cargo.lock
 
 # Python
+# maturin 1.17.0 packs its own unfinished output if this is not ignored.
+/dist/
 python/object_storage_client/*.so
 __pycache__/
 .venv/

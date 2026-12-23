@@ -66,6 +66,11 @@ pub async fn plan<C: Codec>(
             }
         });
         match result {
+            // The first list is kept, not copied: often it is the whole plan.
+            Ok(mut planned) if items.is_empty() => {
+                planned.shrink_to_fit();
+                items = planned;
+            }
             Ok(planned) => items.extend(planned),
             Err(PlanError::Entry(error)) => failures.push(Failure {
                 name: display::text(entry.name()),

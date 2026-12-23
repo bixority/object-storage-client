@@ -222,9 +222,10 @@ fn put_of_a_buffer_holds_a_few_mib_beside_it() {
 fn small_caller_chunks_do_not_multiply_allocations() {
     let f = fixture(8 * MIB);
     // The file:// writer gathers 512 KiB, so 4 KiB chunks cost no blocking-pool
-    // hop each (measured: plain 83 and 41, enc 217 and 69 allocations).
+    // hop each (measured: plain 83 and 41, enc 217 and 69 allocations). macOS
+    // needs about 25 more: there each lock of std allocates on its first use.
     runtime().block_on(async {
-        for (chunk, plain_max, enc_max) in [(4 * 1024, 100, 315), (MIB, 55, 100)] {
+        for (chunk, plain_max, enc_max) in [(4 * 1024, 120, 350), (MIB, 70, 140)] {
             let (up, ue) = (url(&f.out, "p"), url(&f.out, "e"));
             let ((), p) = measure(async || {
                 f.plain

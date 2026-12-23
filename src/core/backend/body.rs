@@ -8,8 +8,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-/// Local file I/O unit: bytes read from a file per blocking task, and the
-/// write buffer of `file://` destinations and `osc` file output. `object_store`'s
+/// Local file I/O unit: bytes read from a file per blocking task, the
+/// batch size of writes to `file://` destinations and the write buffer of `osc`
+/// file output. `object_store`'s
 /// own stream reads 8 KiB, which makes local I/O dominated by task hops.
 pub const FILE_BUF: usize = 512 * 1024;
 

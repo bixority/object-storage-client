@@ -114,7 +114,8 @@ key=kek-2025-10-8be01d44 created=2025-10-20 material=<64 hex> check=<16 hex>
   updated by the kubelet. Keep the keyring file on a local or tmpfs
   filesystem: a reload runs a synchronous `stat` on the calling thread, which a
   stalled network or FUSE mount can block. `status()` never waits for a reload
-  that another task is running. A keyring read from text (Rust
+  that another task is running; a read that meets an unknown key ID does, because
+  the new file may hold that key. A keyring read from text (Rust
   `Keyring::parse`, or `OSC_KEYRING_COMMAND`) never reloads.
 - `status()` (Rust and Python) returns the active key, every key's ID and
   creation date, the active key's age in days and the last reload error. It

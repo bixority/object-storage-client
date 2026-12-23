@@ -171,7 +171,9 @@ error, never a silent stream, so a refused request is not retried under other
 credentials. A copy request that fails before any answer, or is answered 429,
 500, 502, 503 or 504, is sent again after 200 ms and 400 ms, three attempts in
 all; a request answered 2xx is never sent again. Each attempt has the limits of
-a bucket operation: 5 s to connect and 30 s in all, answer included. An S3
+a bucket operation: 5 s to connect and 30 s in all, answer included. An S3 copy
+has 10 minutes instead, for all attempts together, because S3 answers only when
+the copy, of up to 5 GiB, is done. An S3
 `200` counts as a copy only when its complete body, at most 64 KiB, is one
 `CopyObjectResult` document: S3 may send white space first and the result or an
 `<Error>` last, so an empty, cut-off, oversized, multiple-root or error-bearing
@@ -279,9 +281,10 @@ source's bits even over a file you own, as a rename keeps them; a copy onto
 your own file keeps the destination's bits. Setuid, setgid and sticky bits are
 never carried over.
 
-The staging file is written through a 512 KiB buffer, one write per 512 KiB
-rather than one per incoming chunk. A write in progress holds that much more
-memory, and the staging file can be empty while the first 512 KiB arrive.
+Incoming chunks are written as they are, without a copy, in batches of 512 KiB
+(or 1024 chunks) rather than one write per chunk. One batch is written while the
+next one is read, so up to two are held in memory, and the staging file can be
+empty while the first 512 KiB arrive.
 
 The umask is read from `/proc` on Linux, unless the destination directory has a
 default POSIX ACL, which the kernel applies instead of the umask. Where that is
@@ -371,11 +374,12 @@ the source, and gives the same permission bits.
   See [Configuration](CONFIGURATION.md#request-timeouts).
 - Bucket operations (`create_bucket`, `bucket_exists`) and the requests of a
   server-side copy (see [Copy and move](#copy-and-move)) time out after 5 s to
-  connect and 30 s per request. They never follow a redirect. They use the
-  transport settings of the store: `*_ALLOW_HTTP`, `*_ALLOW_INVALID_CERTIFICATES`,
-  `*_PROXY_URL`, `*_PROXY_CA_CERTIFICATE`, `*_PROXY_EXCLUDES`, `*_USER_AGENT`,
-  `*_HTTP1_ONLY`, `*_HTTP2_ONLY` and `*_DISABLE_SYSTEM_CERTIFICATES` with the
-  prefix of the provider (`AWS_`, `GOOGLE_`, `AZURE_`).
+  connect and 30 s per request, an S3 copy after 10 minutes. They never follow a
+  redirect. They use the transport settings of the store: `*_ALLOW_HTTP`,
+  `*_ALLOW_INVALID_CERTIFICATES`, `*_PROXY_URL`, `*_PROXY_CA_CERTIFICATE`,
+  `*_PROXY_EXCLUDES`, `*_USER_AGENT`, `*_HTTP1_ONLY`, `*_HTTP2_ONLY` and
+  `*_DISABLE_SYSTEM_CERTIFICATES` with the prefix of the provider (`AWS_`,
+  `GOOGLE_`, `AZURE_`).
 - The client caches at most 256 backends, keyed by (scheme, userinfo, host,
   port). When the cache is full, the least recently used backend is dropped to
   make room; calls that already hold it are not affected. The GUI's learned S3
@@ -420,10 +424,10 @@ below describe Unix.
   replace the destination only after a clean end. `put -r` uploads while it
   walks the directory, so memory does not grow with the number of files.
 - `osc get` follows a symlink at the destination: the file it points to is
-  replaced atomically through a temp file in that file's directory, and the
-  link stays. Unlike `put`, `cp` and `mv`, it also does not create missing
-  parent directories. It syncs the file and then its directory before it exits
-  0 (the directory sync is Unix only).
+  replaced atomically through a temp file in that file's directory, and the link
+  stays. A link whose target does not exist is refused. Unlike `put`, `cp` and
+  `mv`, it also does not create missing parent directories. It syncs the file
+  and then its directory before it exits 0 (the directory sync is Unix only).
 - `osc get` keeps the mode of an existing destination only if you own it, and
   never copies setuid, setgid or sticky bits. The download is written to a
   private (`0600`) temp file (always for a file you own; for a new download

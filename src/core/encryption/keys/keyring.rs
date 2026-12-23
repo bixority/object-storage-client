@@ -325,7 +325,8 @@ impl Keyring {
     /// Looks at the file if a check is due (or, for [`Check::Forced`], if
     /// the last forced one is old enough) and swaps in a changed, valid
     /// keyring. A due check that finds a reload running carries on with the
-    /// current snapshot; a forced one waits for it. The state lock is not held while the file is read.
+    /// current snapshot; a forced one waits for it. The state lock is not held
+    /// while the file is read.
     fn check(&self, mode: Check) {
         let Some(src) = &self.source else { return };
         let running = match mode {

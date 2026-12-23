@@ -196,8 +196,8 @@ lose data, and Esc cancels.
 - Sizes of encrypted objects are their stored sizes, as in `osc ls`.
 - Worker events have a 64-event queue and the UI handles at most 64 per frame.
   Completion, errors, page data and login events apply backpressure instead of
-  being dropped; progress may be skipped. Independent object operations run on bounded,
-  abort-on-drop Tokio tasks.
+  being dropped; progress may be skipped. Independent object operations run on
+  bounded, abort-on-drop Tokio tasks.
 - Discovery reads regular configuration and credential files of at most 1 MiB.
   `az` token output is capped at 1 MiB, and an ARM account listing stops with a
   note after 1,024 pages. Credential JSON secret fields are not retained when

@@ -329,16 +329,16 @@ nothing arrives for 5 minutes: the read timeout bounds the time to the response
 headers and every gap between body reads. The time to the headers includes
 sending the request body, so each upload request (one put, or one multipart
 part) must be fully sent and answered within the read timeout, even while bytes
-flow steadily. With the default 4 parts of 8 MiB in flight that takes about
-0.9 Mbit/s of uplink for one upload; a single `http(s)://` put of 1 GiB takes
-about 28.6 Mbit/s. A slower link fails with a timeout, and the upload is
-aborted. Raise the read timeout for the upload.
-Set `AWS_TIMEOUT` / `AWS_READ_TIMEOUT`, `GOOGLE_TIMEOUT` / `GOOGLE_READ_TIMEOUT`
-or `AZURE_TIMEOUT` / `AZURE_READ_TIMEOUT` (for example `90s`, `10m`) to change
-them for S3, GCS and Azure; a value you set is kept. `http(s)://` stores take
-no settings, so their read timeout cannot be raised. Bucket operations and the
-requests of a server-side copy keep their own limits (5 s to connect, 30 s per
-request, answer included), as does the profile credential lookup (30 s). Apart
-from the limits, bucket operations and copy requests follow the client settings
-of the store (proxy, certificates, user agent, HTTP version), see
+flow steadily. With the default 4 parts of 8 MiB in flight that takes about 0.9
+Mbit/s of uplink for one upload; a single `http(s)://` put of 1 GiB takes about
+28.6 Mbit/s. A slower link fails with a timeout, and the upload is aborted.
+Raise the read timeout for the upload. Set `AWS_TIMEOUT` / `AWS_READ_TIMEOUT`,
+`GOOGLE_TIMEOUT` / `GOOGLE_READ_TIMEOUT` or `AZURE_TIMEOUT` /
+`AZURE_READ_TIMEOUT` (for example `90s`, `10m`) to change them for S3, GCS and
+Azure; a value you set is kept. `http(s)://` stores take no settings, so their
+read timeout cannot be raised. Bucket operations and the requests of a
+server-side copy keep their own limits (5 s to connect, 30 s per request, answer
+included; 10 minutes for an S3 copy), as does the profile credential lookup (30
+s). Apart from the limits, bucket operations and copy requests follow the client
+settings of the store (proxy, certificates, user agent, HTTP version), see
 [Behaviour](BEHAVIOR.md).

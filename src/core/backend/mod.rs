@@ -242,8 +242,9 @@ pub trait Backend: std::any::Any + Send + Sync {
         true
     }
 
-    /// The store's paged, delimiter-aware listing, if it has one (S3, GCS and
-    /// Azure); `None` for stores that only offer `list_with_delimiter`.
+    /// The store's paged, delimiter-aware listing for [`list_through_store`]
+    /// (S3 Express and GCS). `None` for a store that only offers
+    /// `list_with_delimiter`, and for Azure, whose [`Backend::list_page`] is its own.
     #[cfg(feature = "gui")]
     fn paginated(&self) -> Option<&dyn object_store::list::PaginatedListStore> {
         None

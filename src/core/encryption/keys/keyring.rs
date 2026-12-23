@@ -47,8 +47,7 @@ pub use document::{
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
@@ -101,23 +100,14 @@ struct Source {
     path: PathBuf,
     interval: Duration,
     forced_interval: Duration,
-    /// Set while one task reloads, so reloads are single-flight. The file is
-    /// read with no lock held.
-    reloading: AtomicBool,
+    /// Held while one task reloads, so reloads are single-flight. Only a
+    /// forced check waits for it.
+    reloading: Mutex<()>,
     /// Held only for short reads and writes, never across file I/O.
     state: Mutex<ReloadState>,
     /// Runs before a reload touches the file (tests).
     #[cfg(test)]
     io_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-}
-
-/// Clears [`Source::reloading`] when a reload ends, even by a panic.
-struct Reloading<'a>(&'a AtomicBool);
-
-impl Drop for Reloading<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
 }
 
 struct ReloadState {
@@ -217,7 +207,7 @@ impl Keyring {
                 path,
                 interval,
                 forced_interval,
-                reloading: AtomicBool::new(false),
+                reloading: Mutex::new(()),
                 #[cfg(test)]
                 io_hook: Mutex::new(None),
                 state: Mutex::new(ReloadState {
@@ -334,18 +324,18 @@ impl Keyring {
 
     /// Looks at the file if a check is due (or, for [`Check::Forced`], if
     /// the last forced one is old enough) and swaps in a changed, valid
-    /// keyring. A task that finds the check running carries on with the
-    /// current snapshot. The state lock is not held while the file is read.
+    /// keyring. A due check that finds a reload running carries on with the
+    /// current snapshot; a forced one waits for it. The state lock is not held while the file is read.
     fn check(&self, mode: Check) {
         let Some(src) = &self.source else { return };
-        if src
-            .reloading
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
-        let _reloading = Reloading(&src.reloading);
+        let running = match mode {
+            Check::Due => match src.reloading.try_lock() {
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            },
+            Check::Forced => src.reloading.lock().unwrap_or_else(PoisonError::into_inner),
+        };
         let known = {
             let mut st = src.state.lock().unwrap_or_else(PoisonError::into_inner);
             let now = Instant::now();
@@ -366,6 +356,7 @@ impl Keyring {
         };
 
         src.record(self.reload(src, known));
+        drop(running);
     }
 
     /// Swaps in the file's keyring when the file differs from the one read

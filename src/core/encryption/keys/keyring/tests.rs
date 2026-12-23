@@ -354,7 +354,6 @@ fn edk_name(edk: &EncryptedDataKey) -> String {
 }
 
 /// An EDK for `ctx()` wrapped by a key with `id` and `material`.
-#[cfg(unix)]
 fn edk_for(id: &str, material: &[u8; 32]) -> EncryptedDataKey {
     RawAesKey::new(id.to_owned(), material)
         .wrap(NAMESPACE, &dek(), &ctx().serialize().expect("aad"))
@@ -1054,4 +1053,58 @@ fn status_does_not_wait_for_a_reload_in_progress() {
     release_tx.send(()).expect("release");
     assert_eq!(reloader.join().expect("reloader"), new_id());
     probe.join().expect("probe");
+}
+
+#[test]
+fn an_unknown_key_waits_for_a_reload_in_progress() {
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("keyring");
+    let old = format!(
+        "{MAGIC}\nactive={}\n{}\n",
+        old_id(),
+        key_line(&old_id(), "2025-10-20", &OLD)
+    );
+    write_private(&path, &old);
+    let ring = Arc::new(ring_at(&path));
+    replace(&path, &sample());
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx
+            .lock()
+            .expect("rx")
+            .recv_timeout(Duration::from_secs(5));
+    });
+    *ring
+        .source
+        .as_ref()
+        .expect("source")
+        .io_hook
+        .lock()
+        .expect("hook") = Some(hook);
+    let reloader = {
+        let ring = Arc::clone(&ring);
+        std::thread::spawn(move || ring.active_key_name())
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("reload started");
+    let reader = {
+        let ring = Arc::clone(&ring);
+        std::thread::spawn(move || {
+            futures::executor::block_on(ring.unwrap(&[edk_for(&new_id(), &NEW)], &ctx()))
+                .map(|_| ())
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    drop(release_tx);
+    assert_eq!(reloader.join().expect("reloader"), new_id());
+    reader
+        .join()
+        .expect("reader")
+        .expect("the reload held the key");
 }

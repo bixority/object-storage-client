@@ -25,6 +25,23 @@ fn scan(dir: &std::path::Path) -> (Vec<Subscription>, Discovery) {
     (subs, out)
 }
 
+/// `az` writes the profile with every non-ASCII character escaped.
+#[test]
+fn an_escaped_subscription_name_is_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    profile(
+        dir.path(),
+        &[
+            sub(SUB_A, "Prod", "Enabled", TENANT, true),
+            sub(SUB_B, "Z\\u00fcrich \\\"x\\\"", "Enabled", TENANT, false),
+        ],
+    );
+    let (subs, out) = scan(dir.path());
+    assert_eq!(out.notes, Vec::<String>::new());
+    let names: Vec<_> = subs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Prod", "Zürich \"x\""]);
+}
+
 #[test]
 fn the_profile_gives_enabled_subscriptions_of_the_default_tenant() {
     let dir = tempfile::tempdir().expect("tempdir");

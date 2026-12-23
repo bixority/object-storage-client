@@ -21,20 +21,22 @@ const AZ_OUTPUT_LIMIT: usize = 1024 * 1024;
 const MAX_ARM_PAGES: usize = 1024;
 
 #[derive(Deserialize)]
-struct Profile<'a> {
-    #[serde(borrow, default)]
-    subscriptions: Vec<ProfileSubscription<'a>>,
+struct Profile {
+    #[serde(default)]
+    subscriptions: Vec<ProfileSubscription>,
 }
 
+/// Owned: `az` escapes every non-ASCII character, and serde cannot lend an
+/// escaped string.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ProfileSubscription<'a> {
-    id: Option<&'a str>,
-    name: Option<&'a str>,
-    state: Option<&'a str>,
-    tenant_id: Option<&'a str>,
+struct ProfileSubscription {
+    id: Option<String>,
+    name: Option<String>,
+    state: Option<String>,
+    tenant_id: Option<String>,
     is_default: Option<bool>,
-    environment_name: Option<&'a str>,
+    environment_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +96,7 @@ pub(super) fn subscriptions(host: &Host, out: &mut Discovery) -> Vec<Subscriptio
     let Some(tenant) = all
         .iter()
         .find(|s| s.is_default == Some(true))
-        .and_then(|s| s.tenant_id)
+        .and_then(|s| s.tenant_id.as_deref())
     else {
         if !all.is_empty() {
             out.notes.push(
@@ -106,18 +108,18 @@ pub(super) fn subscriptions(host: &Host, out: &mut Discovery) -> Vec<Subscriptio
 
     let mut found = Vec::new();
     let mut elsewhere = 0;
-    for s in all.iter().filter(|s| s.state == Some("Enabled")) {
-        let (Some(id), Some(name)) = (s.id, s.name) else {
+    for s in all.iter().filter(|s| s.state.as_deref() == Some("Enabled")) {
+        let (Some(id), Some(name)) = (s.id.as_deref(), s.name.as_deref()) else {
             continue;
         };
         if !is_guid(id) {
             continue;
         }
-        if s.tenant_id != Some(tenant) {
+        if s.tenant_id.as_deref() != Some(tenant) {
             elsewhere += 1;
             continue;
         }
-        let cloud = s.environment_name.unwrap_or("AzureCloud");
+        let cloud = s.environment_name.as_deref().unwrap_or("AzureCloud");
         let Some(arm) = arm_base(cloud) else {
             out.notes.push(format!(
                 "Azure subscription {name}: the cloud {cloud:?} is not supported"

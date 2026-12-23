@@ -11,6 +11,7 @@ use futures::stream::BoxStream;
 use futures::{Stream, StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path as ObjectPath};
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
 
 #[cfg(feature = "gui")]
@@ -605,6 +606,26 @@ impl Client<Plain> {
             registry: Arc::new(self.registry.with_profile(profile)),
             codec: Plain,
         })
+    }
+
+    /// A client that retries a read, write or delete for `window` after its first
+    /// attempt when the store answers with a 5xx status or cannot be reached. The
+    /// default is ten retries, which are over after 1.5 to 7 seconds. Requests
+    /// this crate sends itself, such as server-side copies and bucket calls, keep
+    /// their own few attempts.
+    ///
+    /// A call waits as long as its request is retried, and keeps its memory.
+    ///
+    /// For writes that must outlive a restart of the store. A request is not
+    /// signed again for a retry, so keep the window below 5 minutes. Like
+    /// [`Self::with_s3_profile`] the result has its own store registry and
+    /// keeps this client's configuration source; it keeps the profile too.
+    #[must_use]
+    pub fn with_retry_window(&self, window: Duration) -> Self {
+        Self {
+            registry: Arc::new(self.registry.with_retry_window(window)),
+            codec: Plain,
+        }
     }
 
     /// An encrypting view sharing this client's store registry.

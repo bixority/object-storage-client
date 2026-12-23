@@ -6,6 +6,7 @@ use crate::url::origin;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use url::Url;
 
 /// How many backends a registry keeps. An application that addresses many
@@ -86,7 +87,7 @@ pub struct StoreRegistry {
     /// It is fixed for the registry's lifetime: [`Self::with_profile`] starts
     /// a new, empty cache, which is what isolates profiles, so the profile is
     /// not part of the cache key.
-    profile: Option<AwsProfile>,
+    profile: Option<Arc<AwsProfile>>,
     /// The HTTP clients and credential providers the backends share. Outside
     /// the cache, so evicting a backend does not drop them; a new registry
     /// starts with its own, like the profile.
@@ -122,7 +123,7 @@ impl StoreRegistry {
         if let Some(backend) = cached {
             return Ok(backend);
         }
-        let built = backend::build(url, &self.vars, self.profile.as_ref(), &self.shared)?;
+        let built = backend::build(url, &self.vars, self.profile.as_deref(), &self.shared)?;
         Ok(self.keep(key, built))
     }
 
@@ -151,7 +152,7 @@ impl StoreRegistry {
     /// As [`backend::list_buckets`].
     #[cfg(feature = "gui")]
     pub async fn list_buckets(&self, scheme: &str) -> Result<Vec<String>> {
-        backend::list_buckets(scheme, &self.vars, self.profile.as_ref(), &self.shared).await
+        backend::list_buckets(scheme, &self.vars, self.profile.as_deref(), &self.shared).await
     }
 
     /// For an S3 `url`: drops the cached backend when this registry has learned
@@ -226,7 +227,18 @@ impl StoreRegistry {
     /// backends take their credentials from the AWS profile `profile`.
     pub fn with_profile(&self, profile: String) -> Self {
         Self {
-            profile: Some(AwsProfile::new(profile, &self.vars)),
+            profile: Some(Arc::new(AwsProfile::new(profile, &self.vars))),
+            shared: self.shared.renewed(),
+            ..Self::with_capacity(self.capacity, self.vars.clone())
+        }
+    }
+
+    /// A new, empty registry with this registry's configuration whose backends
+    /// retry a failed request for `window`.
+    pub fn with_retry_window(&self, window: Duration) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            shared: Shared::with_retry_window(window),
             ..Self::with_capacity(self.capacity, self.vars.clone())
         }
     }

@@ -55,6 +55,7 @@ impl HttpBackend {
         let store = HttpBuilder::new()
             .with_url(base.as_str())
             .with_client_options(options)
+            .with_retry(shared.retry.clone())
             .with_http_connector(shared.connector())
             .build()?;
         Ok(Self {

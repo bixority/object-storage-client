@@ -1323,3 +1323,28 @@ mod list_dir {
         assert_eq!(page.expect("ok"), DirPage::default());
     }
 }
+
+/// The retry window replaces the number of retries.
+#[tokio::test]
+async fn the_retry_window_bounds_the_retries_of_a_request() {
+    use crate::backend::stub::{Reply, serve};
+
+    let replies = [503, 503, 200].map(|status| Reply::new(status, "").header("etag", "\"x\""));
+    let stub = serve(replies.into()).await;
+    let vars = [
+        ("S3_ENDPOINT", stub.base.as_str()),
+        ("S3_REGION", "us-east-1"),
+        ("S3_ACCESS_KEY_ID", "a"),
+        ("S3_SECRET_ACCESS_KEY", "b"),
+        ("S3_ALLOW_HTTP", "true"),
+    ];
+    let vars = vars.map(|(k, v)| (k.to_owned(), v.to_owned()));
+    let client = ObjectStorageClient::with_vars(vars.into());
+
+    let once = client.with_retry_window(Duration::ZERO);
+    once.put("s3://b/o", "x").await.expect_err("one attempt");
+    assert_eq!(stub.requests().len(), 1);
+    let patient = client.with_retry_window(Duration::from_secs(60));
+    patient.put("s3://b/o", "x").await.expect("retried");
+    assert_eq!(stub.requests().len(), 3);
+}

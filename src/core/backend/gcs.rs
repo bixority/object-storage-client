@@ -57,7 +57,9 @@ impl GcsBackend {
         shared: &Shared,
     ) -> Result<Self> {
         let bucket = host.ok_or_else(|| Error::InvalidInput("Missing bucket in GCS URL".into()))?;
-        let mut builder = configured(bucket, vars).with_http_connector(shared.connector());
+        let mut builder = configured(bucket, vars)
+            .with_retry(shared.retry.clone())
+            .with_http_connector(shared.connector());
         let base_url = base_url(vars, &builder);
         let skip_signature = super::flag(builder.get_config_value(&GoogleConfigKey::SkipSignature));
         let http = BucketClient::new(

@@ -59,7 +59,7 @@ use object_store::azure::AzureCredentialProvider;
 use object_store::gcp::{GcpCredentialProvider, GcpSigningCredentialProvider};
 use object_store::path::Path as ObjectPath;
 use object_store::signer::Signer;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{BackoffConfig, ObjectMeta, ObjectStore, ObjectStoreExt, RetryConfig};
 use raw::conditional_delete_outcome;
 #[cfg(feature = "gcs")]
 pub use raw::send_with_retry;
@@ -98,6 +98,8 @@ pub struct Shared {
     azure: OnceLock<AzureCredentialProvider>,
     /// The regions that S3 reported for buckets, see [`BucketRegions`].
     regions: Arc<BucketRegions>,
+    /// How the stores retry a request that failed.
+    retry: RetryConfig,
 }
 
 #[cfg(feature = "gui")]
@@ -129,6 +131,30 @@ impl BucketRegions {
 }
 
 impl Shared {
+    /// The state of a registry whose stores retry a request for `window`.
+    pub fn with_retry_window(window: Duration) -> Self {
+        Self {
+            retry: RetryConfig {
+                backoff: BackoffConfig {
+                    // So a store that is back is noticed soon.
+                    max_backoff: Duration::from_secs(5),
+                    ..BackoffConfig::default()
+                },
+                max_retries: usize::MAX,
+                retry_timeout: window,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The same settings with nothing cached.
+    pub fn renewed(&self) -> Self {
+        Self {
+            retry: self.retry.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Records `region` as the region of the S3 bucket `bucket`.
     #[cfg(all(test, feature = "gui"))]
     pub fn learn_region(&self, bucket: &str, region: &str) {

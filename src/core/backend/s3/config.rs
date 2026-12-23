@@ -134,7 +134,12 @@ impl S3Backend {
         let provider_policy = Self::provider_policy(&builder);
         let client_key = |k| builder.get_config_value(&AmazonS3ConfigKey::Client(k));
         let http = BucketClient::new(Transport::read(client_key, vars), &shared.clients);
-        let inner = Arc::new(builder.with_http_connector(shared.connector()).build()?);
+        let inner = Arc::new(
+            builder
+                .with_retry(shared.retry.clone())
+                .with_http_connector(shared.connector())
+                .build()?,
+        );
         if share {
             // A racing store loses; both hold equivalent providers.
             let _ = shared.aws.set(Arc::clone(inner.credentials()));

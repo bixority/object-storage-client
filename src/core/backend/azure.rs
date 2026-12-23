@@ -150,7 +150,9 @@ impl AzureBackend {
     ) -> Result<Self> {
         let container =
             host.ok_or_else(|| Error::InvalidInput("Missing container in Azure URL".into()))?;
-        let mut builder = configured(container, vars).with_http_connector(shared.connector());
+        let mut builder = configured(container, vars)
+            .with_retry(shared.retry.clone())
+            .with_http_connector(shared.connector());
         let skip_signature = super::flag(builder.get_config_value(&AzureConfigKey::SkipSignature));
         let customer_key = builder
             .get_config_value(&AzureConfigKey::EncryptionKey)

@@ -85,41 +85,39 @@ fn base_url(url: &Url) -> Url {
 
 /// Whether a `PROPFIND` reply says the resource is a collection: a
 /// `collection` element, with any or no namespace prefix, inside
-/// `resourcetype`. A plain text scan; the reply is a few hundred bytes.
-fn names_collection(xml: &str) -> bool {
+/// `resourcetype`.
+///
+/// # Errors
+///
+/// A reply that is not well formed and names no collection before the defect:
+/// it does not say that the resource is none.
+fn names_collection(xml: &str) -> Result<bool> {
+    use quick_xml::events::Event;
+
+    let malformed = || Error::Generic("the PROPFIND reply is not well-formed XML".into());
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut depth = 0_usize;
     let mut in_type = false;
-    let mut rest = xml;
-    while let Some(start) = rest.find('<') {
-        rest = &rest[start + 1..];
-        // Comments, CDATA sections and processing instructions hold no tags.
-        let skipped = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
-            .into_iter()
-            .find_map(|(open, close)| rest.strip_prefix(open).map(|tail| (tail, close)));
-        if let Some((tail, close)) = skipped {
-            rest = tail
-                .find(close)
-                .map_or("", |end| &tail[end + close.len()..]);
-            continue;
-        }
-        let Some(end) = rest.find('>') else {
-            break;
-        };
-        let tag = &rest[..end];
-        rest = &rest[end..];
-        let (closing, tag) = tag.strip_prefix('/').map_or((false, tag), |t| (true, t));
-        let self_closing = tag.ends_with('/');
-        let name = tag
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .unwrap_or_default();
-        let local = name.rsplit(':').next().unwrap_or_default();
-        match local {
-            "resourcetype" => in_type = !closing && !self_closing,
-            "collection" if in_type && !closing => return true,
+    loop {
+        match reader.read_event().map_err(|_| malformed())? {
+            Event::Start(tag) | Event::Empty(tag)
+                if in_type && tag.local_name().as_ref() == "collection" =>
+            {
+                return Ok(true);
+            }
+            Event::Start(tag) => {
+                depth += 1;
+                in_type |= tag.local_name().as_ref() == "resourcetype";
+            }
+            Event::End(tag) => {
+                depth -= 1;
+                in_type &= tag.local_name().as_ref() != "resourcetype";
+            }
+            Event::Eof if depth == 0 => return Ok(false),
+            Event::Eof => return Err(malformed()),
             _ => {}
         }
     }
-    false
 }
 
 #[async_trait::async_trait]
@@ -169,7 +167,7 @@ impl Backend for HttpBackend {
             }
         }
         let body = read_whole(response, PROPFIND_LIMIT).await?;
-        Ok(names_collection(&String::from_utf8_lossy(&body)))
+        names_collection(&String::from_utf8_lossy(&body))
     }
 }
 

@@ -46,7 +46,7 @@ fn collections_are_found_whatever_the_prefix_and_spacing() {
         "<ns0:resourcetype><ns0:collection></ns0:collection></ns0:resourcetype>",
         "<D:resourcetype ><D:other/><D:collection\n/></D:resourcetype >",
     ] {
-        assert!(names_collection(&reply(ty)), "{ty}");
+        assert!(names_collection(&reply(ty)).unwrap(), "{ty}");
     }
     for ty in [
         "<D:resourcetype/>",
@@ -58,10 +58,18 @@ fn collections_are_found_whatever_the_prefix_and_spacing() {
         "<D:resourcetype/><D:displayname><![CDATA[<collection/>]]></D:displayname>",
         "<D:resourcetype/><D:displayname>collection</D:displayname>",
     ] {
-        assert!(!names_collection(&reply(ty)), "{ty}");
+        assert!(!names_collection(&reply(ty)).unwrap(), "{ty}");
     }
-    assert!(!names_collection(""));
-    assert!(!names_collection("<resourcetype><collection"));
+    assert!(!names_collection("").unwrap());
+    // Not well formed: it does not say that there is no collection.
+    for cut in [
+        "<resourcetype><collection",
+        "<a><resourcetype/>",
+        "<a><resourcetype/></b></a>",
+        "</a>",
+    ] {
+        assert!(names_collection(cut).is_err(), "{cut}");
+    }
 }
 
 async fn collection_answer(replies: Vec<stub::Reply>) -> (Result<bool>, stub::Stub) {

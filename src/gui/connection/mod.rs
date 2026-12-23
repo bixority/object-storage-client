@@ -28,14 +28,7 @@ const MAX_DISCOVERY_FILE: usize = 1024 * 1024;
 /// Reads a regular discovery file without blocking on a FIFO and without
 /// trusting its length. The same cap covers cloud profiles and credential JSON.
 fn read_discovery_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
-    }
-    let file = options.open(path)?;
+    let file = crate::fsmode::open_nonblocking(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
@@ -43,21 +36,22 @@ fn read_discovery_file(path: &Path) -> std::io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
-    let cap = MAX_DISCOVERY_FILE as u64;
-    if meta.len() > cap {
-        return Err(std::io::Error::new(
+    let too_large = || {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "discovery file is too large",
-        ));
+        )
+    };
+    let cap = MAX_DISCOVERY_FILE as u64;
+    // Refused unread: the bytes may be credentials, and a buffer that grows
+    // leaves copies the caller cannot wipe.
+    if meta.len() > cap {
+        return Err(too_large());
     }
-    let initial = usize::try_from(meta.len()).unwrap_or(MAX_DISCOVERY_FILE);
-    let mut bytes = Vec::with_capacity(initial.min(MAX_DISCOVERY_FILE));
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).map_err(|_| too_large())?);
     file.take(cap + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_DISCOVERY_FILE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "discovery file is too large",
-        ));
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -85,14 +79,8 @@ impl Provider {
     }
 
     /// Whether this provider serves URLs of `scheme`.
-    pub const fn serves(self, scheme: &str) -> bool {
-        matches!(
-            (Self::of_scheme(scheme), self),
-            (Some(Self::Local), Self::Local)
-                | (Some(Self::S3), Self::S3)
-                | (Some(Self::Gcs), Self::Gcs)
-                | (Some(Self::Azure), Self::Azure)
-        )
+    pub fn serves(self, scheme: &str) -> bool {
+        Self::of_scheme(scheme) == Some(self)
     }
 
     /// The location a connection starts at, as address text: the current

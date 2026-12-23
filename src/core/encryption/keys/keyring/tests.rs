@@ -735,7 +735,7 @@ mod unix {
             .expect("mtime");
         let broken = sample().replacen(MAGIC, "xsc-keyring-v1", 1);
         std::fs::write(&path, broken).expect("write");
-        File::options()
+        std::fs::File::options()
             .write(true)
             .open(&path)
             .expect("open")

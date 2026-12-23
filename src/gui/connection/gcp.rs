@@ -2,7 +2,7 @@
 
 use super::{Connection, Discovery, Host, Login, Provider, Source, read_discovery_file};
 use serde::Deserialize;
-use std::cell::OnceCell;
+use std::cell::LazyCell;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -48,8 +48,7 @@ pub(super) fn configurations(host: &Host, out: &mut Discovery) {
     let adc = dir.join("application_default_credentials.json");
     // The application default credentials are shared by the configurations
     // without an override: look at the file once, on first use.
-    let adc_file = OnceCell::new();
-    let adc_type = OnceCell::new();
+    let adc_type = LazyCell::new(|| adc.is_file().then(|| credential_type(&adc)));
     let mut without = Vec::new();
     for (name, path) in found {
         let Ok(bytes) = read_discovery_file(&path) else {
@@ -62,9 +61,8 @@ pub(super) fn configurations(host: &Host, out: &mut Discovery) {
                 let credentials = host.path(file);
                 let kind = credential_type(&credentials);
                 (credentials, kind)
-            } else if *adc_file.get_or_init(|| adc.is_file()) {
-                let kind = adc_type.get_or_init(|| credential_type(&adc)).clone();
-                (adc.clone(), kind)
+            } else if let Some(kind) = &*adc_type {
+                (adc.clone(), kind.clone())
             } else {
                 without.push(name);
                 continue;

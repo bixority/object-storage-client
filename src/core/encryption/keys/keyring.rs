@@ -45,7 +45,6 @@ pub use document::{
 };
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -518,22 +517,6 @@ const fn malformed(line: usize, reason: &'static str) -> KeyError {
 
 // --- the file -------------------------------------------------------------
 
-/// Opens for reading without blocking (a FIFO would otherwise wait for a
-/// writer). Symbolic links are followed.
-#[cfg(unix)]
-fn open_read(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_read(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().read(true).open(path)
-}
-
 /// Reads and parses the keyring file. The raw text, which holds key material,
 /// is wiped before this returns.
 fn load(path: &Path) -> Result<(Document, Identity), KeyError> {
@@ -544,7 +527,7 @@ fn load(path: &Path) -> Result<(Document, Identity), KeyError> {
 /// Opens the keyring file, checks the open handle (regular file, owner, mode,
 /// size) and reads it, returning the identity of what was read.
 fn read_file(path: &Path) -> Result<(Zeroizing<Vec<u8>>, Identity), KeyError> {
-    let file = open_read(path).map_err(KeyError::io(path))?;
+    let file = crate::fsmode::open_nonblocking(path).map_err(KeyError::io(path))?;
     let meta = file.metadata().map_err(KeyError::io(path))?;
     if !meta.is_file() {
         return Err(KeyError::NotRegularFile {

@@ -27,9 +27,9 @@ pub(super) fn go(state: &mut AppState, side: Side, location: Location) -> Vec<Co
     relist(state, side)
 }
 
-/// Lists the panel's location again from the first page, leaving the address
-/// bar alone.
-fn relist(state: &mut AppState, side: Side) -> Vec<Command> {
+/// Lists the panel's location again from the first page, keeping the text being
+/// typed in the address bar.
+pub(super) fn relist(state: &mut AppState, side: Side) -> Vec<Command> {
     let panel = &mut state.panels[side.index()];
     panel.seq += 1;
     panel.loading = true;
@@ -97,12 +97,6 @@ pub(super) fn refresh(state: &mut AppState, side: Side) -> Vec<Command> {
     relist(state, side)
 }
 
-/// Lists the panel's location again and keeps the text being typed in the
-/// address bar.
-pub(super) fn reload(state: &mut AppState, side: Side) -> Vec<Command> {
-    relist(state, side)
-}
-
 pub(super) fn load_more(state: &mut AppState, side: Side) -> Vec<Command> {
     let panel = &mut state.panels[side.index()];
     if panel.loading || panel.truncated {
@@ -145,11 +139,6 @@ pub(super) fn page(
                 panel.entries.extend(page.entries);
             }
             panel.entries.sort_by(Entry::listing_order);
-            debug_assert!(
-                panel
-                    .entries
-                    .is_sorted_by(|a, b| Entry::listing_order(a, b).is_le())
-            );
             panel.next = page.next;
             let len = panel.entries.len();
             if len > MAX_ENTRIES || (len == MAX_ENTRIES && panel.next.is_some()) {

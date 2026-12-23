@@ -34,6 +34,20 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// Opens for reading without blocking (a FIFO would otherwise wait for a
+/// writer). Symbolic links are followed.
+#[cfg(feature = "encryption")]
+pub fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        rustix::fs::OFlags::NONBLOCK.bits().cast_signed(),
+    );
+    options.open(path)
+}
+
 /// Makes a rename into `path` durable by syncing its directory (Unix only).
 /// It takes the path by value and cuts it down to the directory in place, so
 /// it allocates nothing. On failure the directory comes back with the error,

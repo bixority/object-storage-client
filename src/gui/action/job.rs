@@ -215,6 +215,17 @@ fn current(state: &mut AppState, id: JobId) -> Option<&mut Job> {
     state.job.as_mut().filter(|job| job.id == id)
 }
 
+/// Shows the failures of a job. An open question stays (`Quit` is the only one
+/// that can be open during a job): the report waits until it is answered.
+fn report(state: &mut AppState, kind: OpKind, outcome: Outcome) {
+    let slot = if state.dialog.is_some() {
+        &mut state.deferred
+    } else {
+        &mut state.dialog
+    };
+    *slot = Some(Dialog::Failures { kind, outcome });
+}
+
 /// The worker's plan: confirm it, or run it at once.
 pub(super) fn planned(state: &mut AppState, id: JobId, plan: Plan) -> Vec<Command> {
     let closing = state.closing != Closing::Open;
@@ -237,19 +248,11 @@ pub(super) fn planned(state: &mut AppState, id: JobId, plan: Plan) -> Vec<Comman
     let kind = job.kind;
     if plan.items.is_empty() && !plan.failures.is_empty() {
         state.job = None;
-        let report = Dialog::Failures {
-            kind,
-            outcome: Outcome {
-                done: 0,
-                cancelled: false,
-                failures: plan.failures,
-            },
+        let outcome = Outcome {
+            failures: plan.failures,
+            ..Outcome::default()
         };
-        // An open `Quit` question stays: the report waits until it is answered.
-        match state.dialog {
-            Some(Dialog::Quit) => state.deferred = Some(report),
-            _ => state.dialog = Some(report),
-        }
+        report(state, kind, outcome);
         return Vec::new();
     }
     job.phase = JobPhase::Confirming(plan);
@@ -353,13 +356,7 @@ pub(super) fn finished(state: &mut AppState, id: JobId, outcome: Outcome) -> Vec
     };
     if !outcome.failures.is_empty() {
         status = format!("{status}; {} failed", outcome.failures.len());
-        let report = Dialog::Failures { kind, outcome };
-        // An open `Quit` question stays: the report waits until it is answered.
-        match state.dialog {
-            None => state.dialog = Some(report),
-            Some(Dialog::Quit) => state.deferred = Some(report),
-            Some(_) => {}
-        }
+        report(state, kind, outcome);
     }
     state.status = status;
     // A copy changes only its destination; a move, rename or delete changes
@@ -377,7 +374,7 @@ pub(super) fn finished(state: &mut AppState, id: JobId, outcome: Outcome) -> Vec
         if touched.iter().any(|(conn, dir)| {
             *conn == panel.connection.id && (dir.contains(shown) || shown.contains(dir))
         }) {
-            commands.extend(nav::reload(state, side));
+            commands.extend(nav::relist(state, side));
         }
     }
     commands

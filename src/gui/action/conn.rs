@@ -118,7 +118,7 @@ pub(super) fn login_done(
             let mut commands = Vec::new();
             for side in [Side::Left, Side::Right] {
                 if hit[side.index()] {
-                    commands.extend(nav::reload(state, side));
+                    commands.extend(nav::relist(state, side));
                 }
             }
             commands
